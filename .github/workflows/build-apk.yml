@@ -39,7 +39,6 @@ jobs:
         run: |
           sdkmanager --install \
             "platforms;android-36" \
-            "platforms;android-36-ext1" \
             "build-tools;36.0.0"
 
       - name: Verify build environment
@@ -47,6 +46,7 @@ jobs:
           java -version
           sdkmanager --list_installed
           test -f gradlew
+          test -f app/build.gradle.kts
 
       - name: Generate temporary debug keystore
         run: |
