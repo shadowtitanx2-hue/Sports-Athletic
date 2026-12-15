@@ -17,28 +17,24 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      # 1. Descargar el repositorio
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Configurar Java
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # 3. Configurar Android SDK sin aceptación interactiva
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: false
+          packages: platform-tools
 
-      # 4. Aceptar las licencias automáticamente
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses
 
-      # 5. Instalar las plataformas y herramientas necesarias
       - name: Install Android SDK packages
         run: |
           sdkmanager --install \
@@ -46,14 +42,12 @@ jobs:
             "platforms;android-36-ext1" \
             "build-tools;36.0.0"
 
-      # 6. Comprobar las herramientas
       - name: Verify build environment
         run: |
           java -version
           sdkmanager --list_installed
           test -f gradlew
 
-      # 7. Crear la firma temporal de depuración que exige el proyecto
       - name: Generate temporary debug keystore
         run: |
           if [ ! -f debug.keystore ]; then
@@ -68,21 +62,17 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      # 8. Dar permisos al Gradle Wrapper
       - name: Prepare Gradle Wrapper
         run: chmod +x ./gradlew
 
-      # 9. Compilar APK de depuración
       - name: Build Sports Athletic APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
-      # 10. Comprobar que el APK existe
       - name: Verify APK output
         run: |
           test -f app/build/outputs/apk/debug/app-debug.apk
           ls -lh app/build/outputs/apk/debug/
 
-      # 11. Publicar el artefacto descargable
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
