@@ -1,0 +1,6 @@
+{
+  "name": "Sports Athletic",
+  "description": "Plataforma integral de gestión deportiva para la Escuela de Básquetbol Sports Athletic Lambayeque.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

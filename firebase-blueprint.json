@@ -1,0 +1,512 @@
+{
+  "entities": {
+    "SuperAdminRecord": {
+      "title": "SuperAdminRecord",
+      "description": "Protected principal administrator grant record.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "description": "Verified principal admin email (eltails9000@gmail.com)" },
+        "grantedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "grantedByUid", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator grant record.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "description": "Verified admin email" },
+        "grantedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "grantedByUid", "createdAt"]
+    },
+    "AdminAccessCode": {
+      "title": "AdminAccessCode",
+      "description": "SHA-256 hashed access code configured for privileged admin sign-in verification (never plaintext).",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "codeHash": { "type": "string" },
+        "requireOnLogin": { "type": "boolean" },
+        "lockedBySuperAdmin": { "type": "boolean" },
+        "updatedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "codeHash", "requireOnLogin", "lockedBySuperAdmin", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user account and RBAC profile.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "nombres": { "type": "string" },
+        "apellidos": { "type": "string" },
+        "phone": { "type": "string" },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "TEACHER", "STUDENT", "GUEST"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "INACTIVE"] },
+        "activationStatus": { "type": "string", "enum": ["PENDING_ACTIVATION", "ACTIVATED"] },
+        "groupId": { "type": "string" },
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "inviteId": { "type": "string" },
+        "specialty": { "type": "string" },
+        "suspendedReason": { "type": "string" },
+        "invitedByUid": { "type": "string" },
+        "accessCodeHash": { "type": "string" },
+        "mustResetAccessCode": { "type": "boolean" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "nombres", "apellidos", "role", "status", "createdAt", "updatedAt"]
+    },
+    "Invite": {
+      "title": "Invite",
+      "description": "Admin-issued single-use account invitation with SHA-256 hashed access code.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "nombres": { "type": "string" },
+        "apellidos": { "type": "string" },
+        "role": { "type": "string", "enum": ["ADMIN", "TEACHER", "STUDENT"] },
+        "groupId": { "type": "string" },
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "codeHash": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "CLAIMED", "REVOKED"] },
+        "claimedByUid": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "nombres", "apellidos", "role", "codeHash", "status", "createdByUid", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Athlete profile managed by administration and visible to assigned coach and owner.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "nombres": { "type": "string" },
+        "apellidos": { "type": "string" },
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "coachUid": { "type": "string" },
+        "guardianSummary": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "nombres", "apellidos", "status", "createdAt", "updatedAt"]
+    },
+    "TeacherProfile": {
+      "title": "TeacherProfile",
+      "description": "Coach profile.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "nombres": { "type": "string" },
+        "apellidos": { "type": "string" },
+        "specialty": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "nombres", "apellidos", "status", "createdAt", "updatedAt"]
+    },
+    "Discipline": {
+      "title": "Discipline",
+      "description": "Sports discipline configured by admin.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "publicInfo": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "status", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Training category (Baby-Basket, Mini-Basket, Infantiles, Cadetes, U21-U23).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "ageRangeLabel": { "type": "string" },
+        "description": { "type": "string" },
+        "requirements": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "status", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Training squad linking discipline, category, coach, facility, and students.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "coachUid": { "type": "string" },
+        "coachName": { "type": "string" },
+        "facilityId": { "type": "string" },
+        "facilityName": { "type": "string" },
+        "capacity": { "type": "integer" },
+        "studentUids": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "disciplineId", "categoryId", "coachUid", "facilityId", "capacity", "status", "createdAt", "updatedAt"]
+    },
+    "Facility": {
+      "title": "Facility",
+      "description": "Training venue.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "district": { "type": "string" },
+        "capacity": { "type": "integer" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "address", "status", "createdAt", "updatedAt"]
+    },
+    "ScheduleTemplate": {
+      "title": "ScheduleTemplate",
+      "description": "Recurring weekly class schedule.",
+      "type": "object",
+      "properties": {
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "coachUid": { "type": "string" },
+        "coachName": { "type": "string" },
+        "facilityId": { "type": "string" },
+        "facilityName": { "type": "string" },
+        "dayOfWeek": { "type": "integer" },
+        "startMinutes": { "type": "integer" },
+        "endMinutes": { "type": "integer" },
+        "capacity": { "type": "integer" },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "adminNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["disciplineId", "categoryId", "groupId", "groupName", "coachUid", "coachName", "facilityId", "facilityName", "dayOfWeek", "startMinutes", "endMinutes", "capacity", "status", "createdAt", "updatedAt"]
+    },
+    "ClassSession": {
+      "title": "ClassSession",
+      "description": "Concrete dated training session in America/Lima.",
+      "type": "object",
+      "properties": {
+        "templateId": { "type": "string" },
+        "sessionDate": { "type": "string" },
+        "startMinutes": { "type": "integer" },
+        "endMinutes": { "type": "integer" },
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "disciplineId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "coachUid": { "type": "string" },
+        "coachName": { "type": "string" },
+        "facilityId": { "type": "string" },
+        "facilityName": { "type": "string" },
+        "status": { "type": "string", "enum": ["SCHEDULED", "IN_PROGRESS", "FINISHED", "MODIFIED", "CANCELLED"] },
+        "cancelReason": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionDate", "startMinutes", "endMinutes", "groupId", "groupName", "coachUid", "coachName", "facilityId", "facilityName", "status", "createdAt", "updatedAt"]
+    },
+    "ScheduleException": {
+      "title": "ScheduleException",
+      "description": "Single-session exception preserving recurring schedule.",
+      "type": "object",
+      "properties": {
+        "templateId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "affectedDate": { "type": "string" },
+        "exceptionType": { "type": "string", "enum": ["CANCELLED", "RESCHEDULED", "RELOCATED", "EXTRAORDINARY", "HOLIDAY"] },
+        "reason": { "type": "string" },
+        "additionalInfo": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "affectedDate", "exceptionType", "reason", "createdByUid", "createdAt"]
+    },
+    "ScheduleChangeRequest": {
+      "title": "ScheduleChangeRequest",
+      "description": "Teacher schedule change request awaiting admin approval.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "groupId": { "type": "string" },
+        "requestedByUid": { "type": "string" },
+        "requestedByName": { "type": "string" },
+        "proposedDate": { "type": "string" },
+        "proposedStartMinutes": { "type": "integer" },
+        "proposedEndMinutes": { "type": "integer" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "reviewedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "groupId", "requestedByUid", "requestedByName", "proposedDate", "proposedStartMinutes", "proposedEndMinutes", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Session attendance record.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "sessionDate": { "type": "string" },
+        "groupId": { "type": "string" },
+        "studentUid": { "type": "string" },
+        "studentName": { "type": "string" },
+        "coachUid": { "type": "string" },
+        "status": { "type": "string", "enum": ["PRESENT", "ABSENT", "LATE", "EXCUSED"] },
+        "sportObservation": { "type": "string" },
+        "recordedByUid": { "type": "string" },
+        "correctionReason": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "sessionDate", "groupId", "studentUid", "studentName", "coachUid", "status", "recordedByUid", "createdAt", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Versioned institutional notice supporting mandatory 5-second read acknowledgement.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "reason": { "type": "string" },
+        "instructions": { "type": "string" },
+        "additionalInfo": { "type": "string" },
+        "priority": { "type": "string", "enum": ["INFO", "IMPORTANT", "URGENT", "MANDATORY"] },
+        "requiresAck": { "type": "boolean" },
+        "targetAudience": { "type": "string", "enum": ["ALL", "STUDENTS", "TEACHERS", "GROUP"] },
+        "targetGroupId": { "type": "string" },
+        "affectedDate": { "type": "string" },
+        "affectedGroupsLabel": { "type": "string" },
+        "version": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "priority", "requiresAck", "targetAudience", "version", "active", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AnnouncementVersion": {
+      "title": "AnnouncementVersion",
+      "description": "Immutable version history snapshot of an announcement.",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "version": { "type": "integer" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "editReason": { "type": "string" },
+        "editedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["announcementId", "version", "title", "body", "editReason", "editedByUid", "createdAt"]
+    },
+    "NotificationDelivery": {
+      "title": "NotificationDelivery",
+      "description": "Per-user delivery and read-tracking status for an announcement version.",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "announcementTitle": { "type": "string" },
+        "version": { "type": "integer" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userRole": { "type": "string" },
+        "groupId": { "type": "string" },
+        "requiresAck": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING", "DELIVERED", "OPENED", "CONFIRMED", "FAILED"] },
+        "openedAt": { "type": "string", "format": "date-time" },
+        "confirmedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["announcementId", "announcementTitle", "version", "userId", "userName", "userRole", "requiresAck", "status", "createdAt", "updatedAt"]
+    },
+    "NotificationAcknowledgement": {
+      "title": "NotificationAcknowledgement",
+      "description": "Immutable acknowledgement proof after 5-second server-bounded wait.",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string" },
+        "version": { "type": "integer" },
+        "userId": { "type": "string" },
+        "deliveryId": { "type": "string" },
+        "declaredRead": { "type": "boolean" },
+        "confirmedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["announcementId", "version", "userId", "deliveryId", "declaredRead", "confirmedAt"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "User normal notification channel preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "allowNormalInternal": { "type": "boolean" },
+        "allowPush": { "type": "boolean" },
+        "allowEmail": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "allowNormalInternal", "allowPush", "allowEmail", "updatedAt"]
+    },
+    "Event": {
+      "title": "Event",
+      "description": "Academy tournament or sports event.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "eventDate": { "type": "string" },
+        "location": { "type": "string" },
+        "authorizedResults": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "PUBLISHED", "CANCELLED", "COMPLETED"] },
+        "publicVisible": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "description", "eventDate", "location", "status", "publicVisible", "createdAt", "updatedAt"]
+    },
+    "EnrollmentRequest": {
+      "title": "EnrollmentRequest",
+      "description": "Public enrollment request submitted by authenticated applicant/guardian.",
+      "type": "object",
+      "properties": {
+        "submittedByUid": { "type": "string" },
+        "nombres": { "type": "string" },
+        "apellidos": { "type": "string" },
+        "contactEmail": { "type": "string" },
+        "contactPhone": { "type": "string" },
+        "disciplineName": { "type": "string" },
+        "categoryName": { "type": "string" },
+        "minorApplicant": { "type": "boolean" },
+        "guardianName": { "type": "string" },
+        "guardianConsent": { "type": "boolean" },
+        "message": { "type": "string" },
+        "status": { "type": "string", "enum": ["NEW", "IN_REVIEW", "APPROVED", "REJECTED", "WAITLIST"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["submittedByUid", "nombres", "apellidos", "contactEmail", "contactPhone", "disciplineName", "categoryName", "minorApplicant", "guardianConsent", "status", "createdAt", "updatedAt"]
+    },
+    "WebsiteContent": {
+      "title": "WebsiteContent",
+      "description": "Admin-managed public institutional CMS content.",
+      "type": "object",
+      "properties": {
+        "headline": { "type": "string" },
+        "motto": { "type": "string" },
+        "aboutText": { "type": "string" },
+        "contactPhone": { "type": "string" },
+        "instagramHandle": { "type": "string" },
+        "venueName": { "type": "string" },
+        "venueAddress": { "type": "string" },
+        "scheduleSummary": { "type": "string" },
+        "faqSummary": { "type": "string" },
+        "newsSummary": { "type": "string" },
+        "published": { "type": "boolean" },
+        "updatedByUid": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["headline", "motto", "aboutText", "contactPhone", "instagramHandle", "venueName", "published", "updatedByUid", "updatedAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global academy settings, maintenance mode state, and WhatsApp enrollment channel.",
+      "type": "object",
+      "properties": {
+        "timezone": { "type": "string" },
+        "academyName": { "type": "string" },
+        "primaryPhone": { "type": "string" },
+        "pushConfigured": { "type": "boolean" },
+        "emailConfigured": { "type": "boolean" },
+        "maintenanceEnabled": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "maintenanceEstimatedReturn": { "type": "string" },
+        "maintenanceUpdatedByUid": { "type": "string" },
+        "maintenanceUpdatedByName": { "type": "string" },
+        "maintenanceUpdatedAt": { "type": "string", "format": "date-time" },
+        "whatsappNumber": { "type": "string" },
+        "whatsappInitialMessage": { "type": "string" },
+        "officialContactInfo": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["timezone", "academyName", "pushConfigured", "emailConfigured", "updatedByUid", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and operational audit log.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "entityType": { "type": "string" },
+        "entityId": { "type": "string" },
+        "previousSummary": { "type": "string" },
+        "newSummary": { "type": "string" },
+        "outcome": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "action", "entityType", "entityId", "outcome", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/superAdmins/{uid}": { "schema": { "$ref": "#/entities/SuperAdminRecord" }, "description": "Protected principal administrator grants" },
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Admin role grants" },
+    "/adminAccessCodes/{codeId}": { "schema": { "$ref": "#/entities/AdminAccessCode" }, "description": "Hashed admin sign-in access codes" },
+    "/users/{uid}": { "schema": { "$ref": "#/entities/UserAccount" }, "description": "User accounts" },
+    "/users/{userId}/preferences/{prefId}": { "schema": { "$ref": "#/entities/NotificationPreference" }, "description": "User notification preferences" },
+    "/invites/{inviteId}": { "schema": { "$ref": "#/entities/Invite" }, "description": "Single-use member invitations" },
+    "/students/{studentId}": { "schema": { "$ref": "#/entities/StudentProfile" }, "description": "Student profiles" },
+    "/teachers/{teacherId}": { "schema": { "$ref": "#/entities/TeacherProfile" }, "description": "Coach profiles" },
+    "/disciplines/{disciplineId}": { "schema": { "$ref": "#/entities/Discipline" }, "description": "Sports disciplines" },
+    "/categories/{categoryId}": { "schema": { "$ref": "#/entities/Category" }, "description": "Categories" },
+    "/groups/{groupId}": { "schema": { "$ref": "#/entities/Group" }, "description": "Training groups" },
+    "/facilities/{facilityId}": { "schema": { "$ref": "#/entities/Facility" }, "description": "Training facilities" },
+    "/scheduleTemplates/{templateId}": { "schema": { "$ref": "#/entities/ScheduleTemplate" }, "description": "Recurring schedule templates" },
+    "/classSessions/{sessionId}": { "schema": { "$ref": "#/entities/ClassSession" }, "description": "Concrete dated sessions" },
+    "/scheduleExceptions/{exceptionId}": { "schema": { "$ref": "#/entities/ScheduleException" }, "description": "Session exceptions" },
+    "/scheduleChangeRequests/{requestId}": { "schema": { "$ref": "#/entities/ScheduleChangeRequest" }, "description": "Coach schedule change requests" },
+    "/attendance/{attendanceId}": { "schema": { "$ref": "#/entities/AttendanceRecord" }, "description": "Attendance records" },
+    "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/Announcement" }, "description": "Institutional notices" },
+    "/announcements/{announcementId}/versions/{versionId}": { "schema": { "$ref": "#/entities/AnnouncementVersion" }, "description": "Announcement version history" },
+    "/notificationDeliveries/{deliveryId}": { "schema": { "$ref": "#/entities/NotificationDelivery" }, "description": "Per-user delivery tracking" },
+    "/notificationAcknowledgements/{ackId}": { "schema": { "$ref": "#/entities/NotificationAcknowledgement" }, "description": "Mandatory 5s read acknowledgements" },
+    "/events/{eventId}": { "schema": { "$ref": "#/entities/Event" }, "description": "Events and tournaments" },
+    "/enrollmentRequests/{requestId}": { "schema": { "$ref": "#/entities/EnrollmentRequest" }, "description": "Enrollment requests" },
+    "/websiteContent/{docId}": { "schema": { "$ref": "#/entities/WebsiteContent" }, "description": "Public website CMS content" },
+    "/appSettings/{docId}": { "schema": { "$ref": "#/entities/AppSettings" }, "description": "Global settings" },
+    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable audit log" }
+  }
+}

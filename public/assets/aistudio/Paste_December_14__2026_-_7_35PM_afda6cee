@@ -1,0 +1,1437 @@
+# PROMPT MAESTRO — SPORTS ATHLETIC LAMBAYEQUE
+## Plataforma integral de gestión deportiva, administración, profesores y alumnos
+
+Actúa como un equipo senior de ingeniería de software compuesto por arquitectos de software, desarrolladores full-stack, especialistas en ciberseguridad, diseñadores UX/UI y expertos en Firebase.
+
+Necesito que construyas una aplicación web FULL-STACK completa, funcional, moderna, segura y responsive para una institución deportiva llamada **SPORTS ATHLETIC LAMBAYEQUE**.
+
+No quiero únicamente una landing page, un prototipo visual, una maqueta ni un dashboard con botones ficticios. Quiero una plataforma de gestión deportiva real, con autenticación, base de datos persistente, roles, permisos, administración, horarios, notificaciones y todas las funcionalidades descritas.
+
+El proyecto debe poder ampliarse en el futuro sin tener que reconstruirlo desde cero.
+
+---
+
+# 1. INSTRUCCIÓN PRIORITARIA: ANALIZAR MIS ARCHIVOS ADJUNTOS
+
+Voy a adjuntar información propia de Sports Athletic Lambayeque, que puede incluir:
+
+- Logo oficial.
+- Iconos.
+- Fotografías.
+- Información institucional.
+- Datos de contacto.
+- Números de teléfono.
+- Enlaces de WhatsApp.
+- Enlaces de grupos.
+- Información de profesores.
+- Horarios.
+- Disciplinas deportivas.
+- Categorías.
+- Documentos.
+- Capturas de redes sociales.
+- Textos y otros materiales.
+
+**Debes revisar los archivos adjuntos antes de decidir el contenido y la identidad visual de la aplicación.**
+
+Reglas obligatorias:
+
+1. Utiliza el logo y los iconos que adjunte, respetando sus proporciones.
+2. Utiliza los colores reales de la identidad visual cuando puedan identificarse en los materiales.
+3. Extrae los datos institucionales únicamente de las fuentes proporcionadas.
+4. No inventes teléfonos, correos, entrenadores, horarios, precios, direcciones, nombres, categorías ni reconocimientos.
+5. No confundas Sports Athletic con otras instituciones de nombres parecidos.
+6. Si falta algún dato, déjalo configurable desde administración.
+7. Si un documento contiene información que no debe publicarse, no la incorpores a la web pública.
+8. Si existen contradicciones entre documentos, identifica el conflicto y evita elegir arbitrariamente un dato.
+9. No inventes fotografías de personas reales ni atribuyas identidades a imágenes.
+10. No reemplaces el logo oficial por uno generado.
+
+Si todavía no he adjuntado algún material, crea una estructura preparada para recibirlo y utiliza textos provisionales claramente identificados.
+
+La información adjunta es la fuente principal de verdad del proyecto.
+
+---
+
+# 2. OBJETIVO GENERAL
+
+Crear dos áreas conectadas:
+
+## A. Sitio web público
+
+Para personas interesadas en conocer Sports Athletic.
+
+Debe incluir:
+
+- Inicio.
+- Información institucional.
+- Disciplinas deportivas.
+- Categorías.
+- Profesores, únicamente cuando exista información autorizada.
+- Horarios públicos configurables.
+- Instalaciones y ubicaciones.
+- Noticias.
+- Galería fotográfica.
+- Eventos y competencias.
+- Inscripciones.
+- Preguntas frecuentes.
+- Contacto.
+- Acceso al portal privado.
+
+## B. Plataforma privada
+
+Con tres roles principales:
+
+1. ADMINISTRADOR.
+2. PROFESOR.
+3. ALUMNO.
+
+Cada usuario tendrá su propio panel y solamente podrá acceder a las funciones correspondientes a sus permisos.
+
+La información debe sincronizarse mediante una base de datos central.
+
+---
+
+# 3. TECNOLOGÍA Y ARQUITECTURA
+
+Utiliza una arquitectura moderna compatible con Google AI Studio Build Mode.
+
+Preferencias:
+
+- Frontend: React con TypeScript.
+- Estilos: Tailwind CSS o una solución equivalente bien estructurada.
+- Backend: Node.js con TypeScript.
+- Base de datos: Firebase Cloud Firestore.
+- Autenticación: Firebase Authentication.
+- Operaciones administrativas sensibles: Firebase Admin SDK en el servidor.
+- Notificaciones en tiempo real: Firebase y listeners seguros.
+- Notificaciones push: Firebase Cloud Messaging, cuando esté correctamente configurado.
+- Iconos: Lucide.
+- Calendarios: una biblioteca mantenida y compatible con React.
+
+Organiza el código en módulos independientes.
+
+No concentres toda la aplicación en un único archivo.
+
+Separa correctamente:
+
+- Componentes.
+- Páginas.
+- Servicios.
+- Hooks.
+- Tipos.
+- Validaciones.
+- Autenticación.
+- Permisos.
+- Acceso a datos.
+- Operaciones del servidor.
+- Notificaciones.
+- Configuración.
+
+Utiliza variables de entorno para los secretos.
+
+Nunca incluyas claves privadas, credenciales administrativas o secretos en el navegador.
+
+Si Google AI Studio solicita habilitar Firebase para configurar Authentication y Firestore, realiza la integración propuesta. No sustituyas una base de datos real por localStorage.
+
+---
+
+# 4. SISTEMA DE AUTENTICACIÓN
+
+Crear una pantalla profesional de inicio de sesión.
+
+Campos:
+
+- Correo electrónico.
+- Contraseña.
+- Mostrar u ocultar contraseña.
+- Recordar correo, sin guardar contraseñas.
+- Recuperar contraseña.
+- Acceder.
+
+Características:
+
+- Inicio de sesión mediante correo y contraseña.
+- Cierre de sesión seguro.
+- Recuperación de contraseña.
+- Gestión de sesiones.
+- Protección de rutas privadas.
+- Bloqueo de cuentas desactivadas.
+- Mensajes de error claros.
+- Protección contra intentos repetidos.
+- Control de acceso según rol.
+- Renovación y validación de sesiones.
+
+No habilitar el registro público de cuentas administrativas, docentes o alumnos.
+
+Las cuentas serán creadas desde el panel autorizado de administración.
+
+La interfaz nunca debe considerar que un usuario es administrador únicamente porque su navegador diga que tiene ese rol.
+
+La autorización se debe comprobar también en el backend.
+
+## Seguridad de roles
+
+Roles:
+
+- ADMIN.
+- TEACHER.
+- STUDENT.
+
+Utiliza custom claims o un mecanismo equivalente seguro de autorización.
+
+Los cambios de rol y las asignaciones de privilegios deben realizarse desde operaciones protegidas del servidor.
+
+No permitir que un alumno se convierta a profesor ni que un profesor se convierta a administrador modificando datos desde el navegador.
+
+---
+
+# 5. PANEL DEL ADMINISTRADOR
+
+Este es el panel con mayor nivel de permisos de toda la aplicación.
+
+El administrador debe poder gestionar toda la actividad de Sports Athletic desde una única interfaz.
+
+## Menú principal
+
+1. Resumen.
+2. Agenda de hoy y mañana.
+3. Usuarios.
+4. Alumnos.
+5. Profesores.
+6. Disciplinas.
+7. Categorías.
+8. Grupos.
+9. Horarios.
+10. Instalaciones.
+11. Asistencia.
+12. Comunicados.
+13. Notificaciones.
+14. Eventos.
+15. Inscripciones.
+16. Reportes.
+17. Contenido de la web pública.
+18. Configuración.
+19. Seguridad.
+20. Auditoría.
+
+## Dashboard administrativo
+
+Mostrar estadísticas reales obtenidas de la base de datos:
+
+- Total de alumnos activos.
+- Profesores activos.
+- Grupos existentes.
+- Disciplinas disponibles.
+- Clases programadas hoy.
+- Clases programadas mañana.
+- Asistencias.
+- Notificaciones pendientes.
+- Solicitudes de inscripción.
+- Próximos eventos.
+
+No utilices cifras inventadas como estadísticas reales.
+
+Cuando la base de datos esté vacía, muestra estados vacíos apropiados.
+
+## Gestión completa
+
+El administrador debe poder:
+
+- Crear registros.
+- Consultar registros.
+- Editar registros.
+- Desactivar registros.
+- Reactivar registros.
+- Archivar registros.
+- Eliminar registros cuando corresponda y exista autorización.
+- Consultar historiales.
+- Filtrar y buscar.
+- Exportar reportes.
+- Consultar cambios anteriores.
+
+No debe necesitar modificar código para gestionar las operaciones normales de la institución.
+
+---
+
+# 6. SISTEMA DE CREACIÓN DE USUARIOS
+
+Crear una sección llamada Gestión de usuarios.
+
+El administrador podrá crear:
+
+- Profesores.
+- Alumnos.
+
+## Formulario de creación
+
+Campos configurables:
+
+- Nombres.
+- Apellidos.
+- Correo electrónico.
+- Rol.
+- Grupo.
+- Disciplina.
+- Estado de cuenta.
+- Información adicional estrictamente necesaria.
+
+El formulario debe cambiar según el tipo de usuario.
+
+## Generación de contraseñas seguras
+
+Incluir un botón:
+
+**GENERAR CONTRASEÑA SEGURA**
+
+IMPORTANTE:
+
+No utilices Gemini ni otro modelo de IA para inventar contraseñas.
+
+La contraseña debe generarse mediante un generador criptográficamente seguro en el servidor, utilizando las funciones seguras de Node.js crypto.
+
+Requisitos:
+
+- Mínimo 20 caracteres para las contraseñas generadas.
+- Combinar letras mayúsculas, minúsculas, números y símbolos.
+- Evitar patrones predecibles.
+- Evitar contraseñas repetidas.
+- No utilizar nombres, correos ni fechas personales como base.
+- No registrar contraseñas en logs.
+- No almacenarlas en texto plano en Firestore.
+- Mostrar una contraseña temporal al administrador una única vez.
+- Obligar al usuario a establecer su propia contraseña en el primer acceso.
+
+También implementar una opción preferente de invitación mediante un enlace individual de activación y establecimiento de contraseña.
+
+El enlace debe tener expiración y no permitir su reutilización después de completarse la activación.
+
+Para el envío de correos, utilizar un proveedor configurado mediante secretos del servidor. Si no existe configuración de correo, mostrarlo claramente y ofrecer una alternativa manual segura. No simular envíos exitosos.
+
+## Seguridad de la creación de cuentas
+
+La creación de cuentas debe ejecutarse desde el backend utilizando Firebase Admin SDK.
+
+No crear cuentas administrativas ni de otros usuarios directamente desde el SDK público del navegador.
+
+El administrador podrá:
+
+- Restablecer accesos.
+- Desactivar cuentas.
+- Reactivar cuentas.
+- Revocar sesiones cuando corresponda.
+- Consultar el último acceso.
+- Reenviar invitaciones.
+- Consultar el estado de activación.
+
+No permitir el auto-registro público.
+
+---
+
+# 7. PANEL DEL PROFESOR
+
+Crear un panel independiente, moderno y sencillo.
+
+## Inicio
+
+Mostrar:
+
+- Bienvenida.
+- Nombre del profesor.
+- Foto, si está disponible.
+- Entrenamiento de hoy.
+- Entrenamientos de mañana.
+- Próximos horarios.
+- Avisos importantes.
+- Notificaciones pendientes.
+
+## Menú
+
+1. Inicio.
+2. Mi calendario.
+3. Mis horarios.
+4. Mis grupos.
+5. Mis alumnos.
+6. Asistencia.
+7. Comunicados.
+8. Eventos.
+9. Mi perfil.
+
+## Funciones
+
+El profesor podrá:
+
+- Consultar sus grupos asignados.
+- Consultar sus listas de alumnos autorizadas.
+- Consultar horarios.
+- Registrar asistencia.
+- Consultar historiales de asistencia de sus grupos.
+- Publicar avisos en sus grupos, según permisos.
+- Consultar modificaciones de horarios.
+- Recibir avisos de cancelaciones.
+- Solicitar cambios de horario.
+- Registrar observaciones deportivas apropiadas.
+- Consultar actividades y eventos.
+
+El profesor NO podrá:
+
+- Crear administradores.
+- Modificar roles.
+- Cambiar permisos.
+- Crear o eliminar cuentas administrativas.
+- Cambiar horarios oficiales directamente.
+- Modificar profesores ajenos.
+- Consultar datos privados de alumnos que no tenga asignados.
+
+Las solicitudes de cambio de horario deben pasar por aprobación administrativa.
+
+---
+
+# 8. PANEL DEL ALUMNO
+
+Diseñar una interfaz especialmente sencilla y optimizada para móviles.
+
+## Inicio
+
+Mostrar:
+
+- Bienvenida personalizada.
+- Próxima clase.
+- Entrenamiento de hoy.
+- Entrenamiento de mañana.
+- Nombre del profesor asignado.
+- Grupo.
+- Disciplina.
+- Lugar de entrenamiento.
+- Avisos importantes.
+- Notificaciones pendientes.
+
+## Menú
+
+1. Inicio.
+2. Mi horario.
+3. Mi calendario.
+4. Mi asistencia.
+5. Comunicados.
+6. Eventos.
+7. Mi perfil.
+
+## Funciones
+
+El alumno podrá:
+
+- Consultar su horario semanal.
+- Consultar cambios de horarios.
+- Saber si una clase fue cancelada.
+- Consultar quién es su profesor.
+- Consultar su grupo.
+- Consultar su historial personal de asistencia.
+- Recibir notificaciones.
+- Consultar avisos.
+- Consultar próximos eventos.
+- Modificar los datos básicos de su perfil que estén permitidos.
+
+Un alumno no podrá consultar expedientes personales ni información privada de otros alumnos.
+
+Si se trata de menores de edad, limitar los datos almacenados a lo estrictamente necesario y mantener cualquier información de tutores bajo acceso autorizado.
+
+---
+
+# 9. SISTEMA CENTRAL DE HORARIOS
+
+Esta sección debe ser una de las más completas.
+
+El administrador debe tener control total de la programación deportiva.
+
+## Crear horarios
+
+Permitir configurar:
+
+- Disciplina.
+- Categoría.
+- Grupo.
+- Profesor.
+- Día.
+- Hora de inicio.
+- Hora de finalización.
+- Instalación.
+- Capacidad, si corresponde.
+- Estado.
+- Observaciones administrativas.
+
+## Editar horarios
+
+El administrador debe poder:
+
+- Cambiar días.
+- Cambiar horas.
+- Cambiar duración.
+- Cambiar grupos.
+- Cambiar profesores.
+- Cambiar instalaciones.
+- Modificar la capacidad.
+- Suspender clases.
+- Reactivar clases.
+- Duplicar horarios.
+- Crear calendarios especiales.
+- Programar cambios para fechas futuras.
+
+Los alumnos y profesores deben visualizar automáticamente los cambios que les correspondan.
+
+## Vista de calendario
+
+Implementar:
+
+- Vista diaria.
+- Vista semanal.
+- Vista mensual.
+- Filtros por profesor.
+- Filtros por grupo.
+- Filtros por disciplina.
+- Filtros por instalación.
+- Búsqueda.
+
+## Evitar conflictos
+
+Antes de guardar un horario, comprobar:
+
+- Que un profesor no esté asignado simultáneamente a dos clases.
+- Que una instalación no tenga dos actividades incompatibles.
+- Que un grupo no tenga dos clases simultáneas.
+- Que las horas de inicio y finalización sean válidas.
+- Que las fechas sean correctas.
+
+Mostrar los conflictos de manera clara y ofrecer una forma de resolverlos.
+
+No guardar una programación incompatible sin una autorización administrativa explícita y una justificación cuando corresponda.
+
+## Clases recurrentes y excepciones
+
+Separar los horarios semanales recurrentes de las sesiones concretas.
+
+Permitir excepciones para:
+
+- Cancelaciones.
+- Cambios de horario.
+- Cambios de ubicación.
+- Entrenamientos extraordinarios.
+- Feriados.
+- Vacaciones.
+
+No destruir todo un horario recurrente cuando solamente se cancela una sesión.
+
+---
+
+# 10. AGENDA OBLIGATORIA AL ENTRAR AL PANEL ADMINISTRATIVO
+
+Esta funcionalidad es prioritaria.
+
+Cada vez que el administrador acceda a su panel principal, la primera pantalla funcional debe ser la agenda de la academia.
+
+No debe aterrizar directamente en estadísticas genéricas ignorando las clases.
+
+## Agenda de hoy
+
+Mostrar:
+
+- Todas las clases programadas.
+- Horas.
+- Grupos.
+- Profesores.
+- Disciplinas.
+- Instalaciones.
+- Estado de cada sesión.
+- Clases modificadas.
+- Clases canceladas.
+
+## Agenda de mañana
+
+Mostrar exactamente los mismos datos para el día siguiente.
+
+## Organización
+
+Incluir dos pestañas destacadas:
+
+- HOY.
+- MAÑANA.
+
+Ordenar cronológicamente las sesiones.
+
+Utilizar colores y etiquetas para diferenciar:
+
+- Programada.
+- En curso.
+- Finalizada.
+- Modificada.
+- Cancelada.
+
+Si no existen entrenamientos, mostrar un mensaje informativo.
+
+## Acciones rápidas
+
+Desde la agenda, el administrador podrá:
+
+- Editar una clase.
+- Cambiar profesor.
+- Cambiar hora.
+- Cambiar lugar.
+- Cancelar una sesión.
+- Publicar un aviso.
+- Consultar alumnos del grupo.
+
+La agenda debe obtener sus datos reales de Firestore.
+
+Debe actualizarse al recibir cambios en tiempo real.
+
+**Orden de entrada:** si existen avisos obligatorios pendientes para el propio administrador, debe revisarlos primero. Después, la agenda de hoy y mañana será la primera pantalla del panel administrativo.
+
+---
+
+# 11. SISTEMA DE CANCELACIÓN DE CLASES
+
+Implementar un proceso de cancelación completo.
+
+El administrador podrá seleccionar:
+
+- Una clase.
+- Varias clases.
+- Un grupo.
+- Una disciplina.
+- Todos los grupos.
+
+También debe poder elegir un período o fechas específicas.
+
+## Formulario de cancelación
+
+Campos:
+
+- Fecha afectada.
+- Horario afectado.
+- Grupos afectados.
+- Profesores afectados.
+- Motivo obligatorio.
+- Información adicional.
+- Fecha de publicación.
+- Si requiere confirmación obligatoria de lectura.
+- Canales de notificación disponibles.
+
+## Ejemplos de motivos
+
+- Mantenimiento de instalaciones.
+- Problemas con las instalaciones.
+- Suspensión por decisión administrativa.
+- Cambio de programación.
+- Actividad institucional.
+- Otro motivo.
+
+El administrador también podrá escribir su propio motivo.
+
+## Antes de confirmar
+
+Mostrar un resumen de:
+
+- Clases afectadas.
+- Alumnos afectados.
+- Profesores afectados.
+- Horarios cancelados.
+- Mensaje que recibirán los usuarios.
+
+Solicitar confirmación administrativa para publicar.
+
+Una vez confirmada:
+
+1. Registrar la cancelación.
+2. Actualizar las sesiones afectadas.
+3. Mantener el horario original en el historial.
+4. Crear el comunicado oficial.
+5. Crear las notificaciones correspondientes.
+6. Generar las confirmaciones de lectura pendientes.
+7. Mostrar el cambio en las agendas de los usuarios.
+
+No enviar notificaciones a personas que no estén afectadas, salvo que el administrador seleccione expresamente toda la institución.
+
+---
+
+# 12. SISTEMA DE NOTIFICACIONES OBLIGATORIAS
+
+Esta es una de las funcionalidades más importantes de toda la plataforma.
+
+Quiero un sistema de comunicados con confirmación de lectura.
+
+Cuando se publique una cancelación o un aviso marcado como obligatorio, los usuarios afectados deberán revisarlo al entrar en la plataforma.
+
+## Tipos de notificaciones
+
+- Informativas.
+- Importantes.
+- Urgentes.
+- Obligatorias.
+
+Los avisos normales no deben bloquear el uso de la aplicación.
+
+Los avisos obligatorios deben activar el sistema de confirmación.
+
+## Pantalla obligatoria
+
+Cuando un usuario inicie sesión y tenga un comunicado obligatorio pendiente, mostrar una pantalla modal prioritaria.
+
+El modal debe contener:
+
+- Identidad visual oficial.
+- Título del comunicado.
+- Fecha de publicación.
+- Motivo.
+- Fecha afectada.
+- Grupos afectados.
+- Mensaje completo.
+- Instrucciones.
+- Información adicional.
+- Botón de confirmación.
+
+No permitir que el usuario ignore el aviso pulsando fuera del modal.
+
+No permitir cerrarlo con Escape ni mediante una X.
+
+No permitir acceder al contenido protegido del panel mientras el aviso obligatorio continúe pendiente.
+
+Los datos del comunicado deben poder leerse completamente en PC y móvil.
+
+## Sistema de confirmación con espera de cinco segundos
+
+Implementar el siguiente comportamiento:
+
+1. El usuario entra a la web.
+2. El sistema consulta sus avisos obligatorios pendientes.
+3. Aparece el comunicado.
+4. Comienza una cuenta regresiva de cinco segundos.
+5. El usuario debe desplazarse hasta el final del comunicado cuando su contenido supere el espacio visible.
+6. El botón permanece desactivado hasta que se cumplan ambas condiciones:
+   - Haber transcurrido al menos cinco segundos.
+   - Haber llegado al final del contenido, cuando exista desplazamiento.
+7. Una vez habilitado, aparece el botón:
+
+**ACEPTAR Y CONFIRMAR LECTURA**
+
+8. El usuario pulsa el botón.
+9. El backend valida la confirmación.
+10. Se registra el usuario, comunicado, versión y fecha y hora.
+11. El aviso pasa al estado confirmado.
+
+La cuenta regresiva no debe depender únicamente de un contador manipulable del navegador. El backend debe emitir un instante de apertura y comprobar que han transcurrido al menos cinco segundos según su propio reloj.
+
+Si se recarga la página antes de confirmar, el aviso debe seguir pendiente y el proceso debe iniciarse correctamente de nuevo.
+
+La confirmación significa que el usuario declara haber leído el comunicado. No representa necesariamente que esté de acuerdo con él.
+
+## Si aparece un nuevo comunicado
+
+Si un administrador publica una nueva versión de un comunicado obligatorio:
+
+- Crear una nueva versión.
+- Generar una nueva obligación de lectura para los destinatarios afectados.
+- No considerar suficiente la confirmación de una versión anterior.
+- Mostrar nuevamente el aviso cuando corresponda.
+
+## Si el comunicado se modifica
+
+Guardar:
+
+- Versión anterior.
+- Versión nueva.
+- Fecha de modificación.
+- Autor de la modificación.
+- Motivo del cambio.
+
+Nunca borrar silenciosamente el historial.
+
+## Comunicados de usuarios conectados
+
+Si un aviso obligatorio se publica mientras un alumno o profesor tiene la plataforma abierta, actualizar la interfaz en tiempo real y mostrar el aviso prioritario sin esperar a que vuelva a iniciar sesión.
+
+---
+
+# 13. CENTRO DE NOTIFICACIONES Y CANALES
+
+Implementar tres canales.
+
+## A. Notificaciones internas
+
+Obligatorias como funcionalidad base.
+
+- Centro de notificaciones.
+- Avisos pendientes.
+- Avisos leídos.
+- Avisos obligatorios.
+- Historial.
+- Enlaces al contenido relacionado.
+
+Los avisos pendientes no deben desaparecer por cerrar sesión.
+
+## B. Notificaciones push
+
+Preparar una integración con Firebase Cloud Messaging.
+
+Cuando esté correctamente configurada:
+
+- Enviar avisos push.
+- Permitir suscripción voluntaria.
+- Gestionar permisos.
+- Gestionar tokens.
+- Eliminar tokens inválidos.
+- Evitar enviar duplicados.
+- Respetar las preferencias del usuario.
+
+La plataforma debe funcionar aunque un navegador no admita notificaciones push.
+
+## C. Correo electrónico
+
+Preparar integración con un servicio de correo mediante variables secretas.
+
+Enviar correos para:
+
+- Invitaciones.
+- Recuperación de acceso.
+- Cancelaciones importantes.
+- Modificaciones importantes.
+- Avisos seleccionados por administración.
+
+No afirmar que un correo fue enviado cuando el servicio no esté configurado o el proveedor devuelva un error.
+
+## Preferencias
+
+El usuario podrá ajustar las notificaciones normales.
+
+Sin embargo, desactivar las notificaciones push no debe eliminar la obligación de revisar un aviso obligatorio dentro de la web.
+
+---
+
+# 14. SEGUIMIENTO DE LECTURAS
+
+El administrador tendrá un apartado para consultar el estado de todos sus comunicados.
+
+Mostrar una tabla con:
+
+- Nombre del usuario.
+- Correo.
+- Rol.
+- Grupo.
+- Estado de lectura.
+- Fecha de confirmación.
+- Versión confirmada.
+
+Estados:
+
+- Pendiente.
+- Entregado.
+- Abierto.
+- Confirmado.
+- Fallido.
+
+No registrar como confirmado a un usuario simplemente porque recibió una notificación.
+
+Solo considerar confirmado cuando el backend valide su acción.
+
+## Estadísticas
+
+Mostrar:
+
+- Destinatarios.
+- Confirmaciones.
+- Pendientes.
+- Porcentaje de confirmación.
+- Errores de entrega.
+
+Permitir filtros por:
+
+- Comunicado.
+- Grupo.
+- Profesor.
+- Alumno.
+- Fecha.
+- Estado.
+
+---
+
+# 15. CONTROL DE ASISTENCIA
+
+Crear un módulo centralizado.
+
+El profesor podrá registrar:
+
+- Presente.
+- Ausente.
+- Tardanza.
+- Justificado.
+
+Cada registro debe asociarse a una sesión concreta.
+
+El sistema debe permitir:
+
+- Consultar asistencias por fecha.
+- Consultar por grupo.
+- Consultar por alumno.
+- Consultar por profesor autorizado.
+- Consultar historiales.
+- Generar reportes.
+- Corregir registros con justificación.
+
+El administrador podrá corregir datos incorrectos dejando un registro de auditoría con el valor anterior y el nuevo.
+
+No permitir que un alumno modifique su propia asistencia.
+
+---
+
+# 16. DISCIPLINAS, CATEGORÍAS Y GRUPOS
+
+El administrador podrá crear disciplinas y categorías sin modificar código.
+
+## Disciplinas
+
+Campos:
+
+- Nombre.
+- Descripción.
+- Fotografía opcional.
+- Estado.
+- Información pública.
+
+## Categorías
+
+Campos:
+
+- Nombre.
+- Descripción.
+- Reglas y requisitos configurables.
+- Estado.
+
+No inventar límites de edad ni requisitos deportivos.
+
+## Grupos
+
+Campos:
+
+- Nombre.
+- Disciplina.
+- Categoría.
+- Profesor asignado.
+- Alumnos.
+- Horarios.
+- Instalación.
+- Capacidad.
+- Estado.
+
+Permitir trasladar alumnos entre grupos mediante operaciones administrativas auditadas.
+
+No borrar sus historiales de asistencia al cambiarlos de grupo.
+
+---
+
+# 17. EVENTOS Y COMPETENCIAS
+
+Crear un módulo para gestionar eventos.
+
+El administrador podrá:
+
+- Crear eventos.
+- Editar eventos.
+- Publicar eventos.
+- Programar fechas.
+- Asignar ubicaciones.
+- Seleccionar participantes.
+- Publicar resultados autorizados.
+- Cancelar eventos.
+- Notificar a los participantes.
+
+Los profesores podrán consultar los eventos de sus grupos.
+
+Los alumnos podrán consultar los eventos en los que estén autorizados para participar.
+
+No inventar resultados deportivos ni reconocimientos.
+
+---
+
+# 18. GESTIÓN DEL SITIO PÚBLICO
+
+El administrador debe poder actualizar el contenido de la página sin tocar código.
+
+Crear un CMS administrativo sencillo.
+
+Permitir gestionar:
+
+- Logo.
+- Fotografías.
+- Texto institucional.
+- Información de contacto.
+- Redes sociales.
+- Ubicación.
+- Disciplinas públicas.
+- Horarios informativos.
+- Galería.
+- Noticias.
+- Preguntas frecuentes.
+- Anuncios públicos.
+
+Toda publicación deberá contar con una previsualización antes de hacerse visible.
+
+El administrador podrá publicar, despublicar, editar y archivar contenido.
+
+No mostrar información privada de estudiantes o profesores en páginas públicas.
+
+---
+
+# 19. INSCRIPCIONES
+
+Crear un formulario público configurable.
+
+Campos mínimos:
+
+- Nombres.
+- Apellidos.
+- Correo de contacto.
+- Información de contacto necesaria.
+- Disciplina solicitada.
+- Categoría solicitada.
+- Mensaje opcional.
+
+Para menores de edad, incorporar el procedimiento que defina la institución para la intervención del padre, madre o tutor.
+
+No solicitar documentos personales, información médica ni datos sensibles que no sean indispensables.
+
+Las solicitudes deben aparecer en administración con estados:
+
+- Nueva.
+- En revisión.
+- Aprobada.
+- Rechazada.
+- En espera.
+
+La aprobación no debe crear automáticamente permisos administrativos.
+
+El administrador decidirá cuándo crear la cuenta del alumno y asignarle un grupo.
+
+---
+
+# 20. AUDITORÍA Y SEGURIDAD
+
+Crear un módulo de auditoría no editable desde los paneles normales.
+
+Registrar eventos relevantes:
+
+- Inicios de sesión.
+- Intentos fallidos.
+- Creación de usuarios.
+- Desactivación de cuentas.
+- Cambios de rol.
+- Modificaciones de horarios.
+- Cancelaciones.
+- Cambios de profesores.
+- Cambios de grupos.
+- Publicación de comunicados.
+- Confirmaciones de lectura.
+- Cambios de configuración.
+
+Cada registro debe incluir:
+
+- Identificador de acción.
+- Usuario responsable.
+- Fecha y hora del servidor.
+- Acción realizada.
+- Tipo de entidad.
+- Identificador de entidad.
+- Valores anteriores y posteriores cuando corresponda.
+- Resultado.
+
+No almacenar contraseñas, tokens, secretos ni información privada innecesaria en auditoría.
+
+## Protecciones obligatorias
+
+- Autorización en backend.
+- Firestore Security Rules restrictivas.
+- Validación de entradas en servidor.
+- Consultas limitadas por usuario y rol.
+- Protección contra escalamiento de privilegios.
+- Límites de intentos de inicio de sesión.
+- Gestión segura de sesiones.
+- Control de solicitudes administrativas.
+- Confirmación para acciones destructivas.
+- Registro de modificaciones críticas.
+- Evitar exposición de datos entre alumnos.
+- No confiar en el estado del frontend como control de seguridad.
+
+Los usuarios no deben poder modificar directamente sus roles, permisos, estados de confirmación ni registros administrativos protegidos.
+
+## Primer administrador
+
+No crear un usuario administrador con una contraseña predeterminada.
+
+No insertar credenciales de ejemplo que funcionen en producción.
+
+Implementar un procedimiento de inicialización controlado para crear el primer administrador, por ejemplo mediante una operación de servidor protegida por un secreto de un solo uso o un procedimiento administrativo manual documentado.
+
+Desactivar el procedimiento de inicialización cuando haya finalizado.
+
+---
+
+# 21. MODELO DE BASE DE DATOS
+
+Diseña una estructura escalable en Firestore.
+
+Como mínimo, contemplar estas colecciones:
+
+- users
+- students
+- teachers
+- disciplines
+- categories
+- groups
+- facilities
+- scheduleTemplates
+- classSessions
+- scheduleExceptions
+- attendance
+- announcements
+- announcementVersions
+- notificationDeliveries
+- notificationAcknowledgements
+- notificationPreferences
+- events
+- enrollmentRequests
+- websiteContent
+- appSettings
+- auditLogs
+
+Cada documento debe tener identificadores estables, campos tipados y fechas del servidor.
+
+Diseñar las relaciones entre entidades correctamente.
+
+Evitar datos duplicados innecesarios.
+
+Utilizar paginación para tablas grandes.
+
+Incluir índices de Firestore cuando sean necesarios.
+
+Preparar reglas de seguridad para cada colección.
+
+Los registros de confirmación de lectura deben asociarse a la identidad autenticada y a la versión específica de cada comunicado.
+
+---
+
+# 22. FECHA Y HORA
+
+La institución se encuentra en Lambayeque, Perú.
+
+Utilizar la zona horaria:
+
+America/Lima
+
+Requisitos:
+
+- Mostrar fechas en formato español peruano.
+- Mostrar horas en formato de 12 horas cuando resulte apropiado.
+- Guardar timestamps de forma consistente.
+- Realizar las comparaciones importantes de tiempo desde el servidor.
+- Evitar errores por diferencias horarias.
+- Mostrar correctamente los días de hoy y mañana.
+- Programar notificaciones para las fechas correspondientes.
+- Manejar correctamente cambios de fecha y sesiones recurrentes.
+
+La zona horaria debe ser configurable en el futuro.
+
+---
+
+# 23. DISEÑO VISUAL Y EXPERIENCIA DE USUARIO
+
+Quiero una aplicación deportiva premium, profesional y moderna.
+
+No debe parecer una plantilla genérica sin personalidad.
+
+## Diseño
+
+- Diseño responsive.
+- Prioridad a móviles.
+- Sidebar profesional en escritorio.
+- Navegación adaptada a móviles.
+- Tarjetas modernas.
+- Tablas legibles.
+- Calendarios visuales.
+- Gráficas útiles.
+- Transiciones suaves.
+- Estados de carga.
+- Estados vacíos.
+- Mensajes de error.
+- Confirmaciones.
+- Formularios organizados.
+- Modales accesibles.
+
+Utilizar el logo adjunto y adaptar la paleta a la identidad visual real.
+
+No asumir colores si todavía no he proporcionado el logo.
+
+## Diferenciación de paneles
+
+El administrador debe tener una interfaz con herramientas completas de gestión.
+
+El profesor debe tener una interfaz centrada en entrenamientos, horarios y asistencia.
+
+El alumno debe tener una interfaz sencilla centrada en su horario y comunicados.
+
+No mostrar menús que el rol no puede utilizar.
+
+## Diseño adaptable
+
+La plataforma debe funcionar correctamente en:
+
+- Computadoras.
+- Laptops.
+- Tablets.
+- Teléfonos Android.
+- Navegadores móviles.
+
+Preparar la aplicación como PWA instalable cuando sea viable.
+
+---
+
+# 24. IA COMO FUNCIONALIDAD COMPLEMENTARIA
+
+Se puede incorporar Gemini como asistente administrativo opcional.
+
+Ejemplos:
+
+- Ayudar a redactar comunicados.
+- Resumir estadísticas de asistencia.
+- Preparar borradores de informes.
+- Sugerir una organización de actividades.
+- Ayudar a redactar noticias.
+
+Reglas:
+
+1. La IA no debe publicar comunicados automáticamente.
+2. Un administrador debe revisar y aprobar cualquier contenido generado.
+3. La IA no debe inventar datos deportivos.
+4. La IA no debe decidir cancelaciones.
+5. La IA no debe asignar roles.
+6. La IA no debe crear permisos administrativos.
+7. La IA no debe inventar horarios ni disponibilidad.
+8. La IA no debe generar contraseñas de seguridad.
+
+Todas las llamadas a Gemini deben realizarse desde el servidor y utilizar secretos protegidos.
+
+El asistente no debe tener capacidad de ejecutar acciones críticas sin una autorización explícita del administrador.
+
+---
+
+# 25. PRIVACIDAD Y PROTECCIÓN DE INFORMACIÓN
+
+La plataforma puede contener información de niños y jóvenes.
+
+Por ello:
+
+- Minimizar los datos personales.
+- Restringir el acceso por rol.
+- No crear directorios públicos de alumnos.
+- No publicar correos personales.
+- No publicar teléfonos privados sin autorización.
+- No mostrar listas completas de alumnos públicamente.
+- No exponer información de grupos a usuarios ajenos.
+- No incluir información sensible en notificaciones push.
+- Evitar que imágenes privadas aparezcan en la galería pública.
+- Proporcionar controles administrativos de privacidad.
+- Preparar textos de privacidad y consentimiento para revisión institucional.
+
+No afirmar que la aplicación cumple automáticamente con todas las obligaciones legales. La institución deberá revisar y aprobar sus políticas antes de utilizar información real de menores.
+
+---
+
+# 26. FUNCIONAMIENTO SIN ERRORES
+
+No quiero botones decorativos.
+
+Cada botón debe ejecutar una acción real.
+
+Cada formulario debe validar correctamente sus datos.
+
+Cada operación debe contemplar:
+
+- Cargando.
+- Éxito.
+- Error.
+- Reintento cuando corresponda.
+- Confirmación.
+- Actualización de interfaz.
+- Persistencia en la base de datos.
+
+No utilizar datos ficticios como si fueran información real.
+
+No dejar funcionalidades importantes implementadas únicamente con localStorage.
+
+No ocultar errores importantes.
+
+No utilizar datos de prueba en producción.
+
+Cuando una integración externa no esté configurada, indicar claramente qué falta y mostrar el estado correspondiente.
+
+---
+
+# 27. PRUEBAS OBLIGATORIAS
+
+Antes de considerar terminado el proyecto, verificar las siguientes situaciones:
+
+## Autenticación
+
+- Un alumno puede iniciar sesión.
+- Un profesor puede iniciar sesión.
+- Un administrador puede iniciar sesión.
+- Un usuario desactivado no puede acceder.
+- Un alumno no puede acceder al panel administrativo.
+- Un profesor no puede ejecutar operaciones administrativas.
+
+## Usuarios
+
+- El administrador puede crear alumnos.
+- El administrador puede crear profesores.
+- El generador de contraseñas utiliza aleatoriedad criptográfica.
+- La contraseña temporal no queda almacenada en texto plano.
+- Se exige cambiar la contraseña inicial.
+- El sistema impide crear privilegios administrativos por una operación no autorizada.
+
+## Horarios
+
+- El administrador crea horarios.
+- El administrador modifica horarios.
+- Los cambios aparecen en los paneles afectados.
+- Los conflictos de profesores se detectan.
+- Los conflictos de instalaciones se detectan.
+- Los cambios de mañana se reflejan en la agenda correspondiente.
+
+## Cancelaciones
+
+- El administrador cancela una clase.
+- Se actualiza la sesión afectada.
+- Se conserva el historial.
+- Se generan notificaciones.
+- Se notifica solamente a los usuarios afectados.
+- Las sesiones no relacionadas permanecen intactas.
+
+## Confirmaciones obligatorias
+
+- El usuario recibe el aviso.
+- El aviso aparece al entrar.
+- No se puede cerrar manualmente.
+- El botón permanece desactivado durante los primeros cinco segundos.
+- Se requiere llegar al final del contenido desplazable.
+- El servidor rechaza confirmaciones prematuras.
+- El servidor registra la identidad correcta.
+- El usuario no puede confirmar en nombre de otro.
+- El aviso permanece pendiente después de cerrar sesión.
+- Una nueva versión exige una nueva confirmación.
+- El administrador puede consultar las confirmaciones.
+
+## Sincronización
+
+- Los cambios se reflejan correctamente en tiempo real.
+- No se duplican las notificaciones por reconexiones.
+- Los datos permanecen después de cerrar el navegador.
+- Los estados se mantienen entre dispositivos.
+
+## Seguridad
+
+- Las reglas de Firestore se verifican.
+- Los endpoints administrativos se protegen.
+- No hay claves secretas en el frontend.
+- No se pueden modificar roles desde el navegador.
+- No se pueden falsificar registros de lectura.
+- No se pueden consultar datos privados de otros alumnos.
+
+---
+
+# 28. ENTREGA DEL PROYECTO
+
+Quiero que construyas la aplicación completa en el proyecto actual de Google AI Studio.
+
+No te limites a describir cómo se haría.
+
+No entregues únicamente una lista de archivos.
+
+No termines después de crear el dashboard principal.
+
+Implementa progresivamente todas las secciones y conecta sus operaciones con la infraestructura real.
+
+Al terminar:
+
+1. Revisa toda la estructura del proyecto.
+2. Comprueba la configuración del frontend.
+3. Comprueba el backend.
+4. Comprueba Firebase Authentication.
+5. Comprueba Firestore.
+6. Comprueba las reglas de seguridad.
+7. Comprueba los permisos por rol.
+8. Comprueba la creación segura de usuarios.
+9. Comprueba las operaciones de horarios.
+10. Comprueba las cancelaciones.
+11. Comprueba las notificaciones.
+12. Comprueba el sistema de cinco segundos.
+13. Ejecuta las pruebas disponibles.
+14. Ejecuta el proceso de compilación.
+15. Corrige los errores encontrados.
+16. Repite las pruebas después de corregirlos.
+
+No afirmes que una función está terminada si solamente existe su interfaz.
+
+No afirmes que las notificaciones push o los correos funcionan si no se han configurado y probado sus servicios externos.
+
+Genera también documentación que incluya:
+
+- Arquitectura.
+- Estructura de archivos.
+- Configuración.
+- Variables de entorno.
+- Inicialización del primer administrador.
+- Configuración de Firebase.
+- Reglas de seguridad.
+- Configuración de correo.
+- Configuración de notificaciones push.
+- Pruebas.
+- Procedimiento de mantenimiento.
+
+No publiques ni despliegues la aplicación sin autorización expresa.
+
+---
+
+# 29. RESULTADO FINAL ESPERADO
+
+Una plataforma llamada:
+
+**SPORTS ATHLETIC LAMBAYEQUE**
+
+Con:
+
+- Sitio web institucional.
+- Panel de administrador.
+- Panel de profesores.
+- Panel de alumnos.
+- Autenticación segura.
+- Gestión de cuentas.
+- Generación segura de contraseñas.
+- Administración de disciplinas.
+- Categorías.
+- Grupos.
+- Horarios completamente editables.
+- Calendario de entrenamientos.
+- Agenda administrativa de hoy y mañana.
+- Cancelaciones.
+- Avisos obligatorios.
+- Confirmación de lectura con espera de cinco segundos.
+- Notificaciones internas.
+- Notificaciones push configurables.
+- Notificaciones por correo configurables.
+- Control de asistencia.
+- Eventos.
+- Inscripciones.
+- Centro de auditoría.
+- Gestión del sitio público.
+- Base de datos persistente.
+- Seguridad por roles.
+- Interfaz responsive.
+
+**PRIORIDAD ABSOLUTA:** construir una aplicación funcional, segura, mantenible y coherente. No sacrifiques seguridad ni funcionamiento por conseguir una apariencia visual atractiva.
+
+Primero analiza mis materiales adjuntos. Después construye el proyecto respetando toda esta especificación y verifica cada módulo.

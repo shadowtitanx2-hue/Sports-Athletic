@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-sportsat-d673b08d-fd25-4b84-8a9b-ab7d1d993854</string>
+    <string name="recaptcha_site_key" translatable="false">6Lfi2UcuAAAAAD_8Gph_QpXq_ZBZ_fulQs9aW9xa</string>
+</resources>
