@@ -3,14 +3,19 @@ package com.example.viewmodel
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AcademyExpansionRepos
 import com.example.data.AcademyOperationsRepository
 import com.example.data.AdminAccessCodeConfigResult
 import com.example.data.AiAssistantRepository
 import com.example.data.AuthProfileRepository
 import com.example.data.CreatedInviteResult
+import com.example.data.FinanceRepository
+import com.example.data.LiveSportsRepository
 import com.example.data.NoticeRepository
 import com.example.data.ResetAccessResult
 import com.example.data.ScheduleRepository
+import com.example.data.SportsPerformanceRepository
+import com.example.data.TrainingPlannerRepository
 import com.example.model.AcademyEvent
 import com.example.model.AcademySettings
 import com.example.model.AccountStatus
@@ -34,24 +39,39 @@ import com.example.model.NotificationDelivery
 import com.example.model.NotificationPreference
 import com.example.model.ScheduleChangeRequest
 import com.example.model.ScheduleTemplate
+import com.example.model.SessionStatus
 import com.example.model.StudentProfile
 import com.example.model.TargetAudience
 import com.example.model.TeacherProfile
 import com.example.model.TrainingGroup
 import com.example.model.UiState
 import com.example.model.UserAccount
+import com.example.model.UserCreationQuota
 import com.example.model.UserRole
 import com.example.model.WebsiteContent
+import com.example.security.AUTHORIZED_SUPER_ADMIN_EMAIL
+import com.example.security.ActiveSessionGuard
+import com.example.security.ActiveSessionSnapshot
+import com.example.security.FeatureFlags
+import com.example.security.SessionAction
+import com.example.security.SessionAuthDecision
+import com.example.security.SessionProfileLoadState
+import com.example.security.UserCreationQuotaPolicy
+import com.example.security.UserCreationQuotaSummary
 import com.example.util.AppStatusDraft
 import com.example.util.MaintenancePolicy
+import com.example.util.SalErrorClassifier
 import com.example.util.WebsiteCmsDraft
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
@@ -75,33 +95,80 @@ class AcademySessionViewModel(
     private val scheduleRepo: ScheduleRepository,
     private val noticeRepo: NoticeRepository,
     private val opsRepo: AcademyOperationsRepository,
-    private val aiRepo: AiAssistantRepository
+    private val aiRepo: AiAssistantRepository,
+    private val perfRepo: SportsPerformanceRepository,
+    val financeRepo: FinanceRepository,
+    private val liveRepo: LiveSportsRepository,
+    private val plannerRepo: TrainingPlannerRepository,
+    private val expansionRepos: AcademyExpansionRepos,
+    private val activeSessionProvider: (() -> ActiveSessionSnapshot)? = null
 ) : ViewModel() {
 
     private val uid: String = currentUser.userId
     private val role: UserRole = currentUser.parsedRole
     private val isAdmin: Boolean = role.isAdminAccess
-    val isSuperAdmin: Boolean = currentUser.isSuperAdminAccount
+    val isSuperAdmin: Boolean =
+        currentUser.parsedRole == UserRole.SUPER_ADMIN &&
+            currentUser.parsedStatus == AccountStatus.ACTIVE &&
+            currentUser.email.trim().lowercase() == AUTHORIZED_SUPER_ADMIN_EMAIL
+
+    private fun currentActiveSessionSnapshot(): ActiveSessionSnapshot {
+        val provided = activeSessionProvider?.invoke()
+        val accState = accountState.value
+        if (provided != null) {
+            val liveProfile = when (accState) {
+                is UiState.Success -> accState.data
+                is UiState.Error -> null
+                is UiState.Loading -> provided.loadedAccount
+            }
+            val liveLoadState = when (accState) {
+                is UiState.Success -> if (liveProfile != null) SessionProfileLoadState.LOADED else SessionProfileLoadState.ERROR
+                is UiState.Error -> SessionProfileLoadState.ERROR
+                is UiState.Loading -> provided.profileLoadState
+            }
+            return provided.copy(
+                loadedAccount = liveProfile,
+                profileLoadState = liveLoadState
+            )
+        }
+        val fbUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+        val liveProfile = when (accState) {
+            is UiState.Success -> accState.data
+            is UiState.Error -> null
+            is UiState.Loading -> currentUser
+        }
+        val loadState = when (accState) {
+            is UiState.Success -> if (liveProfile != null) SessionProfileLoadState.LOADED else SessionProfileLoadState.ERROR
+            is UiState.Error -> SessionProfileLoadState.ERROR
+            is UiState.Loading -> SessionProfileLoadState.LOADED
+        }
+        return ActiveSessionSnapshot(
+            authUid = fbUser?.uid,
+            authEmail = fbUser?.email,
+            emailVerified = fbUser?.isEmailVerified == true,
+            isSessionTransitioning = false,
+            profileLoadState = loadState,
+            loadedAccount = liveProfile,
+            databaseId = com.example.security.AuthAuditTracer.currentSessionContext().databaseId
+        )
+    }
+
+    private fun requireAuthorized(action: SessionAction): Boolean {
+        val decision = ActiveSessionGuard.authorize(currentActiveSessionSnapshot(), action)
+        return when (decision) {
+            is SessionAuthDecision.Allowed -> true
+            is SessionAuthDecision.Denied -> {
+                _feedbackBanner.value = decision.reason
+                false
+            }
+        }
+    }
 
     private fun <T> Flow<T>.toSafeState(
         label: String,
         initial: UiState<T> = UiState.Loading
     ): StateFlow<UiState<T>> =
-        this.map<T, UiState<T>> { UiState.Success(it) }
-            .catch { error ->
-                val fsErr = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (fsErr == null && error is CancellationException) throw error
-                val root = fsErr ?: error
-                Log.w(TAG, "Error observing $label", root)
-                emit(UiState.Error(root.localizedMessage ?: "Error al cargar $label."))
-            }
-            .stateIn(
-                scope = viewModelScope,
-                started = SharingStarted.WhileSubscribed(5000L),
-                initialValue = initial
-            )
+        toSafeSessionState(viewModelScope, uid, TAG, label, initial)
 
     val accountState: StateFlow<UiState<UserAccount?>> =
         authRepo.observeUserAccount(uid).toSafeState("perfil")
@@ -141,7 +208,17 @@ class AcademySessionViewModel(
     val eventsState = opsRepo.observeEvents(role).toSafeState("eventos")
     val enrollmentsState = opsRepo.observeEnrollmentRequests(role, uid).toSafeState("inscripciones")
     val websiteContentState = opsRepo.observeWebsiteContent().toSafeState("sitio web")
-    val appSettingsState = opsRepo.observeAppSettings().toSafeState("configuración")
+    private val appSettingsRetryNonce = MutableStateFlow(0)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val appSettingsState: StateFlow<UiState<AcademySettings?>> = appSettingsRetryNonce
+        .flatMapLatest { opsRepo.observeAppSettings() }
+        .toSafeState("configuración")
+
+    fun retryAppSettings() {
+        appSettingsRetryNonce.value += 1
+    }
+    val studentFeesState = financeRepo.observeStudentFees(role, uid).toSafeState("mensualidades")
 
     val allUsersState: StateFlow<UiState<List<UserAccount>>> =
         if (isAdmin) authRepo.observeAllUsers().toSafeState("usuarios")
@@ -150,6 +227,47 @@ class AcademySessionViewModel(
     val invitesState: StateFlow<UiState<List<MemberInvite>>> =
         if (isAdmin) authRepo.observeInvites().toSafeState("invitaciones")
         else MutableStateFlow<UiState<List<MemberInvite>>>(UiState.Success(emptyList())).asStateFlow()
+
+    val userCreationQuotaState: StateFlow<UiState<UserCreationQuota?>> =
+        if (UserCreationQuotaPolicy.isLimitedCreator(role)) {
+            authRepo.observeUserCreationQuota(uid).toSafeState("cuota de usuarios", initial = UiState.Success(null))
+        } else {
+            MutableStateFlow<UiState<UserCreationQuota?>>(UiState.Success(null)).asStateFlow()
+        }
+
+    val myCreatedInvitesState: StateFlow<UiState<List<MemberInvite>>> =
+        when {
+            isAdmin -> invitesState
+            UserCreationQuotaPolicy.isLimitedCreator(role) ->
+                authRepo.observeCreatedInvites(uid).toSafeState("mis invitaciones")
+            else -> MutableStateFlow<UiState<List<MemberInvite>>>(UiState.Success(emptyList())).asStateFlow()
+        }
+
+    val userCreationQuotaSummary: StateFlow<UserCreationQuotaSummary> = combine(
+        userCreationQuotaState,
+        appSettingsState,
+        accountState
+    ) { quotaUi, settingsUi, accountUi ->
+        val effectiveRole = (accountUi as? UiState.Success)?.data?.parsedRole ?: role
+        val remoteParentEnabled = (settingsUi as? UiState.Success)?.data?.parentPortalEnabled == true
+        val effectiveParentEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
+        val currentUsers = (quotaUi as? UiState.Success)?.data?.currentUsers ?: 0
+        UserCreationQuotaPolicy.buildSummary(
+            creatorUid = uid,
+            creatorRole = effectiveRole,
+            currentUsers = currentUsers,
+            parentPortalEnabled = effectiveParentEnabled
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = UserCreationQuotaPolicy.buildSummary(
+            creatorUid = uid,
+            creatorRole = role,
+            currentUsers = 0,
+            parentPortalEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(false)
+        )
+    )
 
     val adminAccessCodesState: StateFlow<UiState<List<AdminAccessCode>>> =
         if (isAdmin) authRepo.observeAdminAccessCodes(isSuperAdmin, currentUser.email).toSafeState("códigos de acceso")
@@ -183,20 +301,301 @@ class AcademySessionViewModel(
         initialValue = emptyList()
     )
 
+    private val effectiveStudentGroupIdFlow: Flow<String> = combine(
+        accountState,
+        groupsState
+    ) { accState, grpState ->
+        val liveUser = (accState as? UiState.Success)?.data ?: currentUser
+        val groups = (grpState as? UiState.Success)?.data.orEmpty()
+        liveUser.groupId.trim().ifBlank {
+            groups.firstOrNull { uid in it.studentUids }?.id.orEmpty().trim()
+        }
+    }
+
     private fun isTargetedToUser(ann: Announcement, user: UserAccount): Boolean {
+        if (!ann.active) return false
+        if (!user.parsedRole.isAdminAccess) {
+            if (ann.publishStatus.equals("SCHEDULED", ignoreCase = true)) return false
+            val today = com.example.util.LimaTime.todayDateStr()
+            if (ann.expiresAtIso.isNotBlank() && ann.expiresAtIso.take(10) < today) return false
+        }
         if (ann.targetUids.isNotEmpty()) {
             return user.userId in ann.targetUids
+        }
+        val groups = (groupsState.value as? UiState.Success)?.data.orEmpty()
+        val effectiveGroupId = user.groupId.trim().ifBlank {
+            groups.firstOrNull { user.userId in it.studentUids }?.id.orEmpty().trim()
         }
         return when (ann.parsedAudience) {
             TargetAudience.ALL -> true
             TargetAudience.STUDENTS -> user.parsedRole == UserRole.STUDENT
             TargetAudience.TEACHERS -> user.parsedRole == UserRole.TEACHER
-            TargetAudience.GROUP -> ann.targetGroupId.isNotBlank() && ann.targetGroupId == user.groupId
+            TargetAudience.GROUP -> ann.targetGroupId.isNotBlank() && ann.targetGroupId == effectiveGroupId
+            TargetAudience.CATEGORY -> ann.targetCategoryId.isNotBlank() && ann.targetCategoryId == user.categoryId
+            TargetAudience.DISCIPLINE -> ann.targetDisciplineId.isNotBlank() && ann.targetDisciplineId == user.disciplineId
         }
     }
 
     private val _feedbackBanner = MutableStateFlow<String?>(null)
     val feedbackBanner: StateFlow<String?> = _feedbackBanner.asStateFlow()
+
+    val guardian: GuardianCoordinator = GuardianCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        guardianRepo = expansionRepos.guardianRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher
+    )
+
+    val institutional: InstitutionalCoordinator = InstitutionalCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        institutionalRepo = expansionRepos.institutionalRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg }
+    )
+
+    private fun resolveGuardianUids(studentUids: Collection<String>): List<String> {
+        val remoteEnabled = (appSettingsState.value as? UiState.Success)?.data?.parentPortalEnabled == true
+        if (!com.example.security.FeatureFlags.isParentPortalEffectivelyEnabled(remoteEnabled)) {
+            return emptyList()
+        }
+        val targetSet = studentUids.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (targetSet.isEmpty()) return emptyList()
+        val links = (guardian.allLinksState.value as? UiState.Success)?.data.orEmpty()
+        return links
+            .filter {
+                it.parsedStatus == com.example.model.GuardianLinkStatus.ACTIVE &&
+                    it.studentUid.trim() in targetSet
+            }
+            .map { it.guardianUid.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    private fun resolveGroupMemberUids(groupId: String): List<String> {
+        val target = groupId.trim()
+        if (target.isBlank()) return emptyList()
+        val fromGroup = (groupsState.value as? UiState.Success)?.data.orEmpty()
+            .filter { it.id == target }
+            .flatMap { it.studentUids }
+        val fromStudents = (studentsState.value as? UiState.Success)?.data.orEmpty()
+            .filter { it.groupId == target }
+            .map { it.userId }
+        return (fromGroup + fromStudents)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    private fun resolveAdminUids(): List<String> =
+        (allUsersState.value as? UiState.Success)?.data.orEmpty()
+            .filter { it.parsedStatus == AccountStatus.ACTIVE && it.parsedRole.isAdminAccess }
+            .map { it.userId.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    private fun resolveAllActiveMemberUids(): List<String> {
+        val memberRoles = setOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.ADMIN, UserRole.SUPER_ADMIN)
+        return (allUsersState.value as? UiState.Success)?.data.orEmpty()
+            .filter { it.parsedStatus == AccountStatus.ACTIVE && it.parsedRole in memberRoles }
+            .map { it.userId.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    val expansion: AcademyExpansionCoordinator = AcademyExpansionCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        perfRepo = perfRepo,
+        financeRepo = financeRepo,
+        opsRepo = opsRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        guardianUidsForStudents = ::resolveGuardianUids,
+        effectiveGroupIdFlow = effectiveStudentGroupIdFlow
+    )
+
+    val liveSports: LiveSportsCoordinator = LiveSportsCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        liveRepo = liveRepo,
+        aiRepo = aiRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher
+    )
+
+    val trainingPlanner: TrainingPlannerCoordinator = TrainingPlannerCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        plansState = expansion.trainingPlansState,
+        plannerRepo = plannerRepo,
+        aiRepo = aiRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher,
+        groupMemberUidsProvider = ::resolveGroupMemberUids
+    )
+
+    val competition: CompetitionCoordinator = CompetitionCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        tournamentsRepo = expansionRepos.tournamentsRepo,
+        lineupsRepo = expansionRepos.lineupsRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher,
+        allMemberUidsProvider = ::resolveAllActiveMemberUids,
+        guardianUidsForStudents = ::resolveGuardianUids
+    )
+
+    val engagement: EngagementCoordinator = EngagementCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        repo = expansionRepos.engagementRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher,
+        groupMemberUidsProvider = ::resolveGroupMemberUids,
+        guardianUidsForStudents = ::resolveGuardianUids
+    )
+
+    val inventory: InventoryCoordinator = InventoryCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        repo = expansionRepos.inventoryRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg },
+        eventDispatcher = expansionRepos.eventDispatcher,
+        adminUidsProvider = ::resolveAdminUids
+    )
+
+    val qrAttendance: QrAttendanceCoordinator = QrAttendanceCoordinator(
+        currentUser = currentUser,
+        scope = viewModelScope,
+        repo = expansionRepos.qrRepo,
+        onFeedback = { msg -> _feedbackBanner.value = msg }
+    )
+
+    private val _sportsAiState = MutableStateFlow<com.example.model.SportsAiHubUiState>(com.example.model.SportsAiHubUiState.Idle)
+    val sportsAiState: StateFlow<com.example.model.SportsAiHubUiState> = _sportsAiState.asStateFlow()
+
+    private val _sessionPlanDraftState = MutableStateFlow<com.example.model.AiSessionPlanDraftUiState>(com.example.model.AiSessionPlanDraftUiState.Idle)
+    val sessionPlanDraftState: StateFlow<com.example.model.AiSessionPlanDraftUiState> = _sessionPlanDraftState.asStateFlow()
+
+    private val _trainingAnalysisState = MutableStateFlow<com.example.model.TrainingAnalysisUiState>(com.example.model.TrainingAnalysisUiState.Idle)
+    val trainingAnalysisState: StateFlow<com.example.model.TrainingAnalysisUiState> = _trainingAnalysisState.asStateFlow()
+
+    fun generateSportsAiDraft(
+        taskType: com.example.model.SportsAiTaskType,
+        disciplineLabel: String,
+        groupLabel: String,
+        sanitizedPrompt: String,
+        contextJson: String = ""
+    ) {
+        if (!taskType.isAllowedFor(role)) {
+            _sportsAiState.value = com.example.model.SportsAiHubUiState.Error(
+                "Tu rol no tiene acceso a la tarea \"${taskType.spanishLabel}\"."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _sportsAiState.value = com.example.model.SportsAiHubUiState.Loading
+            aiRepo.generateRoleAwareDraft(role, taskType, disciplineLabel, groupLabel, sanitizedPrompt, contextJson)
+                .onSuccess { _sportsAiState.value = com.example.model.SportsAiHubUiState.Success(it) }
+                .onFailure { _sportsAiState.value = com.example.model.SportsAiHubUiState.Error(it.localizedMessage ?: "Error al generar borrador.") }
+        }
+    }
+
+    fun generateEditableSessionPlan(
+        disciplineName: String,
+        categoryLabel: String,
+        durationMinutes: Int,
+        focusObjective: String,
+        availableMaterial: String
+    ) {
+        if (!isAdmin && role != UserRole.TEACHER) return
+        viewModelScope.launch {
+            _sessionPlanDraftState.value = com.example.model.AiSessionPlanDraftUiState.Loading
+            val req = com.example.model.AiTrainingPlanRequest(
+                disciplineName = disciplineName.ifBlank { "Baloncesto" },
+                categoryLabel = categoryLabel.ifBlank { "Formativa" },
+                ageRangeLabel = "Formativa",
+                durationMinutes = durationMinutes.coerceIn(15, 240).toLong(),
+                focusObjective = focusObjective,
+                difficulty = com.example.model.ExerciseDifficulty.INTERMEDIATE,
+                availableMaterial = availableMaterial,
+                groupSizeApprox = 12
+            )
+            aiRepo.proposeTrainingPlan(req)
+                .onSuccess { _sessionPlanDraftState.value = com.example.model.AiSessionPlanDraftUiState.Ready(it) }
+                .onFailure {
+                    _sessionPlanDraftState.value = com.example.model.AiSessionPlanDraftUiState.Error(
+                        it.localizedMessage ?: "No se pudo generar el plan borrador."
+                    )
+                }
+        }
+    }
+
+    fun saveGeneratedSessionPlanAsDraft(
+        title: String,
+        objective: String,
+        instructions: String,
+        proposal: com.example.model.AiTrainingPlanProposal,
+        group: TrainingGroup?
+    ) {
+        if (!isAdmin && role != UserRole.TEACHER) return
+        val totalMinutes = proposal.blocks.sumOf { it.durationMinutes }.coerceAtLeast(15L)
+        val draft = com.example.model.TrainingPlan(
+            groupId = group?.id.orEmpty(),
+            groupName = group?.name.orEmpty(),
+            disciplineId = group?.disciplineId.orEmpty(),
+            planDate = com.example.util.LimaTime.todayDateStr(),
+            title = title.trim().ifBlank { proposal.title },
+            objective = objective.trim().ifBlank { proposal.objective },
+            instructions = instructions.trim().ifBlank { proposal.instructions },
+            durationMinutes = totalMinutes,
+            blocks = proposal.blocks,
+            aiGenerated = true,
+            aiModelUsed = proposal.modelUsed,
+            approvalStatus = com.example.model.TrainingPlanApprovalStatus.PENDING_REVIEW.name,
+            status = com.example.model.TrainingPlanStatus.DRAFT.name
+        )
+        // Always saves strictly as DRAFT (never auto-published)
+        trainingPlanner.savePlan(
+            draft = draft,
+            group = group,
+            requestedStatus = com.example.model.TrainingPlanStatus.DRAFT
+        )
+    }
+
+    fun analyzeTrainingSession(session: ClassSession) {
+        if (!isAdmin && role != UserRole.TEACHER) return
+        val attendance = (attendanceState.value as? UiState.Success)?.data ?: emptyList()
+        val plans = (expansion.trainingPlansState.value as? UiState.Success)?.data ?: emptyList()
+        val evals = (expansion.evaluationsState.value as? UiState.Success)?.data ?: emptyList()
+        val videos = (engagement.sportsTvState.value as? UiState.Success)?.data ?: emptyList()
+        val summary = com.example.util.TrainingAndAdminIntelligenceEngine.analyzeTrainingSession(
+            session = session,
+            attendance = attendance,
+            plans = plans,
+            evaluations = evals,
+            sportsTvItems = videos
+        )
+        _trainingAnalysisState.value = com.example.model.TrainingAnalysisUiState.Computed(summary = summary)
+    }
+
+    fun summarizeTrainingAnalysisWithAi() {
+        val current = _trainingAnalysisState.value as? com.example.model.TrainingAnalysisUiState.Computed ?: return
+        if (!isAdmin && role != UserRole.TEACHER) return
+        viewModelScope.launch {
+            _trainingAnalysisState.value = current.copy(aiLoading = true, aiError = null)
+            aiRepo.summarizeTrainingSessionWithAi(role, current.summary)
+                .onSuccess { draft ->
+                    _trainingAnalysisState.value = current.copy(aiLoading = false, aiDraft = draft, aiError = null)
+                }
+                .onFailure { err ->
+                    _trainingAnalysisState.value = current.copy(
+                        aiLoading = false,
+                        aiError = err.localizedMessage ?: "No se pudo resumir la sesión con IA."
+                    )
+                }
+        }
+    }
 
     private val _lastCreatedInvite = MutableStateFlow<CreatedInviteResult?>(null)
     val lastCreatedInvite: StateFlow<CreatedInviteResult?> = _lastCreatedInvite.asStateFlow()
@@ -220,6 +619,7 @@ class AcademySessionViewModel(
         viewModelScope.launch {
             appSettingsState.collect { st ->
                 val persisted = (st as? UiState.Success)?.data ?: return@collect
+                guardian.setPortalEnabled(persisted.parentPortalEnabled)
                 _appStatusDraft.update { it.syncFromServer(persisted) }
             }
         }
@@ -230,6 +630,9 @@ class AcademySessionViewModel(
             }
         }
     }
+
+    fun hasUnsavedDrafts(): Boolean =
+        _appStatusDraft.value.dirty || _websiteCmsDraft.value.dirty
 
     fun reportActionMessage(message: String) {
         if (message.isNotBlank()) {
@@ -280,6 +683,10 @@ class AcademySessionViewModel(
             return
         }
         saveWebsiteContent(candidate)
+    }
+
+    fun showFeedback(message: String) {
+        _feedbackBanner.value = message
     }
 
     fun dismissFeedback() {
@@ -374,11 +781,31 @@ class AcademySessionViewModel(
         facilityName: String,
         capacity: Long,
         studentUids: List<String>,
-        existingId: String = ""
+        existingId: String = "",
+        status: String = AccountStatus.ACTIVE.name,
+        onResult: (Boolean) -> Unit = {}
     ) {
         viewModelScope.launch {
-            scheduleRepo.saveGroup(name, disciplineId, categoryId, coachUid, coachName, facilityId, facilityName, capacity, studentUids, existingId).fold(
-                onSuccess = { _feedbackBanner.value = "Grupo guardado correctamente." },
+            scheduleRepo.saveGroup(name, disciplineId, categoryId, coachUid, coachName, facilityId, facilityName, capacity, studentUids, existingId, status).fold(
+                onSuccess = {
+                    _feedbackBanner.value = "Grupo guardado correctamente."
+                    onResult(true)
+                },
+                onFailure = {
+                    _feedbackBanner.value = it.localizedMessage ?: "No se pudo guardar el grupo."
+                    onResult(false)
+                }
+            )
+        }
+    }
+
+    fun toggleGroupStatus(group: TrainingGroup) {
+        val nextActive = group.status.uppercase() != AccountStatus.ACTIVE.name
+        viewModelScope.launch {
+            scheduleRepo.setGroupStatus(group.id, group.name, nextActive).fold(
+                onSuccess = {
+                    _feedbackBanner.value = if (nextActive) "Grupo reactivado." else "Grupo desactivado."
+                },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
             )
         }
@@ -413,8 +840,41 @@ class AcademySessionViewModel(
     ) {
         viewModelScope.launch {
             val existing = (sessionsState.value as? UiState.Success)?.data ?: emptyList()
+            val isNew = session.id.isBlank()
             scheduleRepo.saveClassSession(session, existing, overrideJustification).fold(
-                onSuccess = {
+                onSuccess = { savedId ->
+                    val memberUids = resolveGroupMemberUids(session.groupId)
+                    val affectedStudents = (session.participantUids + memberUids)
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    val recipients = (listOf(session.coachUid) + affectedStudents + resolveGuardianUids(affectedStudents))
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() && it != uid }
+                        .distinct()
+                    expansionRepos.eventDispatcher?.dispatchBestEffort(
+                        actorRole = role,
+                        type = if (isNew) {
+                            com.example.util.InstitutionalEventType.TRAINING_CREATED
+                        } else {
+                            com.example.util.InstitutionalEventType.SCHEDULE_MODIFIED
+                        },
+                        entityId = savedId,
+                        entityTitle = session.groupName.ifBlank { "Entrenamiento" },
+                        eventDateIso = session.sessionDate,
+                        actorUid = uid,
+                        affectedUids = recipients,
+                        groupId = session.groupId,
+                        groupName = session.groupName,
+                        disciplineId = session.disciplineId,
+                        reason = overrideJustification.orEmpty(),
+                        versionTag = if (isNew) {
+                            "v1"
+                        } else {
+                            "${session.sessionDate}_${session.startMinutes}_${session.endMinutes}_${session.facilityId}"
+                        },
+                        isMandatory = !isNew
+                    )
                     _feedbackBanner.value = "Sesión actualizada en agenda."
                     onSuccess()
                 },
@@ -481,8 +941,54 @@ class AcademySessionViewModel(
         }
     }
 
+    fun updateSessionStatus(
+        session: ClassSession,
+        newStatus: SessionStatus,
+        notes: String = session.notes,
+        cancelReason: String = session.cancelReason,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            scheduleRepo.updateSessionStatus(session, newStatus, notes, cancelReason).fold(
+                onSuccess = {
+                    _feedbackBanner.value = "Sesión actualizada a: ${newStatus.spanishLabel}."
+                    onSuccess()
+                },
+                onFailure = { _feedbackBanner.value = it.localizedMessage ?: "No se pudo actualizar la sesión." }
+            )
+        }
+    }
+
+    fun rescheduleSession(
+        session: ClassSession,
+        newDate: String,
+        newStartMinutes: Int,
+        newEndMinutes: Int,
+        reason: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val liveRole = (accountState.value as? UiState.Success)?.data?.parsedRole ?: currentUser.parsedRole
+            if (!liveRole.isAdminAccess) {
+                if (!requireAuthorized(SessionAction.TEACHER_VIEW_ASSIGNED_GROUPS)) return@launch
+                requestScheduleChange(session, newDate, newStartMinutes, newEndMinutes, reason)
+                onSuccess()
+                return@launch
+            }
+            if (!requireAuthorized(SessionAction.MANAGE_GROUPS)) return@launch
+            scheduleRepo.rescheduleSessionPreservingHistory(session, newDate, newStartMinutes, newEndMinutes, reason).fold(
+                onSuccess = {
+                    _feedbackBanner.value = "Sesión reprogramada conservando el historial y notificando a los afectados."
+                    onSuccess()
+                },
+                onFailure = { _feedbackBanner.value = it.localizedMessage ?: "No se pudo reprogramar la sesión." }
+            )
+        }
+    }
+
     fun reviewScheduleChangeRequest(request: ScheduleChangeRequest, approve: Boolean) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_GROUPS)) return@launch
             scheduleRepo.reviewScheduleChangeRequest(request, approve).fold(
                 onSuccess = { _feedbackBanner.value = if (approve) "Cambio aprobado y aplicado." else "Solicitud rechazada." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -496,17 +1002,39 @@ class AcademySessionViewModel(
         nombres: String,
         apellidos: String,
         roleToAssign: UserRole,
-        groupId: String,
-        disciplineId: String,
-        categoryId: String
+        groupId: String = "",
+        disciplineId: String = "",
+        categoryId: String = ""
     ) {
         viewModelScope.launch {
-            authRepo.createMemberInvite(email, nombres, apellidos, roleToAssign, groupId, disciplineId, categoryId).fold(
+            if (!requireAuthorized(SessionAction.CREATE_INVITE)) return@launch
+            val remoteParentEnabled = (appSettingsState.value as? UiState.Success)?.data?.parentPortalEnabled == true
+            val effectiveParentEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
+            val summary = userCreationQuotaSummary.value
+            if (!summary.isUnlimited && !summary.canCreateMore) {
+                _feedbackBanner.value = summary.limitReason ?: "Alcanzaste el límite global de usuarios permitidos para tu cuenta."
+                return@launch
+            }
+            authRepo.createMemberInvite(
+                email = email,
+                nombres = nombres,
+                apellidos = apellidos,
+                role = roleToAssign,
+                groupId = groupId,
+                disciplineId = disciplineId,
+                categoryId = categoryId,
+                parentPortalEnabled = effectiveParentEnabled
+            ).fold(
                 onSuccess = { created ->
                     _lastCreatedInvite.value = created
-                    _feedbackBanner.value = "Invitación creada para ${created.email}."
+                    _feedbackBanner.value = "Invitación creada para ${created.email} (${created.role.spanishLabel})."
                 },
-                onFailure = { _feedbackBanner.value = it.localizedMessage }
+                onFailure = {
+                    _feedbackBanner.value = SalErrorClassifier.toFriendlyMessage(
+                        it,
+                        subject = "invitación de usuario"
+                    )
+                }
             )
         }
     }
@@ -523,6 +1051,7 @@ class AcademySessionViewModel(
         specialty: String
     ) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_USERS)) return@launch
             authRepo.updateUserDetails(targetUid, nombres, apellidos, phone, newRole, groupId, disciplineId, categoryId, specialty).fold(
                 onSuccess = { _feedbackBanner.value = "Información del usuario actualizada." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -532,6 +1061,7 @@ class AcademySessionViewModel(
 
     fun toggleUserStatus(targetUid: String, newStatus: AccountStatus, reason: String = "") {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_USERS)) return@launch
             authRepo.toggleUserStatus(targetUid, newStatus, reason).fold(
                 onSuccess = { _feedbackBanner.value = "Estado de cuenta actualizado a ${newStatus.spanishLabel}." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -541,6 +1071,7 @@ class AcademySessionViewModel(
 
     fun resetUserAccess(targetUid: String) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_USERS)) return@launch
             authRepo.resetUserAccess(targetUid).fold(
                 onSuccess = { result ->
                     _lastResetAccess.value = result
@@ -553,6 +1084,7 @@ class AcademySessionViewModel(
 
     fun configureAdminAccessCode(targetEmail: String, rawCode: String, requireOnLogin: Boolean) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_ADMIN_CODES)) return@launch
             authRepo.saveAdminAccessCode(targetEmail, rawCode, requireOnLogin).fold(
                 onSuccess = { saved ->
                     _lastConfiguredAdminCode.value = saved
@@ -565,6 +1097,7 @@ class AcademySessionViewModel(
 
     fun regenerateInviteCode(inviteId: String) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.CREATE_INVITE)) return@launch
             authRepo.regenerateInviteCode(inviteId).fold(
                 onSuccess = { created ->
                     _lastCreatedInvite.value = created
@@ -577,9 +1110,21 @@ class AcademySessionViewModel(
 
     fun revokeInvite(inviteId: String) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.CREATE_INVITE)) return@launch
             authRepo.revokeInvite(inviteId).fold(
-                onSuccess = { _feedbackBanner.value = "Invitación revocada." },
-                onFailure = { _feedbackBanner.value = it.localizedMessage }
+                onSuccess = {
+                    _feedbackBanner.value = if (UserCreationQuotaPolicy.isLimitedCreator(role)) {
+                        "Invitación revocada. Se liberó 1 plaza global de tu cuota."
+                    } else {
+                        "Invitación revocada."
+                    }
+                },
+                onFailure = {
+                    _feedbackBanner.value = SalErrorClassifier.toFriendlyMessage(
+                        it,
+                        subject = "revocación de invitación"
+                    )
+                }
             )
         }
     }
@@ -606,6 +1151,7 @@ class AcademySessionViewModel(
 
     fun updateOwnProfile(nombres: String, apellidos: String, phone: String) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.UPDATE_OWN_PROFILE)) return@launch
             authRepo.updateOwnBasicProfile(nombres, apellidos, phone).fold(
                 onSuccess = { _feedbackBanner.value = "Perfil actualizado." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -627,6 +1173,7 @@ class AcademySessionViewModel(
         existingId: String = ""
     ) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.MANAGE_TEACHERS_STUDENTS)) return@launch
             opsRepo.saveStudentProfile(studentUid, nombres, apellidos, groupId, groupName, disciplineId, categoryId, coachUid, guardianSummary, existingId).fold(
                 onSuccess = { _feedbackBanner.value = "Ficha de alumno guardada." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -644,6 +1191,7 @@ class AcademySessionViewModel(
         previousStatus: String = ""
     ) {
         viewModelScope.launch {
+            if (!requireAuthorized(SessionAction.TEACHER_RECORD_ATTENDANCE)) return@launch
             opsRepo.recordAttendance(session, studentUid, studentName, status, observation, correctionReason, previousStatus).fold(
                 onSuccess = { _feedbackBanner.value = "Asistencia guardada para $studentName." },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
@@ -662,14 +1210,38 @@ class AcademySessionViewModel(
         audience: TargetAudience,
         targetGroupId: String,
         affectedDate: String,
-        affectedGroupsLabel: String
+        affectedGroupsLabel: String,
+        targetDisciplineId: String = "",
+        targetCategoryId: String = "",
+        sendPushNotification: Boolean = false,
+        publishStatus: String = "PUBLISHED",
+        scheduledAtIso: String = "",
+        expiresAtIso: String = ""
     ) {
         viewModelScope.launch {
+            val requiredAction = if (isAdmin) SessionAction.PUBLISH_ANNOUNCEMENT_ADMIN else SessionAction.TEACHER_PUBLISH_GROUP_NOTICE
+            if (!requireAuthorized(requiredAction)) return@launch
+            val groups = (groupsState.value as? UiState.Success)?.data ?: emptyList()
+            val students = (studentsState.value as? UiState.Success)?.data ?: emptyList()
             val users = if (isAdmin) {
-                (allUsersState.value as? UiState.Success)?.data ?: emptyList()
+                val baseUsers = (allUsersState.value as? UiState.Success)?.data ?: emptyList()
+                val groupsById = groups.associateBy { it.id }
+                val studentByUid = students.associateBy { it.userId }
+                baseUsers.map { u ->
+                    val st = studentByUid[u.userId]
+                    val resolvedGroupId = u.groupId.trim().ifBlank {
+                        st?.groupId.orEmpty().trim().ifBlank {
+                            groups.firstOrNull { u.userId in it.studentUids }?.id.orEmpty().trim()
+                        }
+                    }
+                    val grp = groupsById[resolvedGroupId]
+                    u.copy(
+                        groupId = resolvedGroupId,
+                        disciplineId = u.disciplineId.ifBlank { st?.disciplineId.orEmpty().ifBlank { grp?.disciplineId.orEmpty() } },
+                        categoryId = u.categoryId.ifBlank { st?.categoryId.orEmpty().ifBlank { grp?.categoryId.orEmpty() } }
+                    )
+                }
             } else {
-                val groups = (groupsState.value as? UiState.Success)?.data ?: emptyList()
-                val students = (studentsState.value as? UiState.Success)?.data ?: emptyList()
                 val targetGroup = groups.firstOrNull { it.id == targetGroupId.trim() }
                 val groupStudentsByUid = students
                     .filter { it.groupId == targetGroupId.trim() && !it.userId.startsWith("stu_") }
@@ -687,17 +1259,41 @@ class AcademySessionViewModel(
                                 apellidos = st?.apellidos.orEmpty(),
                                 role = UserRole.STUDENT.name,
                                 status = AccountStatus.ACTIVE.name,
-                                groupId = targetGroupId.trim()
+                                groupId = targetGroupId.trim(),
+                                disciplineId = st?.disciplineId.orEmpty(),
+                                categoryId = st?.categoryId.orEmpty()
                             )
                         )
                     }
                 }
             }
             noticeRepo.publishAnnouncement(
-                title, body, reason, instructions, additionalInfo, priority, requiresAck,
-                audience, targetGroupId, affectedDate, affectedGroupsLabel, users
+                title = title,
+                body = body,
+                reason = reason,
+                instructions = instructions,
+                additionalInfo = additionalInfo,
+                priority = priority,
+                requiresAck = requiresAck,
+                audience = audience,
+                targetGroupId = targetGroupId,
+                affectedDate = affectedDate,
+                affectedGroupsLabel = affectedGroupsLabel,
+                recipients = users,
+                targetDisciplineId = targetDisciplineId,
+                targetCategoryId = targetCategoryId,
+                sendPushNotification = sendPushNotification,
+                publishStatus = publishStatus,
+                scheduledAtIso = scheduledAtIso,
+                expiresAtIso = expiresAtIso
             ).fold(
-                onSuccess = { _feedbackBanner.value = "Comunicado publicado." },
+                onSuccess = {
+                    _feedbackBanner.value = if (publishStatus == "SCHEDULED") {
+                        "Comunicado programado guardado."
+                    } else {
+                        "Comunicado publicado."
+                    }
+                },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
             )
         }
@@ -802,6 +1398,28 @@ class AcademySessionViewModel(
                     } else {
                         "Estado de la aplicación actualizado y registrado en auditoría."
                     }
+                },
+                onFailure = { _feedbackBanner.value = it.localizedMessage }
+            )
+        }
+    }
+
+    fun initializeAppSettingsIfMissing() {
+        if (!isAdmin) {
+            _feedbackBanner.value = "Solo los administradores autorizados pueden inicializar la configuración institucional."
+            return
+        }
+        viewModelScope.launch {
+            opsRepo.initializeAppSettingsIfMissing(
+                actorName = "${currentUser.parsedRole.spanishLabel} · ${currentUser.fullName}"
+            ).fold(
+                onSuccess = { created ->
+                    _feedbackBanner.value = if (created) {
+                        "appSettings/main inicializado con valores seguros y registrado en auditoría."
+                    } else {
+                        "appSettings/main ya existía. Se preservaron los valores configurados sin sobrescribir."
+                    }
+                    retryAppSettings()
                 },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
             )

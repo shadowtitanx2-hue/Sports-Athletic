@@ -80,6 +80,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -108,8 +109,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 
 enum class AuthScreenMode {
     LOGIN,
-    ACTIVATE_INVITE,
-    REGISTER
+    REGISTER_INVITE
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -122,6 +122,11 @@ fun AuthSignInScreen(
     authSuccessMessage: String?,
     highlightEnrollment: Boolean,
     maintenanceModeActive: Boolean = false,
+    serviceStatusUnverified: Boolean = false,
+    isAddingAccount: Boolean = false,
+    isUsingOtherAccount: Boolean = false,
+    savedAccountsAtLimit: Boolean = false,
+    backContentDescription: String = "Volver al sitio público",
     onModeChanged: (Boolean) -> Unit,
     onRememberChanged: (String, Boolean) -> Unit,
     onSignInCredentials: (email: String, password: String, accessCode: String) -> Unit,
@@ -136,14 +141,26 @@ fun AuthSignInScreen(
     val reducedMotion = rememberPrefersReducedMotion()
 
     var authMode by remember(highlightEnrollment) {
-        mutableStateOf(if (highlightEnrollment) AuthScreenMode.REGISTER else AuthScreenMode.LOGIN)
+        mutableStateOf(if (highlightEnrollment) AuthScreenMode.REGISTER_INVITE else AuthScreenMode.LOGIN)
     }
-    val isRegistering = authMode != AuthScreenMode.LOGIN
-    var emailHint by remember(rememberedEmail) { mutableStateOf(rememberedEmail) }
+    val isRegistering = authMode == AuthScreenMode.REGISTER_INVITE
+    val isBlankAccountFlow = isAddingAccount || isUsingOtherAccount
+    var emailHint by remember(rememberedEmail, isBlankAccountFlow) {
+        mutableStateOf(if (isBlankAccountFlow) "" else rememberedEmail)
+    }
     var passwordInput by remember { mutableStateOf("") }
     var confirmPasswordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
-    var rememberChecked by remember(rememberEmailEnabled) { mutableStateOf(rememberEmailEnabled) }
+    var rememberChecked by remember(rememberEmailEnabled, isAddingAccount, isUsingOtherAccount, savedAccountsAtLimit) {
+        mutableStateOf(
+            when {
+                isAddingAccount -> true
+                isUsingOtherAccount -> false
+                savedAccountsAtLimit -> false
+                else -> rememberEmailEnabled
+            }
+        )
+    }
     var accessCode by remember { mutableStateOf("") }
     var codeVisible by remember { mutableStateOf(false) }
     var localEmailError by remember { mutableStateOf<String?>(null) }
@@ -155,8 +172,8 @@ fun AuthSignInScreen(
         entered = true
     }
 
-    LaunchedEffect(rememberedEmail) {
-        if (rememberedEmail.isNotBlank() && emailHint.isBlank()) {
+    LaunchedEffect(rememberedEmail, isBlankAccountFlow) {
+        if (!isBlankAccountFlow && rememberedEmail.isNotBlank() && emailHint.isBlank()) {
             emailHint = rememberedEmail
         }
     }
@@ -168,21 +185,9 @@ fun AuthSignInScreen(
         val p = passwordInput.trim()
         val c = accessCode.trim()
         when (authMode) {
-            AuthScreenMode.ACTIVATE_INVITE -> {
+            AuthScreenMode.REGISTER_INVITE -> {
                 val passErr = when {
-                    c.length < 8 -> "Ingresa el código temporal de activación provisto (mínimo 8 caracteres)."
-                    p.length < 6 -> "La contraseña debe tener al menos 6 caracteres."
-                    p != confirmPasswordInput.trim() -> "Las contraseñas no coinciden."
-                    else -> null
-                }
-                localPasswordError = passErr
-                if (emailErr == null && passErr == null) {
-                    onRememberChanged(emailHint.trim(), rememberChecked)
-                    onRegisterCredentials(emailHint.trim(), p, c)
-                }
-            }
-            AuthScreenMode.REGISTER -> {
-                val passErr = when {
+                    c.length < 8 -> "Ingresa el código de invitación provisto (mínimo 8 caracteres)."
                     p.length < 6 -> "La contraseña debe tener al menos 6 caracteres."
                     p != confirmPasswordInput.trim() -> "Las contraseñas no coinciden."
                     else -> null
@@ -219,7 +224,7 @@ fun AuthSignInScreen(
                             onClick = onBackToPublic,
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_back_public")
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver al sitio público", tint = Color.White)
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = backContentDescription, tint = Color.White)
                         }
                     },
                     title = {
@@ -227,7 +232,12 @@ fun AuthSignInScreen(
                             OfficialCrestBadge(sizeDp = 32)
                             Column {
                                 Text(
-                                    text = if (highlightEnrollment) "Inscripción Oficial" else "Portal de Usuarios",
+                                    text = when {
+                                        isAddingAccount -> "Agregar Cuenta"
+                                        isUsingOtherAccount -> stringResource(R.string.auth_title_use_other_account)
+                                        authMode == AuthScreenMode.REGISTER_INVITE -> stringResource(R.string.welcome_auth_mode_register_title)
+                                        else -> "Portal de Usuarios"
+                                    },
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
@@ -293,6 +303,10 @@ fun AuthSignInScreen(
                                 showCompactBanner = false,
                                 authMode = authMode,
                                 maintenanceModeActive = maintenanceModeActive,
+                                serviceStatusUnverified = serviceStatusUnverified,
+                                isAddingAccount = isAddingAccount,
+                                isUsingOtherAccount = isUsingOtherAccount,
+                                savedAccountsAtLimit = savedAccountsAtLimit,
                                 emailHint = emailHint,
                                 passwordInput = passwordInput,
                                 confirmPasswordInput = confirmPasswordInput,
@@ -356,6 +370,10 @@ fun AuthSignInScreen(
                             showCompactBanner = true,
                             authMode = authMode,
                             maintenanceModeActive = maintenanceModeActive,
+                            serviceStatusUnverified = serviceStatusUnverified,
+                            isAddingAccount = isAddingAccount,
+                            isUsingOtherAccount = isUsingOtherAccount,
+                            savedAccountsAtLimit = savedAccountsAtLimit,
                             emailHint = emailHint,
                             passwordInput = passwordInput,
                             confirmPasswordInput = confirmPasswordInput,
@@ -536,6 +554,10 @@ private fun SignInFormCard(
     showCompactBanner: Boolean,
     authMode: AuthScreenMode,
     maintenanceModeActive: Boolean,
+    serviceStatusUnverified: Boolean = false,
+    isAddingAccount: Boolean,
+    isUsingOtherAccount: Boolean,
+    savedAccountsAtLimit: Boolean,
     emailHint: String,
     passwordInput: String,
     confirmPasswordInput: String,
@@ -622,6 +644,26 @@ private fun SignInFormCard(
                             )
                         }
                     }
+                } else if (serviceStatusUnverified) {
+                    Surface(
+                        color = GoldAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_service_unverified_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = GoldAccent)
+                            Text(
+                                text = "Verificación del servicio pendiente: no pudimos confirmar appSettings/main. El acceso administrativo autorizado sigue disponible para diagnosticar o inicializar la configuración.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -640,17 +682,10 @@ private fun SignInFormCard(
                             modifier = Modifier.weight(1f).testTag("auth_mode_login")
                         )
                         ModePill(
-                            label = "Activar",
-                            icon = Icons.Default.MarkEmailRead,
-                            selected = authMode == AuthScreenMode.ACTIVATE_INVITE,
-                            onClick = { onModeChanged(AuthScreenMode.ACTIVATE_INVITE) },
-                            modifier = Modifier.weight(1f).testTag("auth_mode_activate")
-                        )
-                        ModePill(
-                            label = "Registrarse",
+                            label = "Registrarse con Invitación",
                             icon = Icons.Default.HowToReg,
-                            selected = authMode == AuthScreenMode.REGISTER,
-                            onClick = { onModeChanged(AuthScreenMode.REGISTER) },
+                            selected = authMode == AuthScreenMode.REGISTER_INVITE,
+                            onClick = { onModeChanged(AuthScreenMode.REGISTER_INVITE) },
                             modifier = Modifier.weight(1f).testTag("auth_mode_register")
                         )
                     }
@@ -658,65 +693,109 @@ private fun SignInFormCard(
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = when (authMode) {
-                            AuthScreenMode.LOGIN -> "Iniciar Sesión"
-                            AuthScreenMode.ACTIVATE_INVITE -> "Activar Invitación"
-                            AuthScreenMode.REGISTER -> "Crear Cuenta Nueva"
+                        text = when {
+                            isAddingAccount && authMode == AuthScreenMode.LOGIN -> stringResource(R.string.account_selector_add_button)
+                            isUsingOtherAccount && authMode == AuthScreenMode.LOGIN -> stringResource(R.string.auth_title_use_other_account)
+                            authMode == AuthScreenMode.LOGIN -> "Iniciar Sesión"
+                            else -> "Registrarse con Invitación"
                         },
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = when (authMode) {
-                            AuthScreenMode.LOGIN -> "Ingresa tu correo y contraseña para entrar al portal."
-                            AuthScreenMode.ACTIVATE_INVITE -> "Ingresa tu código de invitación temporal, correo y define tu contraseña personal."
-                            AuthScreenMode.REGISTER -> "Regístrate con tu correo y contraseña. Se enviará un enlace de verificación a tu bandeja."
+                        text = when {
+                            isAddingAccount && authMode == AuthScreenMode.LOGIN -> stringResource(R.string.auth_subtitle_add_account)
+                            isUsingOtherAccount && authMode == AuthScreenMode.LOGIN -> stringResource(R.string.auth_subtitle_use_other_account)
+                            authMode == AuthScreenMode.LOGIN -> "Exclusivo para cuentas ya registradas. Ingresa tu correo y contraseña."
+                            else -> "Para usuarios que aún no tienen cuenta. Ingresa tu código de invitación oficial, correo y define tu contraseña."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                OutlinedTextField(
-                    value = emailHint,
-                    onValueChange = onEmailChanged,
-                    label = { Text("Correo electrónico") },
-                    leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
-                    isError = hasEmailFormatError,
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Email,
-                        imeAction = ImeAction.Next
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("auth_email_input")
-                )
+                if (authMode == AuthScreenMode.REGISTER_INVITE) {
+                    Surface(
+                        color = NavyDeep.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Acceso por invitación oficial: Tu rol (Profesor o Alumno) y grupo asignado serán verificados en el backend y aplicados automáticamente.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = NavyDeep,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
 
-                OutlinedTextField(
-                    value = passwordInput,
-                    onValueChange = onPasswordChanged,
-                    label = { Text(if (isRegistering) "Contraseña (mín. 6 caracteres)" else "Contraseña") },
-                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
-                    trailingIcon = {
-                        IconButton(
-                            onClick = onTogglePasswordVisible,
-                            modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_password_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña"
-                            )
-                        }
-                    },
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = if (isRegistering) ImeAction.Next else ImeAction.Done
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
-                )
+                    // 1. Código de acceso (obligatorio)
+                    OutlinedTextField(
+                        value = accessCode,
+                        onValueChange = onAccessCodeChanged,
+                        label = { Text("Código de acceso / invitación (obligatorio)") },
+                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = onToggleCodeVisible,
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_access_code_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (codeVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (codeVisible) "Ocultar código" else "Mostrar código"
+                                )
+                            }
+                        },
+                        visualTransformation = if (codeVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_access_code_input")
+                    )
 
-                if (isRegistering) {
+                    // 2. Correo electrónico asociado a la invitación
+                    OutlinedTextField(
+                        value = emailHint,
+                        onValueChange = onEmailChanged,
+                        label = { Text("Correo electrónico asociado a la invitación") },
+                        leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                        isError = hasEmailFormatError,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Email,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_email_input")
+                    )
+
+                    // 3. Nueva contraseña
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = onPasswordChanged,
+                        label = { Text("Nueva contraseña (mínimo 6 caracteres)") },
+                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = onTogglePasswordVisible,
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_password_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña"
+                                )
+                            }
+                        },
+                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
+                    )
+
+                    // 4. Confirmación de contraseña
                     OutlinedTextField(
                         value = confirmPasswordInput,
                         onValueChange = onConfirmPasswordChanged,
@@ -726,58 +805,99 @@ private fun SignInFormCard(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Next
+                            imeAction = ImeAction.Done
                         ),
+                        keyboardActions = KeyboardActions(onDone = { onSubmit() }),
                         modifier = Modifier.fillMaxWidth().testTag("auth_confirm_password_input")
                     )
-                }
+                } else {
+                    // LOGIN MODE
+                    OutlinedTextField(
+                        value = emailHint,
+                        onValueChange = onEmailChanged,
+                        label = { Text("Correo electrónico") },
+                        leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                        isError = hasEmailFormatError,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Email,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_email_input")
+                    )
 
-                OutlinedTextField(
-                    value = accessCode,
-                    onValueChange = onAccessCodeChanged,
-                    label = {
-                        Text(
-                            when (authMode) {
-                                AuthScreenMode.ACTIVATE_INVITE -> "Código de activación temporal (obligatorio)"
-                                AuthScreenMode.REGISTER -> "Código de invitación / admin (opcional)"
-                                AuthScreenMode.LOGIN -> "Código de acceso admin o invitación (opcional)"
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = onPasswordChanged,
+                        label = { Text("Contraseña") },
+                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = onTogglePasswordVisible,
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_password_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña"
+                                )
                             }
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
-                    trailingIcon = {
-                        IconButton(
-                            onClick = onToggleCodeVisible,
-                            modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_access_code_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (codeVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (codeVisible) "Ocultar código" else "Mostrar código"
-                            )
-                        }
-                    },
-                    visualTransformation = if (codeVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(onDone = { onSubmit() }),
-                    modifier = Modifier.fillMaxWidth().testTag("auth_access_code_input")
-                )
+                        },
+                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_password_input")
+                    )
 
-                if (authMode == AuthScreenMode.LOGIN) {
+                    OutlinedTextField(
+                        value = accessCode,
+                        onValueChange = onAccessCodeChanged,
+                        label = { Text("Código de acceso admin o invitación (opcional)") },
+                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = onToggleCodeVisible,
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_access_code_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (codeVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (codeVisible) "Ocultar código" else "Mostrar código"
+                                )
+                            }
+                        },
+                        visualTransformation = if (codeVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+                        modifier = Modifier.fillMaxWidth().testTag("auth_access_code_input")
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = "Recordar correo en este dispositivo",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = stringResource(R.string.auth_remember_account_switch),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            if (savedAccountsAtLimit && !isAddingAccount) {
+                                Text(
+                                    text = stringResource(R.string.auth_remember_account_limit_note),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         Switch(
                             checked = rememberChecked,
+                            enabled = !isAddingAccount && !savedAccountsAtLimit,
                             onCheckedChange = onRememberSwitchChanged,
                             modifier = Modifier.testTag("remember_email_switch")
                         )
@@ -850,8 +970,7 @@ private fun SignInFormCard(
                         Text(
                             text = when (authMode) {
                                 AuthScreenMode.LOGIN -> "Iniciando sesión..."
-                                AuthScreenMode.ACTIVATE_INVITE -> "Activando cuenta..."
-                                AuthScreenMode.REGISTER -> "Registrando..."
+                                AuthScreenMode.REGISTER_INVITE -> "Registrando cuenta..."
                             },
                             fontWeight = FontWeight.Bold
                         )
@@ -861,8 +980,7 @@ private fun SignInFormCard(
                         Text(
                             text = when (authMode) {
                                 AuthScreenMode.LOGIN -> "INICIAR SESIÓN"
-                                AuthScreenMode.ACTIVATE_INVITE -> "ACTIVAR MI CUENTA"
-                                AuthScreenMode.REGISTER -> "REGISTRARSE"
+                                AuthScreenMode.REGISTER_INVITE -> "REGISTRARSE CON INVITACIÓN"
                             },
                             fontWeight = FontWeight.Bold,
                             color = Color.White
@@ -882,6 +1000,21 @@ private fun SignInFormCard(
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_forgot_password_button")
                         ) {
                             Text("¿Olvidaste tu contraseña? Restablecer por correo", fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(
+                            onClick = { onModeChanged(AuthScreenMode.REGISTER_INVITE) },
+                            colors = ButtonDefaults.textButtonColors(contentColor = NavyPrimary),
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_switch_to_register_button")
+                        ) {
+                            Text("¿No tienes cuenta? Regístrate con tu código de invitación", fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { onModeChanged(AuthScreenMode.LOGIN) },
+                            colors = ButtonDefaults.textButtonColors(contentColor = NavyPrimary),
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("auth_switch_to_login_button")
+                        ) {
+                            Text("¿Ya tienes una cuenta registrada? Iniciar sesión", fontWeight = FontWeight.Bold)
                         }
                     }
                     TextButton(

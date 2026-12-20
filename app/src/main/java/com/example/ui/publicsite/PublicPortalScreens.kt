@@ -2,6 +2,7 @@ package com.example.ui.publicsite
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -44,7 +45,8 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.EmojiEvents
-import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.Button
@@ -52,7 +54,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -89,13 +90,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.GalleryPhoto
 import com.example.model.PublicCatalog
-import com.example.ui.components.OfficialCrestBadge
+import com.example.ui.components.CinematicBackdropIntensity
+import com.example.ui.components.CinematicBackground
+import com.example.ui.components.CinematicCrestBadge
 import com.example.ui.components.PhotoLightboxDialog
+import com.example.ui.components.salDarkChipColors
 import com.example.ui.theme.GoldAccent
-import com.example.ui.theme.NavyDeep
-import com.example.ui.theme.NavyPrimary
-import com.example.ui.theme.SportBlack
-import com.example.ui.theme.SportRed
+import com.example.ui.theme.SportOutline
+import com.example.ui.theme.WelcomeAbyss
+import com.example.ui.theme.WelcomeBorderSoft
+import com.example.ui.theme.WelcomeElectricBlue
+import com.example.ui.theme.WelcomeElectricCyan
+import com.example.ui.theme.WelcomeElectricViolet
+import com.example.ui.theme.WelcomeElectricVioletBright
+import com.example.ui.theme.WelcomeIndigoDeep
+import com.example.ui.theme.WelcomeSurfaceDark
+import com.example.ui.theme.WelcomeSurfaceElevated
+import com.example.ui.theme.WelcomeTextPrimary
+import com.example.ui.theme.WelcomeTextSecondary
+import com.example.ui.theme.WelcomeVioletGlow
 import com.example.util.ExternalIntentHelper
 import kotlinx.coroutines.launch
 
@@ -105,9 +118,12 @@ fun PublicPortalScreen(
     onOpenLogin: () -> Unit,
     onOpenPrivatePortal: () -> Unit,
     onOpenEnrollmentInPortal: () -> Unit,
-    onSignOut: () -> Unit = {}
+    onSignOut: () -> Unit = {},
+    configuredWhatsAppNumber: String? = null,
+    pendingSetupMessage: String? = null
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(PublicTab.HOME.index) }
+    var publicOverlay by rememberSaveable { mutableStateOf<String?>(null) }
     var lightboxState by remember { mutableStateOf<Pair<List<GalleryPhoto>, Int>?>(null) }
     var entered by rememberSaveable { mutableStateOf(false) }
 
@@ -143,25 +159,55 @@ fun PublicPortalScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val openWhatsApp: (String?) -> Unit = { categoryName ->
-        val baseText = if (categoryName.isNullOrBlank()) {
-            "Hola Sports Athletic Lambayeque, quisiera información sobre inscripciones."
-        } else {
-            "Hola Sports Athletic Lambayeque, quisiera consultar sobre la categoría $categoryName."
-        }
-        val uriString = "https://wa.me/${PublicCatalog.WHATSAPP_NUMBER_E164}?text=${Uri.encode(baseText)}"
-        ExternalIntentHelper.openWhatsApp(
-            context = context,
-            uriString = uriString,
-            onError = { err -> scope.launch { snackbarHostState.showSnackbar(err) } }
+    publicOverlay?.let { mode ->
+        com.example.ui.components.PublicExpansionOverlay(
+            showTournaments = mode == "TOURNAMENTS",
+            onBack = { publicOverlay = null },
+            onFeedback = { err -> scope.launch { snackbarHostState.showSnackbar(err) } }
         )
+        return
+    }
+
+    val hasExplicitEmptyWhatsApp = configuredWhatsAppNumber != null && configuredWhatsAppNumber.isBlank()
+    val effectiveWhatsAppDigits = remember(configuredWhatsAppNumber) {
+        if (configuredWhatsAppNumber == null) {
+            PublicCatalog.WHATSAPP_NUMBER_E164
+        } else {
+            val validation = com.example.util.MaintenancePolicy.validateWhatsAppInput(configuredWhatsAppNumber)
+            if (validation.isValid) validation.normalizedDigits else ""
+        }
+    }
+    val openWhatsApp: (String?) -> Unit = { categoryName ->
+        if (effectiveWhatsAppDigits.isBlank()) {
+            scope.launch {
+                snackbarHostState.showSnackbar("El canal oficial de WhatsApp aún no ha sido configurado por administración.")
+            }
+        } else {
+            val baseText = if (categoryName.isNullOrBlank()) {
+                "Hola Sports Athletic Lambayeque, quisiera información sobre inscripciones."
+            } else {
+                "Hola Sports Athletic Lambayeque, quisiera consultar sobre la categoría $categoryName."
+            }
+            val uriString = "https://wa.me/$effectiveWhatsAppDigits?text=${Uri.encode(baseText)}"
+            ExternalIntentHelper.openWhatsApp(
+                context = context,
+                uriString = uriString,
+                onError = { err -> scope.launch { snackbarHostState.showSnackbar(err) } }
+            )
+        }
     }
     val dialPhone: () -> Unit = {
-        ExternalIntentHelper.dialPhone(
-            context = context,
-            phoneNumber = PublicCatalog.WHATSAPP_NUMBER_E164,
-            onError = { err -> scope.launch { snackbarHostState.showSnackbar(err) } }
-        )
+        if (effectiveWhatsAppDigits.isBlank()) {
+            scope.launch {
+                snackbarHostState.showSnackbar("El teléfono oficial aún no ha sido configurado por administración.")
+            }
+        } else {
+            ExternalIntentHelper.dialPhone(
+                context = context,
+                phoneNumber = effectiveWhatsAppDigits,
+                onError = { err -> scope.launch { snackbarHostState.showSnackbar(err) } }
+            )
+        }
     }
     val openInstagram: () -> Unit = {
         ExternalIntentHelper.openWebUrl(
@@ -171,11 +217,12 @@ fun PublicPortalScreen(
         )
     }
 
+    CinematicBackground(intensity = CinematicBackdropIntensity.HERO) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 720.dp
 
         Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = Color.Transparent,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
                 PublicHeader(
@@ -209,13 +256,35 @@ fun PublicPortalScreen(
                 label = "bg_fade"
             )
 
-            Box(
+            androidx.compose.foundation.layout.Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .graphicsLayer { alpha = bgAlpha },
-                contentAlignment = Alignment.TopCenter
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (!pendingSetupMessage.isNullOrBlank()) {
+                    Surface(
+                        color = Color(0xFF1E293B).copy(alpha = 0.90f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("public_portal_defaults_banner")
+                    ) {
+                        Text(
+                            text = pendingSetupMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter
+                ) {
                 AnimatedContent(
                     targetState = selectedTab,
                     transitionSpec = {
@@ -251,7 +320,10 @@ fun PublicPortalScreen(
                                     else homeListState.animateScrollToItem(1)
                                 }
                             },
-                            signedInEmail = signedInUserEmail
+                            signedInEmail = signedInUserEmail,
+                            onSignOut = onSignOut,
+                            onOpenTournaments = { publicOverlay = "TOURNAMENTS" },
+                            onOpenSportsTv = { publicOverlay = "SPORTS_TV" }
                         )
                         PublicTab.GALLERY.index -> PublicGalleryContent(
                             listState = galleryListState,
@@ -262,7 +334,9 @@ fun PublicPortalScreen(
                             onOpenPrivatePortal = onOpenPrivatePortal,
                             onOpenInstagram = openInstagram,
                             onOpenWhatsApp = { openWhatsApp(null) },
-                            onSelectTab = { selectedTab = it }
+                            onSelectTab = { selectedTab = it },
+                            signedInEmail = signedInUserEmail,
+                            onSignOut = onSignOut
                         )
                         PublicTab.CATEGORIES.index -> PublicCategoriesContent(
                             listState = categoriesListState,
@@ -275,7 +349,9 @@ fun PublicPortalScreen(
                             onOpenPrivatePortal = onOpenPrivatePortal,
                             onOpenInstagram = openInstagram,
                             onOpenWhatsApp = { openWhatsApp(null) },
-                            onSelectTab = { selectedTab = it }
+                            onSelectTab = { selectedTab = it },
+                            signedInEmail = signedInUserEmail,
+                            onSignOut = onSignOut
                         )
                         else -> PublicContactAndInfoContent(
                             listState = contactListState,
@@ -287,12 +363,24 @@ fun PublicPortalScreen(
                             onOpenLogin = onOpenLogin,
                             onOpenPrivatePortal = onOpenPrivatePortal,
                             onOpenInstagram = openInstagram,
-                            onSelectTab = { selectedTab = it }
+                            onSelectTab = { selectedTab = it },
+                            signedInEmail = signedInUserEmail,
+                            onSignOut = onSignOut,
+                            whatsAppConfigured = !hasExplicitEmptyWhatsApp && effectiveWhatsAppDigits.isNotBlank(),
+                            whatsAppDisplay = if (configuredWhatsAppNumber == null) {
+                                PublicCatalog.WHATSAPP_NUMBER_DISPLAY
+                            } else {
+                                configuredWhatsAppNumber
+                            }
                         )
                     }
                 }
+                }
             }
         }
+
+
+    }
     }
 
     lightboxState?.let { (photos, idx) ->
@@ -322,16 +410,42 @@ private fun PublicHomeContent(
     onOpenInstagram: () -> Unit,
     onSelectTab: (Int) -> Unit,
     onExploreHero: () -> Unit,
-    signedInEmail: String? = null
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null,
+    onOpenTournaments: () -> Unit = {},
+    onOpenSportsTv: () -> Unit = {}
 ) {
     val contentMaxWidth = if (isWideScreen) 1040.dp else 760.dp
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val publicTournaments by remember(context) {
+        runCatching { com.example.data.TournamentsRepository(context).observePublicTournaments() }
+            .getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val publicSportsTv by remember(context) {
+        runCatching { com.example.data.EngagementRepository(context).observePublicSportsTv() }
+            .getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val publicShowcaseData = remember(publicTournaments, publicSportsTv) {
+        com.example.ui.components.SalHomeShowcaseData(
+            heroSubtitle = "Academia deportiva formativa y competitiva en Lambayeque",
+            isPublicGuestMode = true,
+            newsSlides = com.example.ui.components.buildSportsNewsSlides(
+                tournaments = publicTournaments,
+                includePrivateMemberContent = false
+            ),
+            nextActivity = null,
+            featuredPlayer = null,
+            sportsTvItems = publicSportsTv,
+            rankings = emptyList()
+        )
+    }
 
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        item(key = "home_hero") {
+        item(key = "home_section_hero") {
             Box(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                 contentAlignment = Alignment.Center
@@ -352,6 +466,73 @@ private fun PublicHomeContent(
             }
         }
 
+        item(key = "home_section_sports_news") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    com.example.ui.components.SalSportsNewsCarouselSection(
+                        slides = publicShowcaseData.newsSlides,
+                        isLoading = false,
+                        reducedMotion = reducedMotion,
+                        onOpenNewsItem = { slide ->
+                            if (slide.targetTab == "TOURNAMENTS") onOpenTournaments() else onOpenLogin()
+                        }
+                    )
+                }
+            }
+        }
+
+        item(key = "home_section_next_activity") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    com.example.ui.components.SalNextActivityCardSection(
+                        activity = null,
+                        isLoading = false,
+                        reducedMotion = reducedMotion,
+                        onOpenActivity = onOpenLogin
+                    )
+                }
+            }
+        }
+
+        item(key = "home_section_featured_player") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    com.example.ui.components.SalFeaturedPlayerSection(
+                        player = null,
+                        isLoading = false,
+                        isPublicGuestMode = true,
+                        onOpenAchievements = onOpenLogin
+                    )
+                }
+            }
+        }
+
+        item(key = "home_section_sports_tv") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    com.example.ui.components.SalSportsTvSpotlightSection(
+                        items = publicShowcaseData.sportsTvItems,
+                        isLoading = false,
+                        isPublicGuestMode = true,
+                        onOpenItem = { onOpenSportsTv() }
+                    )
+                }
+            }
+        }
+
+        item(key = "home_section_rankings") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    com.example.ui.components.SalRankingsPreviewSection(
+                        rows = emptyList(),
+                        isLoading = false,
+                        isPublicGuestMode = true,
+                        onOpenFullRankings = onOpenLogin
+                    )
+                }
+            }
+        }
+
         // Verified institutional metrics strip
         item(key = "home_metrics") {
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
@@ -366,9 +547,18 @@ private fun PublicHomeContent(
                     val sponsorsCount = rememberAnimatedCounter(PublicCatalog.sponsors.size, revealed, reducedMotion)
 
                     Surface(
-                        color = NavyPrimary,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, NavyDeep),
+                        color = WelcomeSurfaceElevated.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            Brush.horizontalGradient(
+                                listOf(
+                                    WelcomeElectricBlue.copy(alpha = 0.55f),
+                                    WelcomeElectricVioletBright.copy(alpha = 0.6f),
+                                    WelcomeElectricCyan.copy(alpha = 0.45f)
+                                )
+                            )
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -377,9 +567,9 @@ private fun PublicHomeContent(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             MetricPill(value = "$categoriesCount", label = "Categorías\nOficiales", modifier = Modifier.weight(1f))
-                            Box(modifier = Modifier.width(1.dp).height(34.dp).background(Color.White.copy(alpha = 0.2f)))
+                            Box(modifier = Modifier.width(1.dp).height(34.dp).background(SportOutline))
                             MetricPill(value = "$daysCount", label = "Días / Sem.\nLun·Mié·Vie", modifier = Modifier.weight(1f))
-                            Box(modifier = Modifier.width(1.dp).height(34.dp).background(Color.White.copy(alpha = 0.2f)))
+                            Box(modifier = Modifier.width(1.dp).height(34.dp).background(SportOutline))
                             MetricPill(value = "$sponsorsCount", label = "Aliados\nOficiales", modifier = Modifier.weight(1f))
                         }
                     }
@@ -427,6 +617,58 @@ private fun PublicHomeContent(
                                 widthDp = if (isWideScreen) 275 else 242,
                                 onClick = { onPhotoClick(PublicCatalog.galleryPhotos, index) },
                                 modifier = Modifier.testTag("gallery_preview_${photo.id}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Torneos y SPORTS TV spotlight strip
+        item(key = "home_spotlight") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                ScrollRevealSection(
+                    revealKey = "home_spotlight",
+                    listState = listState,
+                    reducedMotion = reducedMotion,
+                    modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .width(18.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                            )
+                            Text(
+                                text = "VIDA COMPETITIVA",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WelcomeElectricCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text("Torneos y SPORTS TV", style = MaterialTheme.typography.headlineMedium, color = Color.White)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SpotlightActionCard(
+                                title = "Torneos",
+                                subtitle = "Fixture, ligas y fechas oficiales",
+                                icon = Icons.Default.EmojiEvents,
+                                accent = WelcomeElectricCyan,
+                                onClick = onOpenTournaments,
+                                modifier = Modifier.weight(1f).testTag("public_tournaments_cta")
+                            )
+                            SpotlightActionCard(
+                                title = "SPORTS TV",
+                                subtitle = "Videos y jugadas destacadas",
+                                icon = Icons.Default.LiveTv,
+                                accent = WelcomeVioletGlow,
+                                onClick = onOpenSportsTv,
+                                modifier = Modifier.weight(1f).testTag("public_sports_tv_cta")
                             )
                         }
                     }
@@ -530,6 +772,7 @@ private fun PublicHomeContent(
                         ) {
                             ProgramIncludesCard(modifier = Modifier.weight(1f))
                             VenueAndPortalCard(
+                                signedInEmail = signedInEmail,
                                 onOpenEnrollment = onOpenEnrollment,
                                 onOpenPrivatePortal = onOpenPrivatePortal,
                                 modifier = Modifier.weight(1f)
@@ -539,12 +782,30 @@ private fun PublicHomeContent(
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             ProgramIncludesCard(modifier = Modifier.fillMaxWidth())
                             VenueAndPortalCard(
+                                signedInEmail = signedInEmail,
                                 onOpenEnrollment = onOpenEnrollment,
                                 onOpenPrivatePortal = onOpenPrivatePortal,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Community & Institutional Attention notice
+        item(key = "home_community") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                ScrollRevealSection(
+                    revealKey = "home_community",
+                    listState = listState,
+                    reducedMotion = reducedMotion,
+                    modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()
+                ) {
+                    CommunityAndAttentionCard(
+                        signedInEmail = signedInEmail,
+                        onOpenAction = if (signedInEmail != null) onOpenPrivatePortal else onOpenLogin
+                    )
                 }
             }
         }
@@ -560,7 +821,121 @@ private fun PublicHomeContent(
                     onOpenLogin = onOpenLogin,
                     onOpenPortal = onOpenPrivatePortal,
                     onOpenInstagram = onOpenInstagram,
-                    onOpenWhatsApp = onOpenWhatsApp
+                    onOpenWhatsApp = onOpenWhatsApp,
+                    signedInEmail = signedInEmail,
+                    onSignOut = onSignOut
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpotlightActionCard(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = WelcomeSurfaceDark.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.50f)),
+        shadowElevation = 4.dp,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                color = accent.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.4f))
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.padding(8.dp).size(22.dp)
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = WelcomeTextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun CommunityAndAttentionCard(
+    signedInEmail: String?,
+    onOpenAction: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, SportOutline),
+        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f))
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = WelcomeElectricViolet.copy(alpha = 0.22f),
+                border = BorderStroke(1.dp, WelcomeVioletGlow.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Forum,
+                    contentDescription = null,
+                    tint = WelcomeVioletGlow,
+                    modifier = Modifier.padding(10.dp).size(24.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Comunidad y Atención",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Text(
+                    text = "Las reseñas de familias y el Libro de Reclamaciones están disponibles al iniciar sesión en tu cuenta.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WelcomeTextSecondary
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenAction,
+                border = BorderStroke(1.dp, WelcomeElectricCyan.copy(alpha = 0.7f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = WelcomeElectricCyan),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("public_community_portal_cta")
+            ) {
+                Text(
+                    text = if (signedInEmail != null) "Mi Panel" else "Ingresar",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
             }
         }
@@ -577,12 +952,12 @@ private fun MetricPill(value: String, label: String, modifier: Modifier = Modifi
         Text(
             text = value,
             style = MaterialTheme.typography.displayMedium,
-            color = SportRed
+            color = WelcomeElectricCyan
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.9f),
+            color = WelcomeTextPrimary.copy(alpha = 0.9f),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center
         )
     }
@@ -603,20 +978,26 @@ private fun SectionHeadingRow(
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(modifier = Modifier.width(18.dp).height(2.5.dp).background(SportRed))
+                Box(
+                    modifier = Modifier
+                        .width(18.dp)
+                        .height(2.5.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                )
                 Text(
                     text = eyebrow,
                     style = MaterialTheme.typography.labelSmall,
-                    color = SportRed,
+                    color = WelcomeElectricCyan,
                     fontWeight = FontWeight.Bold
                 )
             }
-            Text(title, style = MaterialTheme.typography.headlineLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(title, style = MaterialTheme.typography.headlineLarge, color = Color.White)
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextSecondary)
         }
         TextButton(
             onClick = onAction,
-            colors = ButtonDefaults.textButtonColors(contentColor = SportRed),
+            colors = ButtonDefaults.textButtonColors(contentColor = WelcomeElectricCyan),
             modifier = Modifier.minimumInteractiveComponentSize()
         ) {
             Text(actionLabel, fontWeight = FontWeight.Bold)
@@ -653,17 +1034,17 @@ private fun GalleryShowcaseCard(
         modifier = modifier
             .width(widthDp.dp)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, if (hovered || pressed) SportRed else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, if (hovered || pressed) WelcomeElectricVioletBright else SportOutline.copy(alpha = 0.72f)),
         elevation = CardDefaults.cardElevation(defaultElevation = elevation),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f))
     ) {
         Column {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(190.dp)
-                    .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
             ) {
                 Image(
                     painter = painterResource(id = photo.drawableRes),
@@ -680,12 +1061,13 @@ private fun GalleryShowcaseCard(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(
-                            Brush.verticalGradient(listOf(Color.Transparent, SportBlack.copy(alpha = 0.65f)))
+                            Brush.verticalGradient(listOf(Color.Transparent, WelcomeAbyss.copy(alpha = 0.72f)))
                         )
                 )
                 Surface(
-                    color = SportRed,
-                    shape = RoundedCornerShape(4.dp),
+                    color = WelcomeElectricViolet,
+                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)
                 ) {
                     Text(
@@ -715,20 +1097,26 @@ private fun GalleryShowcaseCard(
 private fun ProgramIncludesCard(modifier: Modifier = Modifier) {
     Card(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, SportOutline),
+        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f))
     ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(modifier = Modifier.width(4.dp).height(22.dp).background(SportRed))
-                Text("Formación Integral", style = MaterialTheme.typography.headlineMedium)
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Brush.verticalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                )
+                Text("Formación Integral", style = MaterialTheme.typography.headlineMedium, color = Color.White)
             }
             PublicCatalog.programIncludes.forEach { bullet ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = SportRed, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = WelcomeElectricCyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
-                    Text(bullet, style = MaterialTheme.typography.bodyMedium)
+                    Text(bullet, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextPrimary)
                 }
             }
         }
@@ -737,49 +1125,62 @@ private fun ProgramIncludesCard(modifier: Modifier = Modifier) {
 
 @Composable
 private fun VenueAndPortalCard(
+    signedInEmail: String?,
     onOpenEnrollment: () -> Unit,
     onOpenPrivatePortal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Card(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = NavyDeep)
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, WelcomeElectricVioletBright.copy(alpha = 0.45f)),
+        colors = CardDefaults.cardColors(containerColor = WelcomeIndigoDeep.copy(alpha = 0.90f))
     ) {
         Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(modifier = Modifier.width(4.dp).height(22.dp).background(GoldAccent))
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(WelcomeElectricCyan)
+                )
                 Text("Sede Oficial y Portal", style = MaterialTheme.typography.headlineMedium, color = Color.White)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.LocationOn, contentDescription = null, tint = SportRed)
+                Icon(Icons.Default.LocationOn, contentDescription = null, tint = WelcomeElectricCyan)
                 Spacer(Modifier.width(8.dp))
                 Text(PublicCatalog.VENUE_NAME, style = MaterialTheme.typography.titleMedium, color = Color.White)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Schedule, contentDescription = null, tint = GoldAccent)
+                Icon(Icons.Default.Schedule, contentDescription = null, tint = WelcomeVioletGlow)
                 Spacer(Modifier.width(8.dp))
-                Text(PublicCatalog.TRAINING_DAYS, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.9f))
+                Text(PublicCatalog.TRAINING_DAYS, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextSecondary)
             }
             Text(
-                "Postula como nuevo jugador en Inscribirme o inicia sesión con tu cuenta institucional para acceder a tu portal.",
+                if (signedInEmail != null) {
+                    "Sesión activa ($signedInEmail). Accede a tu portal o postula a nuevas categorías."
+                } else {
+                    "Postula como nuevo jugador en Inscribirme o inicia sesión con tu cuenta institucional para acceder a tu portal."
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.78f)
+                color = WelcomeTextSecondary
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onOpenPrivatePortal,
-                    colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(1f).height(48.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("venue_portal_button")
                 ) {
-                    Text("Iniciar sesión", fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(if (signedInEmail != null) "Mi Panel" else "Iniciar sesión", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = onOpenEnrollment,
-                    border = BorderStroke(1.dp, GoldAccent),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent),
-                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = WelcomeTextPrimary),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f).height(48.dp)
                 ) {
                     Text("Inscribirme", fontWeight = FontWeight.Bold, maxLines = 1)
@@ -799,7 +1200,9 @@ private fun PublicGalleryContent(
     onOpenPrivatePortal: () -> Unit,
     onOpenInstagram: () -> Unit,
     onOpenWhatsApp: () -> Unit,
-    onSelectTab: (Int) -> Unit
+    onSelectTab: (Int) -> Unit,
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null
 ) {
     val tags = listOf("Todos", "Torneos", "Infantiles", "Cadetes", "Equipo", "Entrenamiento", "Inscripciones")
     var selectedTag by rememberSaveable { mutableStateOf("Todos") }
@@ -823,14 +1226,20 @@ private fun PublicGalleryContent(
             ) {
                 Column(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(modifier = Modifier.width(20.dp).height(3.dp).background(SportRed))
-                        Text("JUGADORES Y LOGROS", style = MaterialTheme.typography.labelSmall, color = SportRed, fontWeight = FontWeight.Bold)
+                        Box(
+                            modifier = Modifier
+                                .width(20.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                        )
+                        Text("JUGADORES Y LOGROS", style = MaterialTheme.typography.labelSmall, color = WelcomeElectricCyan, fontWeight = FontWeight.Bold)
                     }
-                    Text("Galería Oficial", style = MaterialTheme.typography.displayMedium)
+                    Text("Galería Oficial", style = MaterialTheme.typography.displayMedium, color = Color.White)
                     Text(
                         "Imágenes reales de entrenamientos, categorías y participación destacada en el I Cuadrangular Basket Trilce 2024.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = WelcomeTextSecondary
                     )
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -840,10 +1249,7 @@ private fun PublicGalleryContent(
                             FilterChip(
                                 selected = selectedTag == tag,
                                 onClick = { selectedTag = tag },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = NavyPrimary,
-                                    selectedLabelColor = Color.White
-                                ),
+                                colors = salDarkChipColors(),
                                 label = { Text(tag) }
                             )
                         }
@@ -904,7 +1310,9 @@ private fun PublicGalleryContent(
                 onOpenLogin = onOpenLogin,
                 onOpenPortal = onOpenPrivatePortal,
                 onOpenInstagram = onOpenInstagram,
-                onOpenWhatsApp = onOpenWhatsApp
+                onOpenWhatsApp = onOpenWhatsApp,
+                signedInEmail = signedInEmail,
+                onSignOut = onSignOut
             )
         }
     }
@@ -928,8 +1336,9 @@ private fun FullGalleryPhotoCard(
 
     Card(
         modifier = modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, if (hovered || pressed) SportRed else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, if (hovered || pressed) WelcomeElectricVioletBright else SportOutline.copy(alpha = 0.72f)),
+        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f)),
         elevation = CardDefaults.cardElevation(defaultElevation = if (hovered || pressed) 6.dp else 2.dp)
     ) {
         Column {
@@ -937,7 +1346,7 @@ private fun FullGalleryPhotoCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(250.dp)
-                    .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
             ) {
                 Image(
                     painter = painterResource(id = photo.drawableRes),
@@ -951,8 +1360,9 @@ private fun FullGalleryPhotoCard(
                     contentScale = ContentScale.Crop
                 )
                 Surface(
-                    color = SportRed,
-                    shape = RoundedCornerShape(4.dp),
+                    color = WelcomeElectricViolet,
+                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
                 ) {
                     Text(
@@ -965,8 +1375,8 @@ private fun FullGalleryPhotoCard(
                 }
             }
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(photo.title, style = MaterialTheme.typography.titleLarge)
-                Text(photo.subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(photo.title, style = MaterialTheme.typography.titleLarge, color = Color.White)
+                Text(photo.subtitle, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextSecondary)
             }
         }
     }
@@ -984,7 +1394,9 @@ private fun PublicCategoriesContent(
     onOpenPrivatePortal: () -> Unit,
     onOpenInstagram: () -> Unit,
     onOpenWhatsApp: () -> Unit,
-    onSelectTab: (Int) -> Unit
+    onSelectTab: (Int) -> Unit,
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null
 ) {
     val contentMaxWidth = if (isWideScreen) 1040.dp else 760.dp
 
@@ -997,14 +1409,20 @@ private fun PublicCategoriesContent(
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), contentAlignment = Alignment.Center) {
                 Column(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(modifier = Modifier.width(20.dp).height(3.dp).background(SportRed))
-                        Text("PROGRAMAS DEPORTIVOS", style = MaterialTheme.typography.labelSmall, color = SportRed, fontWeight = FontWeight.Bold)
+                        Box(
+                            modifier = Modifier
+                                .width(20.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                        )
+                        Text("PROGRAMAS DEPORTIVOS", style = MaterialTheme.typography.labelSmall, color = WelcomeElectricCyan, fontWeight = FontWeight.Bold)
                     }
-                    Text("Disciplina y Categorías", style = MaterialTheme.typography.displayMedium)
+                    Text("Disciplina y Categorías", style = MaterialTheme.typography.displayMedium, color = Color.White)
                     Text(
                         "Disciplina oficial: Básquetbol · Sede: ${PublicCatalog.VENUE_NAME}",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = WelcomeTextSecondary
                     )
                 }
             }
@@ -1079,7 +1497,9 @@ private fun PublicCategoriesContent(
                 onOpenLogin = onOpenLogin,
                 onOpenPortal = onOpenPrivatePortal,
                 onOpenInstagram = onOpenInstagram,
-                onOpenWhatsApp = onOpenWhatsApp
+                onOpenWhatsApp = onOpenWhatsApp,
+                signedInEmail = signedInEmail,
+                onSignOut = onSignOut
             )
         }
     }
@@ -1096,7 +1516,11 @@ private fun PublicContactAndInfoContent(
     onOpenLogin: () -> Unit,
     onOpenPrivatePortal: () -> Unit,
     onOpenInstagram: () -> Unit,
-    onSelectTab: (Int) -> Unit
+    onSelectTab: (Int) -> Unit,
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null,
+    whatsAppConfigured: Boolean = true,
+    whatsAppDisplay: String = PublicCatalog.WHATSAPP_NUMBER_DISPLAY
 ) {
     val contentMaxWidth = if (isWideScreen) 1040.dp else 760.dp
 
@@ -1109,50 +1533,69 @@ private fun PublicContactAndInfoContent(
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), contentAlignment = Alignment.Center) {
                 Card(
                     modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = NavyDeep)
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, WelcomeElectricVioletBright.copy(alpha = 0.5f)),
+                    colors = CardDefaults.cardColors(containerColor = WelcomeIndigoDeep.copy(alpha = 0.90f))
                 ) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OfficialCrestBadge(sizeDp = 58)
+                            CinematicCrestBadge(sizeDp = 58, glowEnabled = false)
                             Column {
                                 Text(PublicCatalog.SHORT_NAME.uppercase(), style = MaterialTheme.typography.headlineMedium, color = Color.White)
                                 Text(
                                     "Instagram: ${PublicCatalog.INSTAGRAM_HANDLE}",
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = GoldAccent,
-                                    modifier = Modifier.clickable { onOpenInstagram() }
+                                    color = WelcomeElectricCyan,
+                                    modifier = Modifier.minimumInteractiveComponentSize().clickable { onOpenInstagram() }
                                 )
                             }
                         }
-                        Box(modifier = Modifier.width(40.dp).height(3.dp).background(SportRed))
-                        Text(
-                            "Teléfono / WhatsApp oficial: +51 ${PublicCatalog.WHATSAPP_NUMBER_DISPLAY} · ${PublicCatalog.SECONDARY_PHONE_DISPLAY}",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White
+                        Box(
+                            modifier = Modifier
+                                .width(44.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
                         )
+                        if (whatsAppConfigured) {
+                            Text(
+                                "Teléfono / WhatsApp oficial: $whatsAppDisplay",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                        } else {
+                            Text(
+                                "El canal oficial de WhatsApp aún no ha sido configurado por administración.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = GoldAccent,
+                                modifier = Modifier.testTag("public_whatsapp_unconfigured_label")
+                            )
+                        }
                         Text(
                             "Sede: ${PublicCatalog.VENUE_NAME} (${PublicCatalog.VENUE_CITY})",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White.copy(alpha = 0.88f)
+                            color = WelcomeTextSecondary
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()) {
-                            Button(
-                                onClick = onOpenWhatsApp,
-                                colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) {
-                                Text("WhatsApp", fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = onDialPhone,
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) {
-                                Text("Llamar", fontWeight = FontWeight.Bold)
+                        if (whatsAppConfigured) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth()) {
+                                Button(
+                                    onClick = onOpenWhatsApp,
+                                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) {
+                                    Text("WhatsApp", fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = onDialPhone,
+                                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.65f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) {
+                                    Text("Llamar", fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
@@ -1160,10 +1603,21 @@ private fun PublicContactAndInfoContent(
             }
         }
 
+        item(key = "contact_community") {
+            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
+                    CommunityAndAttentionCard(
+                        signedInEmail = signedInEmail,
+                        onOpenAction = if (signedInEmail != null) onOpenPrivatePortal else onOpenLogin
+                    )
+                }
+            }
+        }
+
         item(key = "contact_sponsors_title") {
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
                 Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
-                    Text("Auspiciadores Oficiales", style = MaterialTheme.typography.headlineMedium)
+                    Text("Auspiciadores Oficiales", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                 }
             }
         }
@@ -1178,22 +1632,24 @@ private fun PublicContactAndInfoContent(
                 ) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f)),
+                        border = BorderStroke(1.dp, SportOutline)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = SportRed)
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = GoldAccent)
                                 Spacer(Modifier.width(10.dp))
                                 Column {
-                                    Text(sp.name, style = MaterialTheme.typography.titleMedium)
-                                    Text(sp.category, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(sp.name, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                                    Text(sp.category, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextSecondary)
                                 }
                             }
-                            Text(sp.phone, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            Text(sp.phone, style = MaterialTheme.typography.labelLarge, color = WelcomeElectricCyan)
                         }
                     }
                 }
@@ -1203,7 +1659,7 @@ private fun PublicContactAndInfoContent(
         item(key = "contact_faq_title") {
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
                 Box(modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()) {
-                    Text("Preguntas Frecuentes", style = MaterialTheme.typography.headlineMedium)
+                    Text("Preguntas Frecuentes", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                 }
             }
         }
@@ -1216,11 +1672,16 @@ private fun PublicContactAndInfoContent(
                     reducedMotion = reducedMotion,
                     modifier = Modifier.widthIn(max = contentMaxWidth).fillMaxWidth()
                 ) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f)),
+                        border = BorderStroke(1.dp, SportOutline)
+                    ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(faq.question, style = MaterialTheme.typography.titleMedium)
-                            HorizontalDivider(color = SportRed.copy(alpha = 0.35f), modifier = Modifier.padding(vertical = 2.dp))
-                            Text(faq.answer, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(faq.question, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            HorizontalDivider(color = WelcomeElectricVioletBright.copy(alpha = 0.35f), modifier = Modifier.padding(vertical = 2.dp))
+                            Text(faq.answer, style = MaterialTheme.typography.bodyMedium, color = WelcomeTextSecondary)
                         }
                     }
                 }
@@ -1229,15 +1690,13 @@ private fun PublicContactAndInfoContent(
 
         item(key = "contact_enroll_cta") {
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
-                Button(
-                    onClick = onOpenEnrollment,
-                    modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().height(50.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White)
-                ) {
-                    Icon(Icons.Default.Groups, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Ir al Portal de Inscripciones", fontWeight = FontWeight.Bold)
+                Box(modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
+                    AthleticPrimaryButton(
+                        text = "Ir al Portal de Inscripciones",
+                        reducedMotion = reducedMotion,
+                        onClick = onOpenEnrollment,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
@@ -1248,7 +1707,9 @@ private fun PublicContactAndInfoContent(
                 onOpenLogin = onOpenLogin,
                 onOpenPortal = onOpenPrivatePortal,
                 onOpenInstagram = onOpenInstagram,
-                onOpenWhatsApp = onOpenWhatsApp
+                onOpenWhatsApp = onOpenWhatsApp,
+                signedInEmail = signedInEmail,
+                onSignOut = onSignOut
             )
         }
     }

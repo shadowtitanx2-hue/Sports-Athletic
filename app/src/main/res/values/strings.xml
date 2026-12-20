@@ -1,3 +1,138 @@
 <resources>
     <string name="app_name">Sports Athletic</string>
+
+    <!-- Welcome screen -->
+    <string name="welcome_academy_title">SPORTS ATHLETIC LAMBAYEQUE</string>
+    <string name="welcome_slogan">Entrena • Aprende • Compite</string>
+    <string name="welcome_greeting_title">¡Bienvenido!</string>
+    <string name="welcome_greeting_subtitle">Forma parte de nuestra comunidad deportiva y alcanza tus metas.</string>
+    <string name="welcome_btn_login">Iniciar sesión</string>
+    <string name="welcome_btn_create_account">Crear cuenta</string>
+    <string name="welcome_btn_guest">Continuar como invitado</string>
+    <string name="welcome_footer_title">SPORTS ATHLETIC LAMBAYEQUE</string>
+    <string name="welcome_footer_subtitle">DEPORTE QUE NOS UNE</string>
+    <string name="welcome_logo_cd">Logotipo oficial de Sports Athletic Lambayeque</string>
+    <string name="welcome_login_icon_cd">Icono de iniciar sesión</string>
+    <string name="welcome_create_account_icon_cd">Icono de crear cuenta con invitación</string>
+    <string name="welcome_guest_icon_cd">Icono de explorar como invitado</string>
+    <string name="welcome_back_to_welcome_cd">Volver a la pantalla de bienvenida</string>
+    <string name="welcome_back_to_public_cd">Volver al sitio público</string>
+    <string name="welcome_back_to_portal_cd">Volver al portal</string>
+    <string name="welcome_back_to_selector_cd">Volver al selector de cuentas</string>
+    <string name="welcome_auth_mode_register_title">Registro con Invitación</string>
+    <string name="welcome_btn_saved_accounts">Cuentas recordadas</string>
+
+    <!-- Guest restricted section dialog -->
+    <string name="guest_dialog_title_portal">Inicia sesión para continuar</string>
+    <string name="guest_dialog_body_portal">El portal privado (paneles de alumno, profesor y administración, pagos, asistencia y datos personales) es exclusivo para miembros autenticados de Sports Athletic Lambayeque.</string>
+    <string name="guest_dialog_title_enrollment">Acceso requerido</string>
+    <string name="guest_dialog_body_enrollment">Estás navegando en modo invitado. Para crear tu cuenta institucional necesitas un código de invitación oficial de la academia, o puedes iniciar sesión si ya tienes una cuenta activa.</string>
+    <string name="guest_dialog_action_login">Iniciar sesión</string>
+    <string name="guest_dialog_action_invite">Crear cuenta con invitación</string>
+    <string name="guest_dialog_action_continue_guest">Seguir como invitado</string>
+    <string name="guest_dialog_icon_cd">Sección protegida que requiere inicio de sesión</string>
+
+    <!-- Multi-account selector & remembered accounts -->
+    <string name="account_selector_title">¿Quién va a iniciar sesión?</string>
+    <string name="account_selector_subtitle_single">Tienes una cuenta recordada en este dispositivo. Selecciónala para ingresar nuevamente.</string>
+    <string name="account_selector_subtitle_multiple">Elige una de las cuentas recordadas en este dispositivo para ingresar.</string>
+    <string name="account_selector_section_label">Cuentas en este dispositivo</string>
+    <string name="account_selector_manage_button">Administrar cuentas</string>
+    <string name="account_selector_manage_done">Listo</string>
+    <string name="account_selector_active_badge">ACTIVA</string>
+    <string name="account_selector_remembered_badge">Recordada</string>
+    <string name="account_selector_continue_active">Continuar con sesión activa</string>
+    <string name="account_selector_reauth_hint">Seleccionar cuenta · Pedirá contraseña</string>
+    <string name="account_selector_action_select">Seleccionar cuenta</string>
+    <string name="account_selector_action_remove">Quitar de este dispositivo</string>
+    <string name="account_selector_action_use_other">Usar otra cuenta</string>
+    <string name="account_selector_add_button">Agregar otra cuenta</string>
+    <string name="account_selector_use_other_button">Usar otra cuenta</string>
+    <string name="account_selector_clear_all_button">Limpiar todas las cuentas recordadas</string>
+    <string name="account_selector_welcome_button">Ir a bienvenida / invitado</string>
+    <string name="account_selector_security_note">Solo se guarda información básica de acceso (máx. 3 cuentas). Nunca se almacenan contraseñas ni tokens; el rol y el estado de la cuenta se validan en Firebase al iniciar sesión.</string>
+    <string name="account_selector_limit_reached">Límite de 3 cuentas recordadas alcanzado. Quita una cuenta para agregar otra o elige «Usar otra cuenta».</string>
+    <string name="account_selector_remove_cd">Quitar de este dispositivo</string>
+    <string name="account_selector_menu_cd">Opciones de cuenta</string>
+    <string name="account_selector_empty_title">No hay cuentas recordadas</string>
+    <string name="account_selector_empty_subtitle">Inicia sesión con tu cuenta institucional para recordarla en este dispositivo.</string>
+    <string name="account_clear_all_title">Limpiar cuentas recordadas</string>
+    <string name="account_clear_all_body">Se quitarán todas las cuentas recordadas de este dispositivo. Tus cuentas en Firebase, roles y datos institucionales no se eliminarán.</string>
+    <string name="account_clear_all_confirm">Limpiar todas</string>
+    <string name="account_reauth_title_switch">Cambiar de cuenta</string>
+    <string name="account_reauth_title_signin">Iniciar sesión</string>
+    <string name="account_reauth_body_switch">Por seguridad nunca guardamos contraseñas en este dispositivo. Ingresa tu contraseña para cambiar de sesión; tu rol y estado se verificarán en Firebase.</string>
+    <string name="account_reauth_body_signin">Ingresa la contraseña de esta cuenta para continuar. Nunca guardamos contraseñas en el dispositivo; tu rol y permisos se verificarán en Firebase.</string>
+    <string name="account_reauth_confirm_switch">Cambiar cuenta</string>
+    <string name="account_reauth_confirm_signin">Continuar</string>
+    <string name="account_reauth_role_note">Rol referencial · se verifica al ingresar</string>
+    <string name="account_reauth_forgot_password">¿Olvidaste tu contraseña?</string>
+    <string name="auth_title_use_other_account">Usar otra cuenta</string>
+    <string name="auth_subtitle_use_other_account">Inicia sesión con otra cuenta. Si ya tienes 3 cuentas recordadas, esta sesión no las reemplazará.</string>
+    <string name="auth_subtitle_add_account">Inicia sesión para agregar y recordar esta cuenta en el dispositivo (máx. 3).</string>
+    <string name="auth_remember_account_switch">Recordar cuenta en este dispositivo</string>
+    <string name="auth_remember_account_limit_note">No se guardará automáticamente porque ya hay 3 cuentas recordadas.</string>
+
+    <!-- LIVE SPORTS module -->
+    <string name="live_sports_title">LIVE SPORTS</string>
+    <string name="live_sports_subtitle">Seguimiento estadístico en vivo y análisis deportivo asistido por IA</string>
+    <string name="live_sports_mode_banner_title">Modo estadístico en vivo (sin video ni audio)</string>
+    <string name="live_sports_mode_banner_body">Esta función registra estadísticas deportivas estructuradas en tiempo real. La transmisión audiovisual (streaming de video/audio) y el análisis automático de video requieren un servidor multimedia externo no conectado y consentimiento de apoderados.</string>
+    <string name="live_sports_av_unavailable">Streaming de video no conectado (requiere backend externo)</string>
+    <string name="live_sports_new_session">Nueva sesión LIVE</string>
+    <string name="live_sports_tab_sessions">Sesiones</string>
+    <string name="live_sports_tab_rankings">TOP Jugadores</string>
+    <string name="live_sports_status_live">EN VIVO</string>
+    <string name="live_sports_start">Iniciar LIVE</string>
+    <string name="live_sports_resume">Reanudar</string>
+    <string name="live_sports_pause">Pausar</string>
+    <string name="live_sports_finish">Finalizar LIVE</string>
+    <string name="live_sports_analyze_ai">Analizar con IA</string>
+    <string name="live_sports_generate_top_ai">Generar TOP provisional con IA</string>
+    <string name="live_sports_pending_approval_banner">Borrador provisional pendiente de aprobación del profesor. No es visible para alumnos ni público.</string>
+    <string name="live_sports_approve_publish">Aprobar y publicar TOP</string>
+    <string name="live_sports_reject_ranking">Rechazar</string>
+    <string name="live_sports_correct_event">Corregir registro</string>
+    <string name="live_sports_student_tops_title">TOP de Jugadores (LIVE SPORTS)</string>
+    <string name="live_sports_student_tops_subtitle">Solo rankings oficiales aprobados por tu profesor. Criterios 100% deportivos y objetivos.</string>
+
+    <!-- TRAINING PLANNER module -->
+    <string name="training_planner_title">TRAINING PLANNER</string>
+    <string name="training_planner_subtitle">Sesiones estructuradas, plantillas y asistencia IA revisable</string>
+    <string name="training_planner_home_subtitle">Diseña bloques de calentamiento, ejercicios, descansos y plantillas reutilizables.</string>
+    <string name="training_planner_open_full">Abrir Training Planner completo</string>
+    <string name="training_planner_tab_sessions">Sesiones</string>
+    <string name="training_planner_tab_templates">Plantillas</string>
+    <string name="training_planner_tab_history">Historial</string>
+    <string name="training_planner_non_medical_disclaimer">Propuesta formativa asistida por IA para revisión del profesor. No constituye diagnóstico, indicación médica ni prescripción clínica.</string>
+    <string name="training_planner_ai_dialog_title">Proponer plan con IA</string>
+    <string name="training_planner_ai_privacy_note">Solo se envía contexto deportivo general (disciplina, categoría, edad estimada y objetivo). Nunca se envían nombres ni datos personales de menores.</string>
+    <string name="training_planner_new_block_title">Nuevo bloque</string>
+    <string name="training_planner_edit_block_title">Editar bloque</string>
+    <string name="training_planner_save_block">Guardar bloque</string>
+    <string name="training_planner_no_blocks_summary">Esta sesión no tiene bloques detallados registrados.</string>
+    <string name="training_planner_student_section_title">Planes de Entrenamiento</string>
+    <string name="training_planner_student_section_empty">Aún no hay planes activos publicados por tu profesor para tu grupo.</string>
+
+    <!-- Quick Video Recorder & Home Screen Widget -->
+    <string name="widget_quick_record_brand">SPORTS ATHLETIC</string>
+    <string name="widget_quick_record_title">Accesos de cancha</string>
+    <string name="widget_quick_record_subtitle">Accesos docentes · Ver en app</string>
+    <string name="widget_quick_record_cta">Grabar</string>
+    <string name="widget_btn_record">Grabar vídeo</string>
+    <string name="widget_btn_attendance">Asistencia</string>
+    <string name="widget_btn_next_session">Próx. sesión</string>
+    <string name="widget_btn_training">Entrenamiento</string>
+    <string name="widget_disabled_label">Desactivado</string>
+    <string name="widget_btn_record_cd">Abrir módulo de captura rápida de vídeo</string>
+    <string name="widget_btn_attendance_cd">Abrir registro de asistencia</string>
+    <string name="widget_btn_next_session_cd">Consultar próxima sesión en la agenda</string>
+    <string name="widget_btn_training_cd">Abrir planificador de entrenamiento</string>
+    <string name="widget_quick_record_desc">Atajos rápidos de Sports Athletic Lambayeque para profesores: grabación, asistencia, próxima sesión y entrenamiento. No muestra datos privados ni graba automáticamente.</string>
+
+    <!-- Cinematic splash intro -->
+    <string name="splash_brand_top">SPORTS ATHLETIC</string>
+    <string name="splash_brand_bottom">LAMBAYEQUE</string>
+    <string name="splash_slogan">ENTRENA • APRENDE • COMPITE</string>
+    <string name="splash_crest_cd">Escudo oficial de Sports Athletic Lambayeque</string>
 </resources>

@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,18 +40,37 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DynamicFeed
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FamilyRestroom
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.FolderShared
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Insights
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MilitaryTech
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SportsBasketball
+import androidx.compose.material.icons.filled.SportsSoccer
 import androidx.compose.material.icons.filled.Today
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -78,6 +99,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,8 +117,23 @@ import com.example.model.ChangeRequestStatus
 import com.example.model.ClassSession
 import com.example.model.DeliveryStatus
 import com.example.model.EnrollmentStatus
+import com.example.model.FeeStatus
+import com.example.model.StudentRequestStatus
 import com.example.model.UiState
-import com.example.ui.components.OfficialCrestBadge
+import com.example.security.SavedAccountRecord
+import com.example.ui.components.CinematicBackdropIntensity
+import com.example.ui.components.CinematicBackground
+import com.example.ui.components.CinematicCrestBadge
+import com.example.ui.components.CinematicDivider
+import com.example.ui.components.DashboardEntranceMotion
+import com.example.ui.components.ExpansionModuleKey
+import com.example.ui.components.ExpansionModuleOverlayHost
+import com.example.ui.components.NotificationCenterSection
+import com.example.ui.components.NotificationPreferencesSection
+import com.example.ui.components.ProfileAccountsSection
+import com.example.ui.components.SalSuccessFeedbackBanner
+import com.example.ui.components.cinematicNavBarColors
+import com.example.notifications.PushDeepLinkTarget
 import com.example.ui.publicsite.PublicMotionSpec
 import com.example.ui.publicsite.rememberPrefersReducedMotion
 import com.example.ui.theme.GoldAccent
@@ -104,15 +142,23 @@ import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.NavyPrimary
 import com.example.ui.theme.SportBlack
 import com.example.ui.theme.SportCharcoal
+import com.example.ui.theme.SportOutline
 import com.example.ui.theme.SportRed
 import com.example.ui.theme.StatusCancelledBg
 import com.example.ui.theme.StatusCancelledFg
+import com.example.ui.theme.StatusErrorBg
+import com.example.ui.theme.StatusErrorFg
 import com.example.ui.theme.StatusInProgressBg
 import com.example.ui.theme.StatusInProgressFg
 import com.example.ui.theme.StatusModifiedBg
 import com.example.ui.theme.StatusModifiedFg
+import com.example.ui.theme.WelcomeAbyss
+import com.example.ui.theme.WelcomeElectricCyan
+import com.example.ui.theme.WelcomeElectricViolet
+import com.example.ui.theme.WelcomeMidnightNavy
 import com.example.util.MaintenancePolicy
 import com.example.viewmodel.AcademySessionViewModel
+import com.example.widget.TeacherWidgetAction
 import kotlinx.coroutines.launch
 
 enum class AdminSection(
@@ -122,12 +168,32 @@ enum class AdminSection(
     val testTag: String
 ) {
     CONTROL_GENERAL("Control General", "Control", Icons.Default.Dashboard, "admin_nav_control"),
+    INSTITUTIONAL_DASHBOARD("Panel Ejecutivo KPI", "Ejecutivo", Icons.Default.Insights, "admin_nav_institutional"),
     AGENDA("Agenda Hoy/Mañana", "Agenda", Icons.Default.Today, "admin_nav_agenda"),
     SCHEDULES("Horarios y Clases", "Horarios", Icons.Default.CalendarMonth, "admin_nav_schedule"),
     CATALOG("Catálogo y Listas", "Catálogo", Icons.Default.Category, "admin_nav_catalog"),
+    TOURNAMENTS("Torneos y Ligas", "Torneos", Icons.Default.SportsSoccer, "admin_nav_tournaments"),
+    TEAM_MANAGEMENT("Alineaciones y Conv.", "Equipos", Icons.Default.Groups, "admin_nav_team_management"),
+    QR_ATTENDANCE("Asistencia QR", "QR", Icons.Default.QrCode2, "admin_nav_qr"),
+    FINANCE("Cuotas y Finanzas", "Finanzas", Icons.Default.Payments, "admin_nav_finance"),
+    INVENTORY("Inventario Deportivo", "Inventario", Icons.Default.Inventory2, "admin_nav_inventory"),
+    SPORTS_TOPS("SPORTS TOPS y Agenda", "Tops", Icons.Default.EmojiEvents, "admin_nav_tops"),
+    ACHIEVEMENTS("Logros y Hall of Fame", "Logros", Icons.Default.MilitaryTech, "admin_nav_achievements"),
+    CHALLENGES("Academy Challenge", "Retos", Icons.Default.Flag, "admin_nav_challenges"),
+    SPORTS_TV("SPORTS TV", "TV", Icons.Default.LiveTv, "admin_nav_sports_tv"),
+    QUICK_VIDEO_RECORD("Grabación rápida", "Grabar", Icons.Default.Videocam, "admin_nav_quick_record"),
+    SEASON_ANALYTICS("Evolución y Temporadas", "Evolución", Icons.AutoMirrored.Filled.TrendingUp, "admin_nav_analytics"),
+    SPORTS_AI("Asistente Deportivo IA", "IA", Icons.Default.AutoAwesome, "admin_nav_sports_ai"),
+    GUARDIAN_LINKS("Padres y Tutores", "Tutores", Icons.Default.FamilyRestroom, "admin_nav_guardians"),
+    REQUESTS_AND_DOCS("Solicitudes y Docs", "Solicitudes", Icons.Default.FolderShared, "admin_nav_requests_docs"),
     COMMS("Avisos y Sitio Web", "Avisos", Icons.Default.Campaign, "admin_nav_comms"),
+    INSTITUTIONAL_CONTROL("Moderación y Reclamaciones", "Moderar", Icons.Default.Description, "admin_nav_institutional_control"),
+    REPORTS_CENTER("Centro de Reportes", "Reportes", Icons.Default.Description, "admin_nav_reports_center"),
+    INTERNAL_SEARCH("Buscador Interno", "Buscar", Icons.Default.Search, "admin_nav_internal_search"),
+    ACTIVITY_FEED("Actividad Reciente", "Actividad", Icons.Default.DynamicFeed, "admin_nav_activity_feed"),
     MANAGEMENT("Gestión y Reportes", "Gestión", Icons.Default.People, "admin_nav_users"),
-    APP_STATUS("Estado de la App", "Estado", Icons.Default.Build, "admin_nav_app_status")
+    APP_STATUS("Estado de la App", "Estado", Icons.Default.Build, "admin_nav_app_status"),
+    PROFILE("Perfil y Cuentas", "Perfil", Icons.Default.AccountCircle, "admin_nav_profile")
 }
 
 private data class AdminAlertItem(
@@ -142,34 +208,102 @@ private data class AdminAlertItem(
 fun AdminShell(
     vm: AcademySessionViewModel,
     onOpenPublicSite: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    savedAccounts: List<SavedAccountRecord> = emptyList(),
+    onAddAccount: () -> Unit = {},
+    onUseOtherAccount: () -> Unit = {},
+    onSwitchAccount: (SavedAccountRecord) -> Unit = {},
+    onRemoveSavedAccount: (SavedAccountRecord) -> Unit = {},
+    onClearAllSavedAccounts: () -> Unit = {},
+    launchQuickRecordNonce: Int = 0,
+    widgetLaunchAction: Pair<TeacherWidgetAction, Int>? = null,
+    deepLinkTarget: PushDeepLinkTarget? = null,
+    onConsumeDeepLink: () -> Unit = {},
+    emailVerified: Boolean = false
 ) {
     val reducedMotion = rememberPrefersReducedMotion()
-    var selectedSection by remember { mutableStateOf(AdminSection.CONTROL_GENERAL) }
-    var sidebarExpanded by remember { mutableStateOf(true) }
+    var selectedSection by rememberSaveable { mutableStateOf(AdminSection.CONTROL_GENERAL) }
+    var lastHandledWidgetNonce by rememberSaveable { mutableIntStateOf(0) }
+    androidx.compose.runtime.LaunchedEffect(launchQuickRecordNonce) {
+        if (launchQuickRecordNonce > 0) {
+            selectedSection = AdminSection.QUICK_VIDEO_RECORD
+        }
+    }
+    var sidebarExpanded by rememberSaveable { mutableStateOf(true) }
     var attendanceSession by remember { mutableStateOf<ClassSession?>(null) }
-    var catalogSubTab by remember { mutableIntStateOf(0) }
-    var commsSubTab by remember { mutableIntStateOf(0) }
-    var managementSubTab by remember { mutableIntStateOf(0) }
-    var showNotificationsModal by remember { mutableStateOf(false) }
+    var catalogSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var commsSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var managementSubTab by rememberSaveable { mutableIntStateOf(0) }
+    var showNotificationsModal by rememberSaveable { mutableStateOf(false) }
+    var notificationsModalTab by rememberSaveable { mutableIntStateOf(0) }
+
+    androidx.compose.runtime.LaunchedEffect(deepLinkTarget) {
+        val link = deepLinkTarget ?: return@LaunchedEffect
+        when (link.targetTab.uppercase()) {
+            "PAYMENTS" -> selectedSection = AdminSection.FINANCE
+            "AGENDA", "TRAININGS" -> selectedSection = AdminSection.AGENDA
+            "ANNOUNCEMENTS" -> {
+                commsSubTab = 0
+                selectedSection = AdminSection.COMMS
+            }
+            "TOURNAMENTS" -> selectedSection = AdminSection.TOURNAMENTS
+            "CALL_UPS" -> selectedSection = AdminSection.TEAM_MANAGEMENT
+            "SPORTS_TV" -> selectedSection = AdminSection.SPORTS_TV
+            "ACHIEVEMENTS" -> selectedSection = AdminSection.ACHIEVEMENTS
+            "RANKINGS", "PROGRESS" -> selectedSection = AdminSection.SPORTS_TOPS
+            "NOTIFICATIONS" -> {
+                notificationsModalTab = 0
+                showNotificationsModal = true
+            }
+            else -> selectedSection = AdminSection.CONTROL_GENERAL
+        }
+        onConsumeDeepLink()
+    }
+
+    androidx.compose.runtime.LaunchedEffect(widgetLaunchAction) {
+        val pending = widgetLaunchAction ?: return@LaunchedEffect
+        if (pending.second <= lastHandledWidgetNonce) return@LaunchedEffect
+        lastHandledWidgetNonce = pending.second
+        when (pending.first) {
+            TeacherWidgetAction.RECORD_VIDEO -> selectedSection = AdminSection.QUICK_VIDEO_RECORD
+            TeacherWidgetAction.ATTENDANCE -> {
+                catalogSubTab = 2
+                selectedSection = AdminSection.CATALOG
+            }
+            TeacherWidgetAction.NEXT_SESSION -> selectedSection = AdminSection.AGENDA
+            TeacherWidgetAction.TRAINING -> selectedSection = AdminSection.SCHEDULES
+        }
+    }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val stateHolder = rememberSaveableStateHolder()
 
     val feedback by vm.feedbackBanner.collectAsStateWithLifecycle()
     val appSettingsState by vm.appSettingsState.collectAsStateWithLifecycle()
     val enrollmentsState by vm.enrollmentsState.collectAsStateWithLifecycle()
     val changeRequestsState by vm.changeRequestsState.collectAsStateWithLifecycle()
     val deliveriesState by vm.deliveriesState.collectAsStateWithLifecycle()
+    val feesState by vm.expansion.studentFeesState.collectAsStateWithLifecycle()
+    val studentRequestsState by vm.expansion.studentRequestsState.collectAsStateWithLifecycle()
+    val userNotificationsState by vm.expansion.userNotificationsState.collectAsStateWithLifecycle()
 
     val settings = (appSettingsState as? UiState.Success)?.data ?: AcademySettings()
     val enrollments = (enrollmentsState as? UiState.Success)?.data ?: emptyList()
     val changeRequests = (changeRequestsState as? UiState.Success)?.data ?: emptyList()
     val deliveries = (deliveriesState as? UiState.Success)?.data ?: emptyList()
+    val fees = (feesState as? UiState.Success)?.data ?: emptyList()
+    val studentRequests = (studentRequestsState as? UiState.Success)?.data ?: emptyList()
+    val userNotifications = (userNotificationsState as? UiState.Success)?.data ?: emptyList()
+    val unreadNotificationsCount = remember(userNotifications) {
+        userNotifications.distinctBy { it.dedupeKey.ifBlank { it.id } }.count { !it.isRead }
+    }
 
-    val newEnrollmentsCount = enrollments.count { it.parsedStatus == EnrollmentStatus.NEW }
-    val pendingChangeRequests = changeRequests.count { it.status == ChangeRequestStatus.PENDING.name }
-    val pendingMandatoryCount = deliveries.count { it.requiresAck && it.parsedStatus != DeliveryStatus.CONFIRMED }
+    val newEnrollmentsCount = remember(enrollments) { enrollments.count { it.parsedStatus == EnrollmentStatus.NEW } }
+    val pendingChangeRequests = remember(changeRequests) { changeRequests.count { it.status == ChangeRequestStatus.PENDING.name } }
+    val pendingMandatoryCount = remember(deliveries) { deliveries.count { it.requiresAck && it.parsedStatus != DeliveryStatus.CONFIRMED } }
+    val inReviewFeesCount = remember(fees) { fees.count { it.parsedStatus == FeeStatus.EN_REVISION } }
+    val pendingStudentRequestsCount = remember(studentRequests) { studentRequests.count { it.parsedStatus == StudentRequestStatus.PENDING } }
     val whatsappStatus = remember(settings) { MaintenancePolicy.evaluateWhatsAppConfig(settings) }
 
     val alerts = remember(
@@ -177,7 +311,9 @@ fun AdminShell(
         whatsappStatus.isConfigured,
         newEnrollmentsCount,
         pendingChangeRequests,
-        pendingMandatoryCount
+        pendingMandatoryCount,
+        inReviewFeesCount,
+        pendingStudentRequestsCount
     ) {
         buildList {
             if (settings.maintenanceEnabled) {
@@ -200,6 +336,26 @@ fun AdminShell(
                     )
                 )
             }
+            if (inReviewFeesCount > 0) {
+                add(
+                    AdminAlertItem(
+                        title = "$inReviewFeesCount comprobante(s) de pago en revisión",
+                        subtitle = "Alumnos enviaron constancias esperando validación financiera.",
+                        isWarning = false,
+                        targetSection = AdminSection.FINANCE
+                    )
+                )
+            }
+            if (pendingStudentRequestsCount > 0) {
+                add(
+                    AdminAlertItem(
+                        title = "$pendingStudentRequestsCount solicitud(es) de alumnos",
+                        subtitle = "Justificaciones o consultas esperando respuesta.",
+                        isWarning = false,
+                        targetSection = AdminSection.REQUESTS_AND_DOCS
+                    )
+                )
+            }
             if (newEnrollmentsCount > 0) {
                 add(
                     AdminAlertItem(
@@ -217,7 +373,7 @@ fun AdminShell(
                         title = "$pendingChangeRequests solicitud(es) de cambio de horario",
                         subtitle = "Profesores esperando aprobación administrativa.",
                         isWarning = false,
-                        targetSection = AdminSection.MANAGEMENT
+                        targetSection = AdminSection.REQUESTS_AND_DOCS
                     )
                 )
             }
@@ -241,25 +397,31 @@ fun AdminShell(
         }
     }
 
-    BackHandler(enabled = selectedSection != AdminSection.CONTROL_GENERAL) {
-        selectedSection = AdminSection.CONTROL_GENERAL
+    BackHandler(enabled = drawerState.isOpen || selectedSection != AdminSection.CONTROL_GENERAL) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            selectedSection = AdminSection.CONTROL_GENERAL
+        }
     }
 
+    CinematicBackground(intensity = CinematicBackdropIntensity.SUBTLE) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 720.dp
 
         val mainScaffold: @Composable () -> Unit = {
             Scaffold(
-                containerColor = MaterialTheme.colorScheme.background,
+                containerColor = Color.Transparent,
                 topBar = {
                     AdminTopHeader(
                         vm = vm,
                         currentSection = selectedSection,
                         maintenanceEnabled = settings.maintenanceEnabled,
-                        alertCount = alerts.size,
+                        alertCount = alerts.size + unreadNotificationsCount,
                         showMenuButton = !isWideScreen,
                         onOpenMenu = { scope.launch { drawerState.open() } },
                         onOpenAppStatus = { navigateTo(AdminSection.APP_STATUS) },
+                        onOpenProfile = { navigateTo(AdminSection.PROFILE) },
                         onOpenNotifications = { showNotificationsModal = true },
                         onOpenPublicSite = onOpenPublicSite,
                         onSignOut = onSignOut
@@ -270,94 +432,73 @@ fun AdminShell(
                         val compactTabs = listOf(
                             AdminSection.CONTROL_GENERAL,
                             AdminSection.AGENDA,
-                            AdminSection.SCHEDULES,
-                            AdminSection.MANAGEMENT,
+                            AdminSection.FINANCE,
+                            AdminSection.SPORTS_TOPS,
                             AdminSection.APP_STATUS
                         )
-                        NavigationBar(
-                            containerColor = SportBlack,
-                            contentColor = Color.White,
-                            windowInsets = WindowInsets.navigationBars
-                        ) {
-                            compactTabs.forEach { sec ->
-                                val selected = selectedSection == sec
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { navigateTo(sec) },
-                                    icon = {
-                                        if (sec == AdminSection.APP_STATUS && settings.maintenanceEnabled) {
-                                            BadgedBox(badge = { Badge(containerColor = SportRed) }) {
+                        val navColors = cinematicNavBarColors()
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            CinematicDivider()
+                            NavigationBar(
+                                containerColor = WelcomeAbyss.copy(alpha = 0.96f),
+                                contentColor = Color.White,
+                                windowInsets = WindowInsets.navigationBars
+                            ) {
+                                compactTabs.forEach { sec ->
+                                    val selected = selectedSection == sec
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { navigateTo(sec) },
+                                        icon = {
+                                            if (sec == AdminSection.APP_STATUS && settings.maintenanceEnabled) {
+                                                BadgedBox(badge = { Badge(containerColor = SportRed) }) {
+                                                    Icon(sec.icon, contentDescription = sec.label)
+                                                }
+                                            } else {
                                                 Icon(sec.icon, contentDescription = sec.label)
                                             }
-                                        } else {
-                                            Icon(sec.icon, contentDescription = sec.label)
-                                        }
-                                    },
-                                    label = { Text(sec.shortLabel, maxLines = 1) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = Color.White,
-                                        selectedTextColor = GoldAccent,
-                                        indicatorColor = SportRed,
-                                        unselectedIconColor = Color.White.copy(alpha = 0.65f),
-                                        unselectedTextColor = Color.White.copy(alpha = 0.65f)
-                                    ),
-                                    modifier = Modifier.testTag(sec.testTag)
-                                )
+                                        },
+                                        label = { Text(sec.shortLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        colors = navColors,
+                                        modifier = Modifier.testTag(sec.testTag)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             ) { innerPadding ->
-                Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    AnimatedVisibility(
-                        visible = !feedback.isNullOrBlank(),
-                        enter = expandVertically(tween(PublicMotionSpec.resolveDuration(220, reducedMotion))) + fadeIn(),
-                        exit = shrinkVertically(tween(PublicMotionSpec.resolveDuration(160, reducedMotion))) + fadeOut()
-                    ) {
-                        val msg = feedback.orEmpty()
-                        val isError = msg.contains("error", ignoreCase = true) ||
-                            msg.contains("solo los administradores", ignoreCase = true) ||
-                            msg.contains("rechaz", ignoreCase = true)
-                        val isMaint = msg.contains("mantenimiento", ignoreCase = true)
-                        val bg = when {
-                            isError -> StatusCancelledBg
-                            isMaint -> StatusModifiedBg
-                            else -> StatusInProgressBg
-                        }
-                        val fg = when {
-                            isError -> StatusCancelledFg
-                            isMaint -> StatusModifiedFg
-                            else -> StatusInProgressFg
-                        }
-                        val icon = when {
-                            isError -> Icons.Default.ErrorOutline
-                            isMaint -> Icons.Default.Warning
-                            else -> Icons.Default.CheckCircle
-                        }
-                        Surface(
-                            color = bg,
-                            shape = RoundedCornerShape(0.dp),
-                            modifier = Modifier.fillMaxWidth().testTag("admin_feedback_banner")
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
-                                Text(msg, color = fg, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                                OutlinedButton(onClick = { vm.dismissFeedback() }) { Text("OK") }
-                            }
-                        }
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .imePadding()
+                ) {
+                    val msg = feedback.orEmpty()
+                    val isError = msg.contains("error", ignoreCase = true) ||
+                        msg.contains("solo los administradores", ignoreCase = true) ||
+                        msg.contains("rechaz", ignoreCase = true) ||
+                        msg.contains("no autorizado", ignoreCase = true)
+                    val isMaint = msg.contains("mantenimiento", ignoreCase = true) ||
+                        msg.contains("sin conexión", ignoreCase = true)
+                    SalSuccessFeedbackBanner(
+                        message = feedback,
+                        onDismiss = { vm.dismissFeedback() },
+                        isError = isError,
+                        isWarning = isMaint && !isError,
+                        reducedMotion = reducedMotion,
+                        modifier = Modifier
+                            .padding(horizontal = if (feedback.isNullOrBlank()) 0.dp else 12.dp, vertical = if (feedback.isNullOrBlank()) 0.dp else 6.dp)
+                            .testTag("admin_feedback_banner")
+                    )
 
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    DashboardEntranceMotion(index = 0, modifier = Modifier.weight(1f).fillMaxWidth()) {
                         AnimatedContent(
                             targetState = selectedSection,
                             transitionSpec = {
                                 val dur = PublicMotionSpec.resolveDuration(220, reducedMotion)
                                 if (reducedMotion) {
-                                    fadeIn(tween(80)) togetherWith fadeOut(tween(80))
+                                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
                                 } else {
                                     (fadeIn(tween(dur)) + slideInVertically(tween(dur)) { it / 32 }) togetherWith
                                         fadeOut(tween(140))
@@ -365,6 +506,7 @@ fun AdminShell(
                             },
                             label = "admin_section_switch"
                         ) { section ->
+                            stateHolder.SaveableStateProvider(key = section.name) {
                             when (section) {
                                 AdminSection.CONTROL_GENERAL -> AdminControlGeneralScreen(
                                     vm = vm,
@@ -379,6 +521,10 @@ fun AdminShell(
                                     onOpenUsers = {
                                         managementSubTab = 1
                                         navigateTo(AdminSection.MANAGEMENT)
+                                    },
+                                    onOpenNotifications = {
+                                        notificationsModalTab = 0
+                                        showNotificationsModal = true
                                     }
                                 )
                                 AdminSection.AGENDA -> AdminAgendaScreen(
@@ -396,15 +542,91 @@ fun AdminShell(
                                     preselectedSession = attendanceSession,
                                     initialTab = catalogSubTab
                                 )
+                                AdminSection.FINANCE -> AdminFinanceScreen(vm = vm)
+                                 AdminSection.INSTITUTIONAL_CONTROL -> AdminInstitutionalControlScreen(vm = vm, onBack = { navigateTo(AdminSection.CONTROL_GENERAL) })
+                                AdminSection.SPORTS_TOPS -> AdminSportsTopsAndCalendarScreen(vm = vm)
+                                AdminSection.REQUESTS_AND_DOCS -> AdminRequestsAndDocsScreen(vm = vm)
                                 AdminSection.COMMS -> AdminCommsAndCmsScreen(
                                     vm = vm,
                                     initialTab = commsSubTab
                                 )
                                 AdminSection.MANAGEMENT -> AdminReportsAndUsersScreen(
                                     vm = vm,
-                                    initialTab = managementSubTab
+                                    initialTab = managementSubTab,
+                                    onOpenReportsCenter = { navigateTo(AdminSection.REPORTS_CENTER) }
                                 )
                                 AdminSection.APP_STATUS -> AdminAppStatusScreen(vm = vm)
+                                AdminSection.PROFILE -> AdminProfileAndAccountsScreen(
+                                    vm = vm,
+                                    savedAccounts = savedAccounts,
+                                    onAddAccount = onAddAccount,
+                                    onUseOtherAccount = onUseOtherAccount,
+                                    onSwitchAccount = onSwitchAccount,
+                                    onRemoveSavedAccount = onRemoveSavedAccount,
+                                    onClearAllSavedAccounts = onClearAllSavedAccounts,
+                                    onSignOut = onSignOut,
+                                    emailVerified = emailVerified
+                                )
+                                AdminSection.INSTITUTIONAL_DASHBOARD,
+                                AdminSection.TOURNAMENTS,
+                                AdminSection.TEAM_MANAGEMENT,
+                                AdminSection.INVENTORY,
+                                AdminSection.ACHIEVEMENTS,
+                                AdminSection.CHALLENGES,
+                                AdminSection.SPORTS_TV,
+                                AdminSection.QUICK_VIDEO_RECORD,
+                                AdminSection.SEASON_ANALYTICS,
+                                AdminSection.QR_ATTENDANCE,
+                                AdminSection.SPORTS_AI,
+                                AdminSection.GUARDIAN_LINKS,
+                                AdminSection.REPORTS_CENTER,
+                                AdminSection.INTERNAL_SEARCH,
+                                AdminSection.ACTIVITY_FEED -> {
+                                    val key = when (section) {
+                                        AdminSection.INSTITUTIONAL_DASHBOARD -> ExpansionModuleKey.INSTITUTIONAL_DASHBOARD
+                                        AdminSection.TOURNAMENTS -> ExpansionModuleKey.TOURNAMENTS
+                                        AdminSection.TEAM_MANAGEMENT -> ExpansionModuleKey.TEAM_MANAGEMENT
+                                        AdminSection.INVENTORY -> ExpansionModuleKey.INVENTORY
+                                        AdminSection.ACHIEVEMENTS -> ExpansionModuleKey.ACHIEVEMENTS
+                                        AdminSection.CHALLENGES -> ExpansionModuleKey.CHALLENGES
+                                        AdminSection.SPORTS_TV -> ExpansionModuleKey.SPORTS_TV
+                                        AdminSection.QUICK_VIDEO_RECORD -> ExpansionModuleKey.QUICK_VIDEO_RECORD
+                                        AdminSection.SEASON_ANALYTICS -> ExpansionModuleKey.SEASON_ANALYTICS
+                                        AdminSection.QR_ATTENDANCE -> ExpansionModuleKey.QR_ATTENDANCE
+                                        AdminSection.SPORTS_AI -> ExpansionModuleKey.SPORTS_AI
+                                        AdminSection.REPORTS_CENTER -> ExpansionModuleKey.REPORTS_CENTER
+                                        AdminSection.INTERNAL_SEARCH -> ExpansionModuleKey.INTERNAL_SEARCH
+                                        AdminSection.ACTIVITY_FEED -> ExpansionModuleKey.ACTIVITY_FEED
+                                        else -> ExpansionModuleKey.GUARDIAN_LINKS
+                                    }
+                                    ExpansionModuleOverlayHost(
+                                        module = key,
+                                        vm = vm,
+                                        onNavigateModule = { next ->
+                                            val target = when (next) {
+                                                ExpansionModuleKey.INSTITUTIONAL_DASHBOARD -> AdminSection.INSTITUTIONAL_DASHBOARD
+                                                ExpansionModuleKey.TOURNAMENTS -> AdminSection.TOURNAMENTS
+                                                ExpansionModuleKey.TEAM_MANAGEMENT -> AdminSection.TEAM_MANAGEMENT
+                                                ExpansionModuleKey.INVENTORY -> AdminSection.INVENTORY
+                                                ExpansionModuleKey.ACHIEVEMENTS -> AdminSection.ACHIEVEMENTS
+                                                ExpansionModuleKey.CHALLENGES -> AdminSection.CHALLENGES
+                                                ExpansionModuleKey.SPORTS_TV -> AdminSection.SPORTS_TV
+                                                ExpansionModuleKey.QUICK_VIDEO_RECORD -> AdminSection.QUICK_VIDEO_RECORD
+                                                ExpansionModuleKey.SEASON_ANALYTICS -> AdminSection.SEASON_ANALYTICS
+                                                ExpansionModuleKey.QR_ATTENDANCE -> AdminSection.QR_ATTENDANCE
+                                                ExpansionModuleKey.SPORTS_AI -> AdminSection.SPORTS_AI
+                                                ExpansionModuleKey.GUARDIAN_LINKS -> AdminSection.GUARDIAN_LINKS
+                                                ExpansionModuleKey.REPORTS_CENTER -> AdminSection.REPORTS_CENTER
+                                                ExpansionModuleKey.INTERNAL_SEARCH -> AdminSection.INTERNAL_SEARCH
+                                                ExpansionModuleKey.ACTIVITY_FEED -> AdminSection.ACTIVITY_FEED
+                                                ExpansionModuleKey.QR_CHECKIN -> AdminSection.QR_ATTENDANCE
+                                            }
+                                            navigateTo(target)
+                                        },
+                                        onBack = { navigateTo(AdminSection.CONTROL_GENERAL) }
+                                    )
+                                }
+                            }
                             }
                         }
                     }
@@ -419,8 +641,8 @@ fun AdminShell(
                     selectedSection = selectedSection,
                     expanded = sidebarExpanded,
                     maintenanceEnabled = settings.maintenanceEnabled,
-                    pendingManagementCount = pendingChangeRequests,
-                    pendingCommsCount = newEnrollmentsCount,
+                    pendingManagementCount = pendingChangeRequests + pendingStudentRequestsCount,
+                    pendingCommsCount = newEnrollmentsCount + inReviewFeesCount,
                     reducedMotion = reducedMotion,
                     onToggleExpand = { sidebarExpanded = !sidebarExpanded },
                     onSelectSection = { sec ->
@@ -440,7 +662,7 @@ fun AdminShell(
                 drawerState = drawerState,
                 drawerContent = {
                     ModalDrawerSheet(
-                        drawerContainerColor = SportBlack,
+                        drawerContainerColor = WelcomeAbyss,
                         modifier = Modifier.width(292.dp)
                     ) {
                         AdminSidebarContent(
@@ -448,8 +670,8 @@ fun AdminShell(
                             selectedSection = selectedSection,
                             expanded = true,
                             maintenanceEnabled = settings.maintenanceEnabled,
-                            pendingManagementCount = pendingChangeRequests,
-                            pendingCommsCount = newEnrollmentsCount,
+                            pendingManagementCount = pendingChangeRequests + pendingStudentRequestsCount,
+                            pendingCommsCount = newEnrollmentsCount + inReviewFeesCount,
                             onToggleExpand = null,
                             onSelectSection = { sec ->
                                 if (sec == AdminSection.COMMS) commsSubTab = 0
@@ -472,6 +694,7 @@ fun AdminShell(
             }
         }
     }
+    }
 
     if (showNotificationsModal) {
         AdminAnimatedModal(
@@ -489,12 +712,49 @@ fun AdminShell(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.Notifications, contentDescription = null, tint = SportRed)
-                        Text("Centro de Alertas Admin", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text("Notificaciones y Alertas", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     }
                     TextButton(onClick = { showNotificationsModal = false }) { Text("Cerrar") }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.FilterChip(
+                        selected = notificationsModalTab == 0,
+                        onClick = { notificationsModalTab = 0 },
+                        label = { Text(if (unreadNotificationsCount > 0) "Bandeja ($unreadNotificationsCount)" else "Bandeja") },
+                        modifier = Modifier.testTag("admin_modal_tab_inbox")
+                    )
+                    androidx.compose.material3.FilterChip(
+                        selected = notificationsModalTab == 1,
+                        onClick = { notificationsModalTab = 1 },
+                        label = { Text("Alertas (${alerts.size})") },
+                        modifier = Modifier.testTag("admin_modal_tab_alerts")
+                    )
+                }
                 HorizontalDivider()
-                if (alerts.isEmpty()) {
+                if (notificationsModalTab == 0) {
+                    NotificationCenterSection(
+                        notifications = userNotifications,
+                        onMarkRead = { vm.expansion.markNotificationRead(it) },
+                        onMarkAllRead = { vm.expansion.markAllNotificationsRead() },
+                        onOpenRelatedEntity = { notif ->
+                            if (!notif.isRead) vm.expansion.markNotificationRead(notif.id)
+                            showNotificationsModal = false
+                            when (notif.targetTab.uppercase()) {
+                                "PAYMENTS" -> navigateTo(AdminSection.FINANCE)
+                                "AGENDA", "TRAININGS" -> navigateTo(AdminSection.AGENDA)
+                                "TOURNAMENTS" -> navigateTo(AdminSection.TOURNAMENTS)
+                                "CALL_UPS" -> navigateTo(AdminSection.TEAM_MANAGEMENT)
+                                "SPORTS_TV" -> navigateTo(AdminSection.SPORTS_TV)
+                                "ACHIEVEMENTS" -> navigateTo(AdminSection.ACHIEVEMENTS)
+                                "RANKINGS", "PROGRESS" -> navigateTo(AdminSection.SPORTS_TOPS)
+                                else -> {
+                                    commsSubTab = 0
+                                    navigateTo(AdminSection.COMMS)
+                                }
+                            }
+                        }
+                    )
+                } else if (alerts.isEmpty()) {
                     Text(
                         "Todo en orden. No hay alertas ni solicitudes pendientes en este momento.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -505,11 +765,12 @@ fun AdminShell(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         alerts.forEach { alert ->
                             Surface(
-                                color = if (alert.isWarning) StatusCancelledBg else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, if (alert.isWarning) SportRed.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                                color = if (alert.isWarning) StatusErrorBg else MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, if (alert.isWarning) SportRed.copy(alpha = 0.65f) else SportOutline),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
                                     .clickable {
                                         if (alert.openEnrollments) commsSubTab = 2
                                         showNotificationsModal = false
@@ -521,12 +782,12 @@ fun AdminShell(
                                         alert.title,
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (alert.isWarning) StatusCancelledFg else MaterialTheme.colorScheme.onSurface
+                                        color = if (alert.isWarning) StatusErrorFg else MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
                                         alert.subtitle,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (alert.isWarning) StatusCancelledFg.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (alert.isWarning) StatusErrorFg.copy(alpha = 0.88f) else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -547,15 +808,17 @@ private fun AdminTopHeader(
     showMenuButton: Boolean,
     onOpenMenu: () -> Unit,
     onOpenAppStatus: () -> Unit,
+    onOpenProfile: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenPublicSite: () -> Unit,
     onSignOut: () -> Unit
 ) {
     Surface(
-        color = NavyDeep,
+        color = WelcomeAbyss.copy(alpha = 0.92f),
         shadowElevation = 4.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -573,7 +836,7 @@ private fun AdminTopHeader(
                 }
             }
 
-            OfficialCrestBadge(sizeDp = 34)
+            CinematicCrestBadge(sizeDp = 36, glowEnabled = false)
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -627,6 +890,13 @@ private fun AdminTopHeader(
             }
 
             IconButton(
+                onClick = onOpenProfile,
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("admin_profile_shortcut")
+            ) {
+                Icon(Icons.Default.AccountCircle, contentDescription = "Perfil y cuentas", tint = GoldAccent)
+            }
+
+            IconButton(
                 onClick = onOpenPublicSite,
                 modifier = Modifier.minimumInteractiveComponentSize().testTag("admin_public_site_button")
             ) {
@@ -639,6 +909,8 @@ private fun AdminTopHeader(
             ) {
                 Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Cerrar sesión", tint = GoldAccent)
             }
+        }
+        CinematicDivider()
         }
     }
 }
@@ -663,7 +935,7 @@ private fun AdminSidebar(
         label = "sidebar_width"
     )
     Surface(
-        color = SportBlack,
+        color = WelcomeAbyss,
         modifier = Modifier.width(width).fillMaxHeight()
     ) {
         AdminSidebarContent(
@@ -712,10 +984,10 @@ private fun AdminSidebarContent(
             ) {
                 if (expanded) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OfficialCrestBadge(sizeDp = 36)
+                        CinematicCrestBadge(sizeDp = 38, glowEnabled = false)
                         Column {
                             Text("SPORTS ATHLETIC", style = MaterialTheme.typography.labelLarge, color = Color.White, fontWeight = FontWeight.ExtraBold)
-                            Text("ADMIN COMMAND", style = MaterialTheme.typography.labelSmall, color = SportRed, fontWeight = FontWeight.Bold)
+                            Text("ADMIN COMMAND", style = MaterialTheme.typography.labelSmall, color = WelcomeElectricCyan, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -732,7 +1004,7 @@ private fun AdminSidebarContent(
 
             if (expanded) {
                 Surface(
-                    color = NavyPrimary,
+                    color = WelcomeMidnightNavy,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, NavyContainer),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -758,7 +1030,7 @@ private fun AdminSidebarContent(
                 Surface(
                     onClick = { onSelectSection(sec) },
                     color = when {
-                        selected -> SportRed
+                        selected -> WelcomeElectricViolet
                         isMaintHighlight -> SportCharcoal
                         else -> Color.Transparent
                     },
@@ -836,5 +1108,64 @@ private fun AdminSidebarContent(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AdminProfileAndAccountsScreen(
+    vm: AcademySessionViewModel,
+    savedAccounts: List<SavedAccountRecord>,
+    onAddAccount: () -> Unit,
+    onUseOtherAccount: () -> Unit,
+    onSwitchAccount: (SavedAccountRecord) -> Unit,
+    onRemoveSavedAccount: (SavedAccountRecord) -> Unit,
+    onClearAllSavedAccounts: () -> Unit,
+    onSignOut: () -> Unit,
+    emailVerified: Boolean = false
+) {
+    val account = (vm.accountState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: vm.currentUser
+    val prefs = (vm.preferencesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data
+        ?: com.example.model.NotificationPreference(userId = account.userId)
+    val settings = (vm.appSettingsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data
+        ?: AcademySettings()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Surface(
+            color = NavyPrimary,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Perfil Administrativo", style = MaterialTheme.typography.titleLarge, color = GoldAccent, fontWeight = FontWeight.Bold)
+                Text(account.fullName.ifBlank { account.email }, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Text("${account.email} · ${account.parsedRole.spanishLabel}", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.86f))
+            }
+        }
+
+        NotificationPreferencesSection(
+            prefs = prefs,
+            settings = settings,
+            onSavePreferences = { allowInternal, allowPush, allowEmail ->
+                vm.savePreferences(allowInternal, allowPush, allowEmail)
+            },
+            pushSwitchTestTag = "admin_push_opt_in_switch"
+        )
+
+        ProfileAccountsSection(
+            activeUser = account,
+            savedAccounts = savedAccounts,
+            onAddAccount = onAddAccount,
+            onSwitchAccount = onSwitchAccount,
+            onRemoveAccount = onRemoveSavedAccount,
+            onSignOut = onSignOut,
+            onClearAllAccounts = onClearAllSavedAccounts,
+            onUseOtherAccount = onUseOtherAccount,
+            emailVerified = emailVerified
+        )
     }
 }

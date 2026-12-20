@@ -70,6 +70,55 @@ data class ClaimPrivilegedInviteResponse(
     val inviteId: String
 )
 
+data class CreateIzipaySessionRequest(
+    val feeId: String
+)
+
+data class CreateIzipaySessionResponse(
+    val orderId: String,
+    val feeId: String,
+    val formToken: String,
+    val publicKey: String,
+    val checkoutUrl: String,
+    val amountPen: Double,
+    val currency: String,
+    val merchantId: String,
+    val environment: String
+)
+
+data class VerifyIzipayPaymentRequest(
+    val feeId: String,
+    val orderId: String,
+    val krAnswer: String,
+    val krHash: String
+)
+
+data class VerifyIzipayPaymentResponse(
+    val verified: Boolean,
+    val orderStatus: String,
+    val feeId: String,
+    val transactionId: String,
+    val amountPen: Double,
+    val currency: String,
+    val message: String
+)
+
+data class SaveIzipayCredentialsRequest(
+    val shopId: String,
+    val activeEnvironment: String,
+    val enabled: Boolean,
+    val apiEndpoint: String,
+    val checkoutUrl: String,
+    val testPublicKey: String,
+    val testPassword: String = "",
+    val testHmacKey: String = "",
+    val prodPublicKey: String,
+    val prodPassword: String = "",
+    val prodHmacKey: String = "",
+    val clearTestSecrets: Boolean = false,
+    val clearProdSecrets: Boolean = false
+)
+
 interface CloudFunctionsGateway {
     fun isEnabled(): Boolean
     suspend fun assignSuperAdminClaim(): Result<AssignSuperAdminClaimResponse>
@@ -77,6 +126,10 @@ interface CloudFunctionsGateway {
     suspend fun updateUserAccessStatus(request: UpdateUserAccessStatusRequest): Result<UpdateUserAccessStatusResponse>
     suspend fun verifyAdminAccessCode(accessCode: String): Result<VerifyAdminAccessCodeResponse>
     suspend fun claimPrivilegedInviteWithCode(inviteCode: String): Result<ClaimPrivilegedInviteResponse>
+    suspend fun createIzipayPaymentSession(request: CreateIzipaySessionRequest): Result<CreateIzipaySessionResponse>
+    suspend fun verifyIzipayPayment(request: VerifyIzipayPaymentRequest): Result<VerifyIzipayPaymentResponse>
+    suspend fun getIzipayConfigStatus(): Result<IzipayConfigStatusSummary>
+    suspend fun saveIzipayCredentials(request: SaveIzipayCredentialsRequest): Result<IzipayConfigStatusSummary>
 }
 
 object CloudFunctionsErrorMapper {
@@ -186,6 +239,103 @@ class FirebaseCloudFunctionsGateway(
             email = map["email"] as? String ?: "",
             role = map["role"] as? String ?: "",
             inviteId = map["inviteId"] as? String ?: ""
+        )
+    }
+
+    override suspend fun createIzipayPaymentSession(
+        request: CreateIzipaySessionRequest
+    ): Result<CreateIzipaySessionResponse> = callFunction(
+        name = "createIzipayPaymentSession",
+        payload = mapOf("feeId" to request.feeId.trim())
+    ) { map ->
+        CreateIzipaySessionResponse(
+            orderId = map["orderId"] as? String ?: "",
+            feeId = map["feeId"] as? String ?: "",
+            formToken = map["formToken"] as? String ?: "",
+            publicKey = map["publicKey"] as? String ?: "",
+            checkoutUrl = map["checkoutUrl"] as? String ?: "",
+            amountPen = (map["amountPen"] as? Number)?.toDouble() ?: 0.0,
+            currency = map["currency"] as? String ?: "PEN",
+            merchantId = map["merchantId"] as? String ?: "",
+            environment = map["environment"] as? String ?: "PRODUCTION"
+        )
+    }
+
+    override suspend fun verifyIzipayPayment(
+        request: VerifyIzipayPaymentRequest
+    ): Result<VerifyIzipayPaymentResponse> = callFunction(
+        name = "verifyIzipayPayment",
+        payload = mapOf(
+            "feeId" to request.feeId.trim(),
+            "orderId" to request.orderId.trim(),
+            "krAnswer" to request.krAnswer,
+            "krHash" to request.krHash.trim()
+        )
+    ) { map ->
+        VerifyIzipayPaymentResponse(
+            verified = map["verified"] as? Boolean == true,
+            orderStatus = map["orderStatus"] as? String ?: "",
+            feeId = map["feeId"] as? String ?: "",
+            transactionId = map["transactionId"] as? String ?: "",
+            amountPen = (map["amountPen"] as? Number)?.toDouble() ?: 0.0,
+            currency = map["currency"] as? String ?: "PEN",
+            message = map["message"] as? String ?: ""
+        )
+    }
+
+    override suspend fun getIzipayConfigStatus(): Result<IzipayConfigStatusSummary> =
+        callFunction("getIzipayConfigStatus", emptyMap()) { map ->
+            parseIzipayStatusSummary(map)
+        }
+
+    override suspend fun saveIzipayCredentials(
+        request: SaveIzipayCredentialsRequest
+    ): Result<IzipayConfigStatusSummary> = callFunction(
+        name = "saveIzipayCredentials",
+        payload = mapOf(
+            "shopId" to request.shopId.trim(),
+            "activeEnvironment" to request.activeEnvironment.trim().uppercase(),
+            "enabled" to request.enabled,
+            "apiEndpoint" to request.apiEndpoint.trim(),
+            "checkoutUrl" to request.checkoutUrl.trim(),
+            "testPublicKey" to request.testPublicKey.trim(),
+            "testPassword" to request.testPassword.trim(),
+            "testHmacKey" to request.testHmacKey.trim(),
+            "prodPublicKey" to request.prodPublicKey.trim(),
+            "prodPassword" to request.prodPassword.trim(),
+            "prodHmacKey" to request.prodHmacKey.trim(),
+            "clearTestSecrets" to request.clearTestSecrets,
+            "clearProdSecrets" to request.clearProdSecrets
+        )
+    ) { map ->
+        parseIzipayStatusSummary(map)
+    }
+
+    private fun parseIzipayStatusSummary(map: Map<*, *>): IzipayConfigStatusSummary {
+        return IzipayConfigStatusSummary(
+            id = "main",
+            shopId = map["shopId"] as? String ?: "",
+            activeEnvironment = map["activeEnvironment"] as? String ?: IzipayEnvironmentMode.TEST.name,
+            enabled = map["enabled"] as? Boolean == true,
+            apiEndpoint = map["apiEndpoint"] as? String ?: DEFAULT_IZIPAY_API_ENDPOINT,
+            checkoutUrl = map["checkoutUrl"] as? String ?: DEFAULT_IZIPAY_CHECKOUT_URL,
+            testPublicKey = map["testPublicKey"] as? String ?: "",
+            prodPublicKey = map["prodPublicKey"] as? String ?: "",
+            testPasswordConfigured = map["testPasswordConfigured"] as? Boolean == true,
+            testPasswordMask = map["testPasswordMask"] as? String ?: "",
+            testHmacConfigured = map["testHmacConfigured"] as? Boolean == true,
+            testHmacMask = map["testHmacMask"] as? String ?: "",
+            prodPasswordConfigured = map["prodPasswordConfigured"] as? Boolean == true,
+            prodPasswordMask = map["prodPasswordMask"] as? String ?: "",
+            prodHmacConfigured = map["prodHmacConfigured"] as? Boolean == true,
+            prodHmacMask = map["prodHmacMask"] as? String ?: "",
+            testStatus = map["testStatus"] as? String ?: IzipayCredentialsStatus.PENDIENTE.name,
+            prodStatus = map["prodStatus"] as? String ?: IzipayCredentialsStatus.PENDIENTE.name,
+            overallStatus = map["overallStatus"] as? String ?: IzipayCredentialsStatus.PENDIENTE.name,
+            updatedByUid = map["updatedByUid"] as? String ?: "",
+            updatedByEmail = map["updatedByEmail"] as? String ?: "",
+            updatedByName = map["updatedByName"] as? String ?: "",
+            updatedAtIso = map["updatedAtIso"] as? String ?: ""
         )
     }
 

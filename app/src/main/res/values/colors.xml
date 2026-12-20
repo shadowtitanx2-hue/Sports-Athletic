@@ -7,4 +7,14 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <color name="sport_black">#FF0A0D14</color>
+    <color name="navy_deep">#FF091029</color>
+    <color name="sport_surface">#FF0F172A</color>
+    <color name="sport_surface_elevated">#FF162038</color>
+    <color name="sport_outline">#FF2E3F6B</color>
+    <color name="sport_red">#FFD62828</color>
+    <color name="sport_red_deep">#FFA61B1B</color>
+    <color name="gold_accent">#FFF9C31F</color>
+    <color name="text_primary_dark">#FFF8FAFC</color>
+    <color name="text_secondary_dark">#FFD1D5EE</color>
 </resources>

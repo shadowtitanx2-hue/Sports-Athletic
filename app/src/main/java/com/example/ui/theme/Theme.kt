@@ -1,6 +1,5 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -34,35 +33,47 @@ private val LightColors = lightColorScheme(
 
 private val DarkColors = darkColorScheme(
     primary = GoldAccent,
-    onPrimary = NavyDeep,
-    primaryContainer = NavyContainer,
-    onPrimaryContainer = GoldAccent,
-    secondary = GoldWarm,
-    onSecondary = NavyDeep,
-    secondaryContainer = DarkSurfaceVariant,
-    onSecondaryContainer = GoldAccent,
-    tertiary = BasketballOrangeBright,
-    onTertiary = Color.White,
-    background = DarkBackground,
-    onBackground = DarkTextPrimary,
-    surface = DarkSurface,
-    onSurface = DarkTextPrimary,
-    surfaceVariant = DarkSurfaceVariant,
-    onSurfaceVariant = DarkTextSecondary,
-    outline = DarkOutline,
+    onPrimary = WelcomeAbyss,
+    primaryContainer = WelcomeElectricViolet,
+    onPrimaryContainer = Color.White,
+    secondary = WelcomeElectricCyan,
+    onSecondary = WelcomeAbyss,
+    secondaryContainer = WelcomeSurfaceElevated,
+    onSecondaryContainer = WelcomeTextPrimary,
+    tertiary = WelcomeVioletGlow,
+    onTertiary = WelcomeAbyss,
+    tertiaryContainer = WelcomeIndigoDeep,
+    onTertiaryContainer = WelcomeBorderSoft,
+    background = WelcomeAbyss,
+    onBackground = WelcomeTextPrimary,
+    surface = WelcomeMidnightNavy,
+    onSurface = WelcomeTextPrimary,
+    surfaceVariant = WelcomeSurfaceDark,
+    onSurfaceVariant = WelcomeTextSecondary,
+    surfaceContainerLowest = WelcomeAbyss,
+    surfaceContainerLow = WelcomeMidnightNavy,
+    surfaceContainer = WelcomeSurfaceDark,
+    surfaceContainerHigh = WelcomeSurfaceElevated,
+    surfaceContainerHighest = SportSurfaceHighlight,
+    outline = SportOutline,
+    outlineVariant = SportSurfaceHighlight,
     error = Color(0xFFF87171),
-    onError = NavyDeep
+    onError = WelcomeAbyss,
+    errorContainer = StatusErrorBg,
+    onErrorContainer = StatusErrorFg
 )
 
 private val SportsShapes = Shapes(
+    extraSmall = RoundedCornerShape(6.dp),
     small = RoundedCornerShape(10.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp)
+    large = RoundedCornerShape(22.dp),
+    extraLarge = RoundedCornerShape(28.dp)
 )
 
 @Composable
 fun SportsAthleticTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColors else LightColors

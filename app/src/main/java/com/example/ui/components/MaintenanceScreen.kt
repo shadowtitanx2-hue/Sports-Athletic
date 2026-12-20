@@ -28,8 +28,12 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.SyncProblem
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,20 +54,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.data.PublicAppStatusFailureKind
+import com.example.data.PublicAppStatusResult
 import com.example.model.AcademySettings
 import com.example.model.PublicCatalog
 import com.example.ui.publicsite.PublicMotionSpec
 import com.example.ui.publicsite.rememberPrefersReducedMotion
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.NavyContainer
-import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.NavyPrimary
-import com.example.ui.theme.SportBlack
 import com.example.ui.theme.SportCharcoal
 import com.example.ui.theme.SportRed
 import com.example.ui.theme.StatusCancelledBg
@@ -72,77 +77,225 @@ import com.example.util.ExternalIntentHelper
 import com.example.util.MaintenancePolicy
 
 private val WhatsAppGreen = Color(0xFF16A34A)
+private val VerificationAmber = Color(0xFFD97706)
+private val VerificationSlate = Color(0xFF334155)
+
+private data class StatusPresentation(
+    val badgeTitle: String,
+    val badgeColor: Color,
+    val badgeIcon: ImageVector,
+    val borderColor: Color,
+    val mainMessage: String,
+    val serviceStatusLabel: String,
+    val enrollmentStatusLabel: String,
+    val whatsappStatusLabel: String,
+    val technicalDetail: String?,
+    val showWhatsAppCta: Boolean,
+    val showRetryAction: Boolean
+)
+
+private fun resolveStatusPresentation(
+    settings: AcademySettings?,
+    statusUnavailable: Boolean,
+    unavailableInfo: PublicAppStatusResult.Unavailable?
+): StatusPresentation {
+    val isConfirmedMaintenance = settings?.maintenanceEnabled == true
+    val isUnavailableMode = !isConfirmedMaintenance && (statusUnavailable || unavailableInfo != null)
+    if (!isUnavailableMode) {
+        val whatsappStatus = MaintenancePolicy.evaluateWhatsAppConfig(settings)
+        return StatusPresentation(
+            badgeTitle = "APLICACIÓN EN MANTENIMIENTO",
+            badgeColor = SportRed,
+            badgeIcon = Icons.Default.Build,
+            borderColor = SportRed.copy(alpha = 0.85f),
+            mainMessage = settings?.maintenanceMessage?.trim().orEmpty()
+                .ifBlank { MaintenancePolicy.DEFAULT_MAINTENANCE_MESSAGE },
+            serviceStatusLabel = "Mantenimiento programado activado por administración.",
+            enrollmentStatusLabel = "Las inscripciones dentro de la aplicación se encuentran temporalmente deshabilitadas.",
+            whatsappStatusLabel = if (whatsappStatus.isConfigured) {
+                "Canal oficial disponible: ${whatsappStatus.displayPhone}"
+            } else {
+                "El canal oficial de WhatsApp para inscripciones aún no ha sido configurado por administración."
+            },
+            technicalDetail = null,
+            showWhatsAppCta = whatsappStatus.isConfigured && whatsappStatus.uriString != null,
+            showRetryAction = false
+        )
+    }
+
+    val kind = unavailableInfo?.failureKind ?: PublicAppStatusFailureKind.UNKNOWN
+    val codeLabel = unavailableInfo?.errorCode?.takeIf { it.isNotBlank() } ?: "UNKNOWN"
+    val retryingSuffix = if (unavailableInfo?.isRetrying == true) {
+        " Reintentando automáticamente (intento ${unavailableInfo.attempt})."
+    } else {
+        ""
+    }
+    val isNetwork = kind == PublicAppStatusFailureKind.NETWORK_UNAVAILABLE ||
+        kind == PublicAppStatusFailureKind.DEADLINE_EXCEEDED
+    val isDocMissing = kind == PublicAppStatusFailureKind.DOCUMENT_MISSING
+
+    val serviceStatusLabel = when (kind) {
+        PublicAppStatusFailureKind.PERMISSION_DENIED ->
+            "No verificable: permiso denegado al consultar appSettings/main."
+        PublicAppStatusFailureKind.UNAUTHENTICATED ->
+            "No verificable: se requiere sesión verificada o actualizar reglas públicas."
+        PublicAppStatusFailureKind.APP_CHECK_REJECTED ->
+            "No verificable: la validación de integridad App Check fue rechazada por el servidor."
+        PublicAppStatusFailureKind.NOT_FOUND ->
+            "No verificable: la base de datos configurada no respondió como disponible."
+        PublicAppStatusFailureKind.NETWORK_UNAVAILABLE ->
+            "Error temporal de conexión con el servidor.$retryingSuffix"
+        PublicAppStatusFailureKind.DEADLINE_EXCEEDED ->
+            "Tiempo de espera agotado al consultar el estado del servicio.$retryingSuffix"
+        PublicAppStatusFailureKind.RESOURCE_EXHAUSTED ->
+            "Servicio temporalmente saturado o con cuota agotada. Intenta nuevamente en unos minutos."
+        PublicAppStatusFailureKind.CONFIGURATION_ERROR ->
+            "No verificable: error de configuración local al leer Firestore."
+        PublicAppStatusFailureKind.DOCUMENT_MISSING ->
+            "Configuración institucional aún no inicializada (appSettings/main no existe)."
+        PublicAppStatusFailureKind.UNKNOWN ->
+            "No verificable temporalmente por un error inesperado de lectura."
+    }
+
+    val enrollmentStatusLabel = if (isDocMissing) {
+        "Pausadas temporalmente hasta que administración inicialice la configuración institucional."
+    } else {
+        "Pausadas temporalmente por seguridad hasta verificar el estado real (no corresponde a una deshabilitación administrativa)."
+    }
+
+    val whatsappStatusLabel = if (isDocMissing) {
+        "El canal oficial de WhatsApp para inscripciones aún no ha sido configurado por administración."
+    } else {
+        "No verificable mientras no se restablezca la lectura de la configuración institucional."
+    }
+
+    val technicalDetail = buildString {
+        append("Código técnico: ").append(codeLabel)
+        val dbId = unavailableInfo?.databaseId.orEmpty()
+        if (dbId.isNotBlank()) {
+            append(" · Base: ").append(dbId.take(28)).append(if (dbId.length > 28) "…" else "")
+        }
+    }
+
+    return StatusPresentation(
+        badgeTitle = "VERIFICACIÓN DEL SERVICIO",
+        badgeColor = if (isNetwork) VerificationAmber else VerificationSlate,
+        badgeIcon = when {
+            isNetwork -> Icons.Default.CloudOff
+            kind == PublicAppStatusFailureKind.PERMISSION_DENIED ||
+                kind == PublicAppStatusFailureKind.UNAUTHENTICATED ||
+                kind == PublicAppStatusFailureKind.APP_CHECK_REJECTED -> Icons.Default.Lock
+            else -> Icons.Default.SyncProblem
+        },
+        borderColor = (if (isNetwork) VerificationAmber else GoldAccent).copy(alpha = 0.72f),
+        mainMessage = "No pudimos verificar temporalmente el estado del servicio. Estamos intentando restablecer la conexión. Por seguridad, algunas funciones permanecen pausadas.",
+        serviceStatusLabel = serviceStatusLabel,
+        enrollmentStatusLabel = enrollmentStatusLabel,
+        whatsappStatusLabel = whatsappStatusLabel,
+        technicalDetail = technicalDetail,
+        showWhatsAppCta = false,
+        showRetryAction = true
+    )
+}
 
 @Composable
 fun MaintenanceScreen(
     settings: AcademySettings?,
     isSignedInNonAdmin: Boolean,
     onAdminLoginClick: () -> Unit,
-    onSignOutClick: () -> Unit
+    onSignOutClick: () -> Unit,
+    statusUnavailable: Boolean = false,
+    unavailableInfo: PublicAppStatusResult.Unavailable? = null,
+    onRetryVerification: (() -> Unit)? = null
 ) {
     val reducedMotion = rememberPrefersReducedMotion()
     var visible by remember { mutableStateOf(reducedMotion) }
     LaunchedEffect(Unit) { visible = true }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(SportBlack, NavyDeep, SportCharcoal)
-                )
-            )
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 16.dp, vertical = 20.dp),
-        contentAlignment = Alignment.Center
+    CinematicBackground(
+        intensity = CinematicBackdropIntensity.SUBTLE,
+        modifier = Modifier.fillMaxSize()
     ) {
-        AnimatedVisibility(
-            visible = visible,
-            enter = fadeIn(tween(PublicMotionSpec.resolveDuration(360, reducedMotion)))
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(salDarkBackgroundBrush())
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 20.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 560.dp)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+            AnimatedVisibility(
+                visible = visible,
+                enter = fadeIn(tween(PublicMotionSpec.resolveDuration(360, reducedMotion)))
             ) {
-                MaintenanceContentCard(
-                    settings = settings,
-                    isPreview = false,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    MaintenanceContentCard(
+                        settings = settings,
+                        isPreview = false,
+                        statusUnavailable = statusUnavailable,
+                        unavailableInfo = unavailableInfo,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                if (isSignedInNonAdmin) {
-                    OutlinedButton(
-                        onClick = onSignOutClick,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("maintenance_signout_button")
+                    if ((statusUnavailable || unavailableInfo != null) &&
+                        settings?.maintenanceEnabled != true &&
+                        onRetryVerification != null
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Cerrar sesión", fontWeight = FontWeight.SemiBold)
+                        Button(
+                            onClick = onRetryVerification,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GoldAccent,
+                                contentColor = Color(0xFF0F172A)
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("maintenance_retry_button")
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Reintentar verificación", fontWeight = FontWeight.Bold)
+                        }
                     }
-                } else {
-                    OutlinedButton(
-                        onClick = onAdminLoginClick,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.32f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White.copy(alpha = 0.9f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("maintenance_admin_login_button")
-                    ) {
-                        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = GoldAccent)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Acceso Administrativo", fontWeight = FontWeight.SemiBold)
+
+                    if (isSignedInNonAdmin) {
+                        OutlinedButton(
+                            onClick = onSignOutClick,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.45f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("maintenance_signout_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Cerrar sesión", fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onAdminLoginClick,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.32f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White.copy(alpha = 0.9f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("maintenance_admin_login_button")
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = GoldAccent)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Acceso Administrativo", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -154,21 +307,32 @@ fun MaintenanceScreen(
 fun MaintenanceContentCard(
     settings: AcademySettings?,
     isPreview: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    statusUnavailable: Boolean = false,
+    unavailableInfo: PublicAppStatusResult.Unavailable? = null
 ) {
     val context = LocalContext.current
     val whatsappStatus = remember(settings) { MaintenancePolicy.evaluateWhatsAppConfig(settings) }
     var intentError by remember(whatsappStatus.uriString) { mutableStateOf<String?>(null) }
-    val displayMessage = settings?.maintenanceMessage?.trim().orEmpty()
-        .ifBlank { MaintenancePolicy.DEFAULT_MAINTENANCE_MESSAGE }
-    val estimatedReturn = settings?.maintenanceEstimatedReturn?.trim().orEmpty()
-    val officialContact = settings?.officialContactInfo?.trim().orEmpty()
+    val presentation = remember(settings, statusUnavailable, unavailableInfo) {
+        resolveStatusPresentation(settings, statusUnavailable, unavailableInfo)
+    }
+    val estimatedReturn = if (settings?.maintenanceEnabled == true) {
+        settings.maintenanceEstimatedReturn.trim()
+    } else {
+        ""
+    }
+    val officialContact = if (settings?.maintenanceEnabled == true) {
+        settings.officialContactInfo.trim()
+    } else {
+        ""
+    }
 
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = NavyPrimary),
-        border = BorderStroke(1.5.dp, SportRed.copy(alpha = 0.85f)),
+        border = BorderStroke(1.5.dp, presentation.borderColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
     ) {
         Column(
@@ -181,7 +345,7 @@ fun MaintenanceContentCard(
                     .fillMaxWidth()
                     .height(4.dp)
                     .background(
-                        Brush.horizontalGradient(listOf(SportRed, GoldAccent, SportRed)),
+                        Brush.horizontalGradient(listOf(presentation.badgeColor, GoldAccent, presentation.badgeColor)),
                         shape = RoundedCornerShape(50)
                     )
             )
@@ -197,7 +361,7 @@ fun MaintenanceContentCard(
             )
 
             Surface(
-                color = SportRed,
+                color = presentation.badgeColor,
                 shape = RoundedCornerShape(50)
             ) {
                 Row(
@@ -205,9 +369,9 @@ fun MaintenanceContentCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Default.Build, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Icon(presentation.badgeIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                     Text(
-                        text = "APLICACIÓN EN MANTENIMIENTO",
+                        text = presentation.badgeTitle,
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
                         fontWeight = FontWeight.Bold
@@ -216,7 +380,7 @@ fun MaintenanceContentCard(
             }
 
             Text(
-                text = displayMessage,
+                text = presentation.mainMessage,
                 style = MaterialTheme.typography.bodyLarge,
                 color = Color.White.copy(alpha = 0.94f),
                 textAlign = TextAlign.Center
@@ -265,14 +429,44 @@ fun MaintenanceContentCard(
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
 
-            Text(
-                text = "Las inscripciones dentro de la aplicación se encuentran temporalmente deshabilitadas.",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.78f),
-                textAlign = TextAlign.Center
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusDetailRow(
+                    title = "Estado del servicio",
+                    value = presentation.serviceStatusLabel,
+                    tag = "status_row_service"
+                )
+                StatusDetailRow(
+                    title = "Estado de inscripciones",
+                    value = presentation.enrollmentStatusLabel,
+                    tag = "status_row_enrollments"
+                )
+                StatusDetailRow(
+                    title = "Canal oficial de WhatsApp",
+                    value = presentation.whatsappStatusLabel,
+                    tag = "status_row_whatsapp"
+                )
+            }
 
-            if (whatsappStatus.isConfigured && whatsappStatus.uriString != null) {
+            if (!presentation.technicalDetail.isNullOrBlank()) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.28f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("service_verification_code")
+                ) {
+                    Text(
+                        text = presentation.technicalDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.7f),
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            if (presentation.showWhatsAppCta && whatsappStatus.uriString != null) {
                 Button(
                     onClick = {
                         if (!isPreview) {
@@ -322,7 +516,7 @@ fun MaintenanceContentCard(
                         )
                     }
                 }
-            } else {
+            } else if (isPreview && !whatsappStatus.isConfigured) {
                 Surface(
                     color = SportCharcoal,
                     shape = RoundedCornerShape(12.dp),
@@ -330,11 +524,7 @@ fun MaintenanceContentCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = if (isPreview) {
-                            "Configura un número oficial de WhatsApp arriba para habilitar el botón de inscripción."
-                        } else {
-                            "El canal oficial de WhatsApp para inscripciones aún no ha sido configurado por administración."
-                        },
+                        text = "Configura un número oficial de WhatsApp arriba para habilitar el botón de inscripción.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.85f),
                         textAlign = TextAlign.Center,
@@ -348,6 +538,37 @@ fun MaintenanceContentCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = Color.White.copy(alpha = 0.55f),
                 textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusDetailRow(
+    title: String,
+    value: String,
+    tag: String
+) {
+    Surface(
+        color = SportCharcoal.copy(alpha = 0.88f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        modifier = Modifier.fillMaxWidth().testTag(tag)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = GoldAccent,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.9f)
             )
         }
     }

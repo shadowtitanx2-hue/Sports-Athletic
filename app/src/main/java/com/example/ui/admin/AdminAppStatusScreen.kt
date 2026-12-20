@@ -80,6 +80,8 @@ fun AdminAppStatusScreen(vm: AcademySessionViewModel) {
     val auditLogsState by vm.auditLogsState.collectAsStateWithLifecycle()
     val draft by vm.appStatusDraft.collectAsStateWithLifecycle()
 
+    val settingsErrorMessage = (settingsState as? UiState.Error)?.message
+    val settingsDocMissing = settingsState is UiState.Success && (settingsState as UiState.Success).data == null
     val persisted = (settingsState as? UiState.Success)?.data ?: AcademySettings()
     val logs = (auditLogsState as? UiState.Success)?.data ?: emptyList()
     val statusLogs = remember(logs) {
@@ -91,6 +93,11 @@ fun AdminAppStatusScreen(vm: AcademySessionViewModel) {
         persisted = persisted,
         draft = draft,
         statusLogs = statusLogs,
+        isSuperAdmin = vm.currentUser.isSuperAdminAccount,
+        settingsErrorMessage = settingsErrorMessage,
+        settingsDocMissing = settingsDocMissing,
+        onRetryLoadSettings = { vm.retryAppSettings() },
+        onInitializeSafeDefaults = { vm.initializeAppSettingsIfMissing() },
         onDraftChange = { transform -> vm.updateAppStatusDraft(transform) },
         onDiscardDraft = { vm.discardAppStatusDraft() },
         onSaveSettings = { vm.saveAppSettings(it) },
@@ -103,6 +110,11 @@ fun AdminAppStatusContent(
     persisted: AcademySettings,
     draft: AppStatusDraft,
     statusLogs: List<AuditLogEntry>,
+    isSuperAdmin: Boolean = false,
+    settingsErrorMessage: String? = null,
+    settingsDocMissing: Boolean = false,
+    onRetryLoadSettings: () -> Unit = {},
+    onInitializeSafeDefaults: () -> Unit = {},
     onDraftChange: ((AppStatusDraft) -> AppStatusDraft) -> Unit,
     onDiscardDraft: () -> Unit,
     onSaveSettings: (AcademySettings) -> Unit,
@@ -144,6 +156,127 @@ fun AdminAppStatusContent(
                     )
                 }
             )
+        }
+
+        if (!settingsErrorMessage.isNullOrBlank()) {
+            item {
+                Surface(
+                    color = StatusCancelledBg,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StatusCancelledFg.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_app_status_error_banner")
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "No se pudo leer appSettings/main desde Firestore",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = StatusCancelledFg
+                        )
+                        Text(
+                            settingsErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StatusCancelledFg
+                        )
+                        OutlinedButton(
+                            onClick = onRetryLoadSettings,
+                            modifier = Modifier.testTag("admin_app_status_retry_button")
+                        ) {
+                            Text("Reintentar lectura")
+                        }
+                    }
+                }
+            }
+        } else if (settingsDocMissing) {
+            item {
+                Surface(
+                    color = StatusInProgressBg,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_app_status_missing_banner")
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Documento institucional appSettings/main pendiente en Firestore",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = StatusInProgressFg
+                        )
+                        Text(
+                            "Estado remoto: No creado en Firestore.\nEstado local: VALORES SEGUROS ACTIVOS (Mantenimiento desactivado, Portal de Padres e Izipay desactivados, WhatsApp sin número inventado). La aplicación no está bloqueada.\nSin backend confiable activo (ENABLE_BACKEND_CALLABLES=${com.example.security.CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES}), se requiere inicialización administrativa manual para crear el documento remoto.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StatusInProgressFg
+                        )
+                        Button(
+                            onClick = onInitializeSafeDefaults,
+                            modifier = Modifier.testTag("init_app_settings_button")
+                        ) {
+                            Text("Inicializar appSettings/main en Firestore", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isSuperAdmin) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth().testTag("super_admin_feature_flags_card")
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Gobernanza de Banderas y Módulos",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            StatusBadge("SUPER_ADMIN", StatusScheduledBg, StatusScheduledFg)
+                        }
+                        Text(
+                            "Estado de solo lectura de las protecciones críticas de compilación y configuración remota:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val flagRows = listOf(
+                            "PARENT_PORTAL_ENABLED (build)" to com.example.security.FeatureFlags.PARENT_PORTAL_ENABLED,
+                            "parentPortalEnabled (remoto)" to persisted.parentPortalEnabled,
+                            "IZIPAY_LIVE_ENABLED (build)" to com.example.security.FeatureFlags.IZIPAY_LIVE_ENABLED,
+                            "AI_VIDEO_ANALYSIS_ENABLED (build)" to com.example.security.FeatureFlags.AI_VIDEO_ANALYSIS_ENABLED,
+                            "ANDROID_RECORDING_WIDGET_ENABLED (build)" to com.example.security.FeatureFlags.ANDROID_RECORDING_WIDGET_ENABLED,
+                            "ADVANCED_RANKINGS_ENABLED (build)" to com.example.security.FeatureFlags.ADVANCED_RANKINGS_ENABLED,
+                            "ENABLE_BACKEND_CALLABLES (build)" to com.example.security.CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES,
+                            "SPORTS TOPS visible alumnos" to persisted.sportsTopsVisibleToStudents,
+                            "Modo mantenimiento activo" to persisted.maintenanceEnabled
+                        )
+                        flagRows.forEach { (label, enabled) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                StatusBadge(
+                                    if (enabled) "ACTIVO" else "DESACTIVADO",
+                                    if (enabled) StatusInProgressBg else StatusModifiedBg,
+                                    if (enabled) StatusInProgressFg else StatusModifiedFg
+                                )
+                            }
+                        }
+                        HorizontalDivider()
+                        Text(
+                            "Seguridad: ninguna pantalla de usuario regular permite elevación de privilegios ni modificación de banderas de compilación.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
         }
 
         if (draft.dirty) {

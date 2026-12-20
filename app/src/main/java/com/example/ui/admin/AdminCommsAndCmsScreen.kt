@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -114,6 +115,12 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
     val announcements = (vm.announcementsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
     val deliveries = (vm.deliveriesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
     val groups = (vm.groupsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    val categories = (vm.categoriesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    val disciplines = (vm.disciplinesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    val settings = (vm.appSettingsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: AcademySettings()
+    val allUsers = (vm.allUsersState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    val dispatchLogs = (vm.expansion.notificationDispatchLogsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     var showCreate by remember { mutableStateOf(false) }
     var editingVersionTarget by remember { mutableStateOf<Announcement?>(null) }
@@ -128,12 +135,27 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
         item {
             Button(
                 onClick = { showCreate = true },
-                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("admin_new_announcement_button"),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("admin_new_announcement_button"),
                 colors = ButtonDefaults.buttonColors(containerColor = BasketballOrange, contentColor = Color.White)
             ) {
                 Icon(Icons.Default.Campaign, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text("Publicar Comunicado Oficial", fontWeight = FontWeight.Bold)
+            }
+        }
+        item {
+            OutlinedButton(
+                onClick = { showDiagnostics = !showDiagnostics },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("toggle_push_diagnostics_button")
+            ) {
+                Text(if (showDiagnostics) "Ocultar diagnóstico push (FCM)" else "Ver diagnóstico push nativo (FCM)")
+            }
+            if (showDiagnostics) {
+                Spacer(Modifier.height(8.dp))
+                com.example.ui.components.AdminPushDiagnosticsSection(
+                    users = allUsers,
+                    dispatchLogs = dispatchLogs
+                )
             }
         }
         if (announcements.isEmpty()) {
@@ -154,17 +176,29 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
                                 if (ann.requiresAck) StatusModifiedFg else StatusScheduledFg
                             )
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            StatusBadge(ann.targetAudience, StatusScheduledBg, StatusScheduledFg)
+                            if (ann.sendPushNotification) {
+                                StatusBadge("Push FCM", StatusInProgressBg, StatusInProgressFg)
+                            }
+                            if (ann.publishStatus == "SCHEDULED") {
+                                StatusBadge("Programado: ${ann.scheduledAtIso}", StatusModifiedBg, StatusModifiedFg)
+                            }
+                        }
                         Text(ann.body, style = MaterialTheme.typography.bodyMedium, maxLines = 3)
+                        if (ann.expiresAtIso.isNotBlank()) {
+                            Text("Expira: ${ann.expiresAtIso}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         if (totalCount > 0) {
                             val pct = confirmedCount.toFloat() / totalCount.toFloat()
                             LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth(), color = GoldAccent)
                             Text("Lecturas confirmadas: $confirmedCount / $totalCount (${(pct * 100).toInt()}%)", style = MaterialTheme.typography.labelLarge)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick = { trackingTarget = ann }, modifier = Modifier.weight(1f)) {
+                            OutlinedButton(onClick = { trackingTarget = ann }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                                 Text("Lecturas")
                             }
-                            OutlinedButton(onClick = { editingVersionTarget = ann }, modifier = Modifier.weight(1f)) {
+                            OutlinedButton(onClick = { editingVersionTarget = ann }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                                 Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Nueva v.")
@@ -174,7 +208,8 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
                                     vm.loadAnnouncementVersions(ann.id) { vers ->
                                         historyVersions = ann to vers
                                     }
-                                }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Icon(Icons.Default.History, contentDescription = "Historial", modifier = Modifier.size(16.dp))
                             }
@@ -192,14 +227,59 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
         var instructions by remember { mutableStateOf("") }
         var priority by remember { mutableStateOf(AnnouncementPriority.IMPORTANT) }
         var requiresAck by remember { mutableStateOf(true) }
+        var sendPushNotification by remember { mutableStateOf(settings.announcementPushDefaultEnabled) }
+        var isScheduled by remember { mutableStateOf(false) }
+        var scheduledAtIso by remember { mutableStateOf("${LimaTime.tomorrowDateStr()}T08:00") }
+        var expiresAtIso by remember { mutableStateOf("") }
         var audience by remember { mutableStateOf(TargetAudience.ALL) }
         var groupId by remember { mutableStateOf(groups.firstOrNull()?.id.orEmpty()) }
+        var categoryId by remember { mutableStateOf(categories.firstOrNull()?.id.orEmpty()) }
+        var disciplineId by remember { mutableStateOf(disciplines.firstOrNull()?.id.orEmpty()) }
+        var affectedDate by remember { mutableStateOf(LimaTime.todayDateStr()) }
+        var selectedTemplate by remember { mutableStateOf<com.example.util.AnnouncementTemplateType?>(null) }
 
         AlertDialog(
             onDismissRequest = { showCreate = false },
             title = { Text("Publicar Comunicado") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Plantillas rápidas (revisar antes de publicar):", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(com.example.util.AnnouncementTemplateType.entries) { tpl ->
+                            FilterChip(
+                                selected = selectedTemplate == tpl,
+                                onClick = {
+                                    selectedTemplate = tpl
+                                    val grpName = groups.firstOrNull { it.id == groupId }?.name.orEmpty()
+                                    val discName = disciplines.firstOrNull { it.id == disciplineId }?.name ?: "Baloncesto"
+                                    val rendered = com.example.util.AnnouncementTemplates.render(
+                                        template = tpl,
+                                        input = com.example.util.AnnouncementTemplateInput(
+                                            groupName = grpName,
+                                            disciplineName = discName,
+                                            exactDateIso = affectedDate,
+                                            reason = reason,
+                                            targetAudience = audience
+                                        )
+                                    )
+                                    title = rendered.title
+                                    body = rendered.body
+                                    instructions = rendered.instructions
+                                    priority = rendered.priority
+                                    requiresAck = rendered.requiresAck
+                                },
+                                label = { Text(tpl.labelEs) },
+                                modifier = Modifier.testTag("ann_template_${tpl.name.lowercase()}")
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = affectedDate,
+                        onValueChange = { affectedDate = it },
+                        label = { Text("Fecha exacta afectada (YYYY-MM-DD)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("ann_affected_date_input")
+                    )
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Título") }, modifier = Modifier.fillMaxWidth().testTag("ann_title_input"))
                     OutlinedTextField(value = body, onValueChange = { body = it }, label = { Text("Contenido oficial") }, minLines = 3, modifier = Modifier.fillMaxWidth().testTag("ann_body_input"))
                     OutlinedTextField(value = reason, onValueChange = { reason = it }, label = { Text("Motivo (opcional)") }, modifier = Modifier.fillMaxWidth())
@@ -217,10 +297,50 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
                         Text("Exigir confirmación 5s")
                         Switch(checked = requiresAck || priority == AnnouncementPriority.MANDATORY, onCheckedChange = { requiresAck = it })
                     }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enviar notificación push")
+                            Text("Notifica vía FCM a destinatarios suscritos", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = sendPushNotification,
+                            onCheckedChange = { sendPushNotification = it },
+                            modifier = Modifier.testTag("ann_send_push_switch")
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Programar fecha de envío")
+                        Switch(
+                            checked = isScheduled,
+                            onCheckedChange = { isScheduled = it },
+                            modifier = Modifier.testTag("ann_schedule_switch")
+                        )
+                    }
+                    if (isScheduled) {
+                        OutlinedTextField(
+                            value = scheduledAtIso,
+                            onValueChange = { scheduledAtIso = it },
+                            label = { Text("Fecha/hora programada (YYYY-MM-DDTHH:mm)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("ann_scheduled_at_input")
+                        )
+                    }
+                    OutlinedTextField(
+                        value = expiresAtIso,
+                        onValueChange = { expiresAtIso = it },
+                        label = { Text("Fecha expiración opcional (YYYY-MM-DD)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("ann_expires_at_input")
+                    )
                     Text("Audiencia:", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         items(TargetAudience.entries) { a ->
-                            FilterChip(selected = audience == a, onClick = { audience = a }, label = { Text(a.name) })
+                            FilterChip(
+                                selected = audience == a,
+                                onClick = { audience = a },
+                                label = { Text(a.name) },
+                                modifier = Modifier.testTag("ann_audience_${a.name}")
+                            )
                         }
                     }
                     if (audience == TargetAudience.GROUP && groups.isNotEmpty()) {
@@ -230,19 +350,56 @@ private fun AdminAnnouncementsAndTrackingTab(vm: AcademySessionViewModel) {
                             }
                         }
                     }
+                    if (audience == TargetAudience.CATEGORY && categories.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(categories, key = { it.id }) { c ->
+                                FilterChip(selected = categoryId == c.id, onClick = { categoryId = c.id }, label = { Text(c.name) })
+                            }
+                        }
+                    }
+                    if (audience == TargetAudience.DISCIPLINE && disciplines.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(disciplines, key = { it.id }) { d ->
+                                FilterChip(selected = disciplineId == d.id, onClick = { disciplineId = d.id }, label = { Text(d.name) })
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    val grpName = groups.firstOrNull { it.id == groupId }?.name.orEmpty()
-                    vm.publishAnnouncement(
-                        title, body, reason, instructions, "", priority, requiresAck, audience,
-                        if (audience == TargetAudience.GROUP) groupId else "", LimaTime.todayDateStr(), grpName
-                    )
-                    showCreate = false
-                }) { Text("Publicar") }
+                Button(
+                    onClick = {
+                        val grpName = when (audience) {
+                            TargetAudience.GROUP -> groups.firstOrNull { it.id == groupId }?.name.orEmpty()
+                            TargetAudience.CATEGORY -> categories.firstOrNull { it.id == categoryId }?.name.orEmpty()
+                            TargetAudience.DISCIPLINE -> disciplines.firstOrNull { it.id == disciplineId }?.name.orEmpty()
+                            else -> audience.name
+                        }
+                        vm.publishAnnouncement(
+                            title = title,
+                            body = body,
+                            reason = reason,
+                            instructions = instructions,
+                            additionalInfo = "",
+                            priority = priority,
+                            requiresAck = requiresAck,
+                            audience = audience,
+                            targetGroupId = if (audience == TargetAudience.GROUP) groupId else "",
+                            affectedDate = affectedDate.trim().ifBlank { LimaTime.todayDateStr() },
+                            affectedGroupsLabel = grpName,
+                            targetDisciplineId = if (audience == TargetAudience.DISCIPLINE) disciplineId else "",
+                            targetCategoryId = if (audience == TargetAudience.CATEGORY) categoryId else "",
+                            sendPushNotification = sendPushNotification,
+                            publishStatus = if (isScheduled) "SCHEDULED" else "PUBLISHED",
+                            scheduledAtIso = if (isScheduled) scheduledAtIso else "",
+                            expiresAtIso = expiresAtIso
+                        )
+                        showCreate = false
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("ann_publish_confirm_button")
+                ) { Text(if (isScheduled) "Programar" else "Publicar") }
             },
-            dismissButton = { TextButton(onClick = { showCreate = false }) { Text("Cancelar") } }
+            dismissButton = { TextButton(onClick = { showCreate = false }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancelar") } }
         )
     }
 
@@ -503,9 +660,14 @@ private fun AdminCmsSettingsAuditTab(vm: AcademySessionViewModel) {
     val draft by vm.websiteCmsDraft.collectAsStateWithLifecycle()
     val settings = (vm.appSettingsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: AcademySettings()
     val logs = (vm.auditLogsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+    val dispatchLogs = (vm.expansion.notificationDispatchLogsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
 
     var auditQuery by remember { mutableStateOf("") }
     var auditPage by remember { mutableIntStateOf(0) }
+    var feeRemindersEnabled by remember(settings.feeRemindersEnabled) { mutableStateOf(settings.feeRemindersEnabled) }
+    var reminderDaysBeforeDue by remember(settings.reminderDaysBeforeDue) { mutableStateOf(settings.reminderDaysBeforeDue.coerceIn(1L, 15L)) }
+    var overdueRemindersEnabled by remember(settings.overdueRemindersEnabled) { mutableStateOf(settings.overdueRemindersEnabled) }
+    var announcementPushDefault by remember(settings.announcementPushDefaultEnabled) { mutableStateOf(settings.announcementPushDefaultEnabled) }
 
     val phoneValidation = remember(draft.contactPhone) {
         MaintenancePolicy.validateWhatsAppInput(draft.contactPhone)
@@ -592,7 +754,7 @@ private fun AdminCmsSettingsAuditTab(vm: AcademySessionViewModel) {
                     )
                     Button(
                         onClick = { vm.saveWebsiteCmsDraft() },
-                        modifier = Modifier.fillMaxWidth().testTag("save_cms_button")
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("save_cms_button")
                     ) { Text("Guardar Contenido Web") }
                 }
             }
@@ -605,7 +767,7 @@ private fun AdminCmsSettingsAuditTab(vm: AcademySessionViewModel) {
                     Text("Estado de mantenimiento: ${if (settings.maintenanceEnabled) "ACTIVO" else "En línea"}", style = MaterialTheme.typography.bodyMedium)
                     Text("Notificaciones internas: Activas en tiempo real (Firestore)", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        "Push externo (FCM): ${if (settings.pushConfigured) "Configurado" else "Pendiente de integración servidor/FCM"}",
+                        "Push externo (FCM): ${if (settings.pushConfigured) "Configurado" else "Pendiente de despliegue Cloud Functions / Blaze"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -614,6 +776,98 @@ private fun AdminCmsSettingsAuditTab(vm: AcademySessionViewModel) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth().testTag("admin_notification_config_card")) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Configuración de Recordatorios y Push", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Controla los avisos automáticos de mensualidades y el envío push predeterminado de comunicados.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Recordatorio antes del vencimiento")
+                        Switch(
+                            checked = feeRemindersEnabled,
+                            onCheckedChange = { feeRemindersEnabled = it },
+                            modifier = Modifier.testTag("fee_reminders_switch")
+                        )
+                    }
+                    Text("Días previos al vencimiento: $reminderDaysBeforeDue día(s)", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf(1L, 3L, 5L, 7L)) { d ->
+                            FilterChip(
+                                selected = reminderDaysBeforeDue == d,
+                                onClick = { reminderDaysBeforeDue = d },
+                                label = { Text("$d d") }
+                            )
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Recordatorios de cuotas vencidas")
+                        Switch(
+                            checked = overdueRemindersEnabled,
+                            onCheckedChange = { overdueRemindersEnabled = it },
+                            modifier = Modifier.testTag("overdue_reminders_switch")
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Push activo por defecto en comunicados")
+                        Switch(
+                            checked = announcementPushDefault,
+                            onCheckedChange = { announcementPushDefault = it },
+                            modifier = Modifier.testTag("announcement_push_default_switch")
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            vm.expansion.saveNotificationReminderSettings(
+                                feeRemindersEnabled = feeRemindersEnabled,
+                                reminderDaysBeforeDue = reminderDaysBeforeDue,
+                                overdueRemindersEnabled = overdueRemindersEnabled,
+                                announcementPushDefaultEnabled = announcementPushDefault
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("save_reminder_config_button")
+                    ) { Text("Guardar Configuración de Notificaciones") }
+                }
+            }
+        }
+        item {
+            Text(
+                "Historial de Envíos Push (${dispatchLogs.size})",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.testTag("dispatch_logs_section")
+            )
+        }
+        if (dispatchLogs.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "Sin envíos push registrados",
+                    subtitle = "Los recordatorios automáticos y comunicados push deduplicados aparecerán aquí (solo lectura)."
+                )
+            }
+        } else {
+            items(dispatchLogs.sortedByDescending { it.createdAt?.seconds ?: 0L }.take(15), key = { it.id }) { dl ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(dl.type.ifBlank { dl.category }.ifBlank { "PUSH" }, fontWeight = FontWeight.Bold)
+                            StatusBadge(dl.status, StatusScheduledBg, StatusScheduledFg)
+                        }
+                        if (dl.title.isNotBlank()) {
+                            Text(dl.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        }
+                        Text("Clave dedup: ${dl.dedupeKey}", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "Canal: ${dl.channel} · Destino: ${dl.recipientUid.ifBlank { dl.targetEntityId }} · ${LimaTime.formatTimestampPe(dl.createdAt)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

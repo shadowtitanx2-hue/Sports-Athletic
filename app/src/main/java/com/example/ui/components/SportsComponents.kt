@@ -77,7 +77,28 @@ import com.example.ui.theme.StatusModifiedBg
 import com.example.ui.theme.StatusModifiedFg
 import com.example.ui.theme.StatusScheduledBg
 import com.example.ui.theme.StatusScheduledFg
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material.icons.filled.EditCalendar
+import androidx.compose.material.icons.filled.EventAvailable
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.TaskAlt
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.example.ui.theme.SportOutline
+import com.example.ui.theme.SportSurface
+import com.example.ui.theme.SportSurfaceElevated
+import com.example.ui.theme.StatusActiveBg
+import com.example.ui.theme.StatusActiveFg
+import com.example.ui.theme.StatusCompletedBg
+import com.example.ui.theme.StatusCompletedFg
+import com.example.ui.theme.StatusErrorBg
+import com.example.ui.theme.StatusErrorFg
+import com.example.ui.theme.StatusInfoBg
+import com.example.ui.theme.StatusInfoFg
+import com.example.ui.theme.StatusPendingBg
+import com.example.ui.theme.StatusPendingFg
 import com.example.util.LimaTime
+import com.example.util.SalErrorClassifier
 
 @Composable
 fun OfficialCrestBadge(sizeDp: Int = 44) {
@@ -94,37 +115,71 @@ fun OfficialCrestBadge(sizeDp: Int = 44) {
 
 fun resolveLiveSessionStatus(session: ClassSession): Pair<String, Pair<Color, Color>> {
     if (session.parsedStatus == SessionStatus.CANCELLED) {
-        return "Cancelada" to (StatusCancelledBg to StatusCancelledFg)
+        return "Cancelada" to (StatusErrorBg to StatusErrorFg)
     }
     if (session.parsedStatus == SessionStatus.MODIFIED) {
-        return "Modificada" to (StatusModifiedBg to StatusModifiedFg)
+        return "Modificada" to (StatusPendingBg to StatusPendingFg)
     }
     val today = LimaTime.todayDateStr()
     val nowMin = LimaTime.currentMinutesInLima()
     return when {
         session.sessionDate < today || (session.sessionDate == today && nowMin >= session.endMinutes) ->
-            "Finalizada" to (StatusFinishedBg to StatusFinishedFg)
+            "Finalizada" to (StatusCompletedBg to StatusCompletedFg)
         session.sessionDate == today && nowMin in session.startMinutes until session.endMinutes ->
-            "En curso" to (StatusInProgressBg to StatusInProgressFg)
+            "En curso" to (StatusActiveBg to StatusActiveFg)
         else ->
-            "Programada" to (StatusScheduledBg to StatusScheduledFg)
+            "Programada" to (StatusInfoBg to StatusInfoFg)
     }
 }
 
+private fun resolveSessionStatusIcon(label: String): ImageVector = when (label) {
+    "Cancelada" -> Icons.Default.ErrorOutline
+    "Modificada" -> Icons.Default.EditCalendar
+    "Finalizada" -> Icons.Default.TaskAlt
+    "En curso" -> Icons.Default.PlayCircle
+    else -> Icons.Default.EventAvailable
+}
+
 @Composable
-fun StatusBadge(label: String, bg: Color, fg: Color) {
+fun StatusBadge(
+    label: String,
+    bg: Color,
+    fg: Color,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
+) {
     Surface(
         color = bg,
-        shape = RoundedCornerShape(50),
-        modifier = Modifier.padding(2.dp)
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, fg.copy(alpha = 0.45f)),
+        modifier = modifier
+            .padding(2.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "Estado: $label"
+            }
     ) {
-        Text(
-            text = label,
-            color = fg,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            Text(
+                text = label,
+                color = fg,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -135,82 +190,107 @@ fun ClassSessionCard(
     actions: @Composable (() -> Unit)? = null
 ) {
     val (label, colors) = resolveLiveSessionStatus(session)
+    val accentBarColor = when (label) {
+        "Cancelada" -> SportRed
+        "En curso" -> StatusActiveFg
+        "Modificada" -> GoldAccent
+        else -> colors.second
+    }
     Card(
         modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = SportSurface),
+        border = BorderStroke(1.dp, SportOutline),
+        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = session.groupName,
-                        style = MaterialTheme.typography.titleLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(accentBarColor)
+            )
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = session.groupName,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = LimaTime.formatSpanishDate(session.sessionDate),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    StatusBadge(
+                        label = label,
+                        bg = colors.first,
+                        fg = colors.second,
+                        icon = resolveSessionStatusIcon(label)
                     )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp), tint = GoldAccent)
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = LimaTime.formatSpanishDate(session.sessionDate),
+                        text = LimaTime.formatRange12h(session.startMinutes.toInt(), session.endMinutes.toInt()),
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Prof. ${session.coachName}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                StatusBadge(label = label, bg = colors.first, fg = colors.second)
-            }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.tertiary)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = LimaTime.formatRange12h(session.startMinutes.toInt(), session.endMinutes.toInt()),
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Prof. ${session.coachName}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = session.facilityName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            if (session.cancelReason.isNotBlank()) {
-                Surface(color = StatusCancelledBg, shape = RoundedCornerShape(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Motivo de cancelación: ${session.cancelReason}",
-                        color = StatusCancelledFg,
+                        text = session.facilityName,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(8.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-            } else if (session.notes.isNotBlank()) {
-                Text(
-                    text = session.notes,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
 
-            if (actions != null) {
-                actions()
+                if (session.cancelReason.isNotBlank()) {
+                    Surface(
+                        color = StatusErrorBg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SportRed.copy(alpha = 0.55f))
+                    ) {
+                        Text(
+                            text = "Motivo de cancelación: ${session.cancelReason}",
+                            color = StatusErrorFg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else if (session.notes.isNotBlank()) {
+                    Text(
+                        text = session.notes,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = GoldAccent
+                    )
+                }
+
+                if (actions != null) {
+                    actions()
+                }
             }
         }
     }
@@ -225,7 +305,9 @@ fun EmptyStateCard(
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = SportSurfaceElevated),
+        border = BorderStroke(1.dp, SportOutline)
     ) {
         Column(
             modifier = Modifier
@@ -234,8 +316,8 @@ fun EmptyStateCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(36.dp), tint = MaterialTheme.colorScheme.primary)
-            Text(title, style = MaterialTheme.typography.titleMedium)
+            Icon(icon, contentDescription = null, modifier = Modifier.size(36.dp), tint = GoldAccent)
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodyMedium,
@@ -246,42 +328,57 @@ fun EmptyStateCard(
 }
 
 @Composable
-fun LoadingSection(label: String = "Sincronizando datos...") {
-    Box(
+fun LoadingSection(
+    label: String = "Sincronizando datos...",
+    showSkeleton: Boolean = false
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(32.dp),
-        contentAlignment = Alignment.Center
+            .padding(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            CircularProgressIndicator(color = GoldAccent)
-            Text(label, style = MaterialTheme.typography.bodyMedium)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = SportSurface),
+            border = BorderStroke(1.dp, SportOutline)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = GoldAccent,
+                    strokeWidth = 2.8.dp,
+                    modifier = Modifier.size(26.dp)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+        if (showSkeleton) {
+            SalSkeletonList(count = 2)
         }
     }
 }
 
 @Composable
 fun ErrorSection(message: String, onRetry: (() -> Unit)? = null) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = StatusCancelledBg)
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = StatusCancelledFg)
-                Spacer(Modifier.width(8.dp))
-                Text("Error de sincronización", style = MaterialTheme.typography.titleMedium, color = StatusCancelledFg)
-            }
-            Text(message, style = MaterialTheme.typography.bodyMedium, color = StatusCancelledFg)
-            if (onRetry != null) {
-                Button(onClick = onRetry) {
-                    Icon(Icons.Default.Refresh, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Reintentar")
-                }
-            }
-        }
+    val classified = remember(message) {
+        SalErrorClassifier.classify(rawMessage = message)
     }
+    SalErrorStateCard(
+        error = classified,
+        onRetry = onRetry
+    )
 }
 
 @Composable

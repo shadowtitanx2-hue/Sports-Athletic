@@ -68,7 +68,10 @@ import com.example.ui.theme.NavyDeep
 import com.example.ui.theme.NavyPrimary
 import com.example.ui.theme.SportBlack
 import com.example.ui.theme.SportCharcoal
+import com.example.ui.theme.SportOutline
 import com.example.ui.theme.SportRed
+import com.example.ui.theme.SportSurface
+import com.example.ui.theme.TabularNumericStyle
 import com.example.util.PaginatedSlice
 
 data class AdminChartSlice(
@@ -99,7 +102,7 @@ fun AdminSectionHeader(
                 Text(
                     text = eyebrow.uppercase(),
                     style = MaterialTheme.typography.labelSmall,
-                    color = SportRed,
+                    color = GoldAccent,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -157,14 +160,14 @@ fun AdminStatCard(
             interactionSource = interaction,
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(
-                containerColor = if (darkStyle) NavyPrimary else MaterialTheme.colorScheme.surface,
-                disabledContainerColor = if (darkStyle) NavyPrimary else MaterialTheme.colorScheme.surface
+                containerColor = if (darkStyle) SportSurface else MaterialTheme.colorScheme.surface,
+                disabledContainerColor = if (darkStyle) SportSurface else MaterialTheme.colorScheme.surface
             ),
             border = BorderStroke(
                 width = 1.dp,
-                color = if (hovered || pressed) accentColor else if (darkStyle) NavyContainer else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                color = if (hovered || pressed) accentColor else if (darkStyle) SportOutline else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
             ),
-            elevation = CardDefaults.cardElevation(defaultElevation = if (hovered) 6.dp else 2.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = if (hovered) 6.dp else 3.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
@@ -201,7 +204,7 @@ fun AdminStatCard(
                 }
                 Text(
                     text = animatedCount.toString(),
-                    style = MaterialTheme.typography.displayMedium,
+                    style = MaterialTheme.typography.displayMedium.merge(TabularNumericStyle),
                     fontWeight = FontWeight.ExtraBold,
                     color = if (darkStyle) Color.White else MaterialTheme.colorScheme.onSurface
                 )

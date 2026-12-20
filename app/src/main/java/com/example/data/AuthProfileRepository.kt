@@ -7,10 +7,14 @@ import com.example.model.AdminAccessCode
 import com.example.model.AuditLogEntry
 import com.example.model.MemberInvite
 import com.example.model.UserAccount
+import com.example.model.UserCreationQuota
 import com.example.model.UserRole
 import com.example.security.AuthSecurityHelpers
+import com.example.security.CloudFunctionsConfig
 import com.example.security.CryptoAccessGenerator
+import com.example.security.FeatureFlags
 import com.example.security.OperationType
+import com.example.security.UserCreationQuotaPolicy
 import com.example.security.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -56,6 +60,31 @@ data class AdminAccessCodeConfigResult(
     val lockedBySuperAdmin: Boolean
 )
 
+sealed interface AdminAccessCodeLookupResult {
+    data class Found(val code: AdminAccessCode) : AdminAccessCodeLookupResult
+    data object NotConfigured : AdminAccessCodeLookupResult
+    data object NetworkError : AdminAccessCodeLookupResult
+    data object PermissionDenied : AdminAccessCodeLookupResult
+    data object UnknownError : AdminAccessCodeLookupResult
+
+    companion object {
+        fun fromError(error: Throwable): AdminAccessCodeLookupResult {
+            val fsErr = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            return when (fsErr?.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                FirebaseFirestoreException.Code.UNAUTHENTICATED -> PermissionDenied
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+                FirebaseFirestoreException.Code.ABORTED,
+                FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED -> NetworkError
+                else -> if (error is java.io.IOException) NetworkError else UnknownError
+            }
+        }
+    }
+}
+
 class AuthProfileRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
@@ -67,15 +96,28 @@ class AuthProfileRepository(
     )
 
     private fun requireUid(): String =
-        auth.currentUser?.uid ?: throw IllegalStateException("Debes iniciar sesión con Google.")
+        auth.currentUser?.uid ?: throw IllegalStateException("Debes iniciar sesión para continuar.")
+
+    private fun normalizedCurrentEmail(): String =
+        auth.currentUser?.email?.trim()?.lowercase().orEmpty()
 
     private fun newId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(16)}"
 
     private suspend fun isCurrentCallerSuperAdmin(): Boolean {
         val user = auth.currentUser ?: return false
+        if (!user.isEmailVerified) return false
         val email = user.email?.trim()?.lowercase().orEmpty()
+        val account = try {
+            loadTargetAccount(user.uid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        if (account != null && account.parsedStatus != AccountStatus.ACTIVE) return false
         if (email == SUPER_ADMIN_EMAIL) return true
+        if (account != null && account.parsedRole != UserRole.SUPER_ADMIN) return false
         val hasClaim = try {
             user.getIdToken(false).await().claims["role"] == UserRole.SUPER_ADMIN.name
         } catch (_: Exception) {
@@ -84,6 +126,36 @@ class AuthProfileRepository(
         if (hasClaim) return true
         return try {
             db.collection("superAdmins").document(user.uid).get().await().exists()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun isCurrentCallerAdmin(): Boolean {
+        val user = auth.currentUser ?: return false
+        if (!user.isEmailVerified) return false
+        if (isCurrentCallerSuperAdmin()) return true
+        val email = user.email?.trim()?.lowercase().orEmpty()
+        val account = try {
+            loadTargetAccount(user.uid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        if (account != null && (account.parsedStatus != AccountStatus.ACTIVE || !account.parsedRole.isAdminAccess)) {
+            return false
+        }
+        if (account?.parsedRole?.isAdminAccess == true) return true
+        if (email == BOOTSTRAPPED_ADMIN_EMAIL) return true
+        val hasClaim = try {
+            user.getIdToken(false).await().claims["role"] == UserRole.ADMIN.name
+        } catch (_: Exception) {
+            false
+        }
+        if (hasClaim) return true
+        return try {
+            db.collection("admins").document(user.uid).get().await().exists()
         } catch (_: Exception) {
             false
         }
@@ -113,6 +185,11 @@ class AuthProfileRepository(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FirebaseFirestoreException) {
+            if (auth.currentUser?.uid == uid) {
+                throw e
+            }
+            null
         } catch (_: Exception) {
             null
         }
@@ -128,12 +205,11 @@ class AuthProfileRepository(
         } catch (_: Exception) {
             false
         }
-        val isPrincipalSuperAdmin =
-            email == SUPER_ADMIN_EMAIL || hasSuperAdminClaim
-
-        if (!firebaseUser.isEmailVerified && !isPrincipalSuperAdmin) {
+        if (!firebaseUser.isEmailVerified) {
             return Result.failure(IllegalStateException("Debes verificar tu correo electrónico antes de continuar."))
         }
+        val isPrincipalSuperAdmin =
+            email == SUPER_ADMIN_EMAIL || hasSuperAdminClaim
         val uid = firebaseUser.uid
         val displayName = firebaseUser.displayName?.trim().orEmpty()
         val parts = displayName.split(" ").filter { it.isNotBlank() }
@@ -151,41 +227,51 @@ class AuthProfileRepository(
                 val existing = snap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 if (existing != null) {
                     if (isPrincipalSuperAdmin) {
-                        val superRef = db.collection("superAdmins").document(uid)
-                        val hadSuperGrant = superRef.get().await().exists()
-                        if (!hadSuperGrant) {
-                            superRef.set(
+                        if (existing.parsedStatus != AccountStatus.ACTIVE) {
+                            return Result.success(existing)
+                        }
+                        val isExactPrincipalEmail = email == SUPER_ADMIN_EMAIL
+                        val eligibleSuperAdmin = isExactPrincipalEmail || existing.parsedRole == UserRole.SUPER_ADMIN
+                        if (eligibleSuperAdmin) {
+                            if (isExactPrincipalEmail) {
+                                val superRef = db.collection("superAdmins").document(uid)
+                                val hadSuperGrant = superRef.get().await().exists()
+                                if (!hadSuperGrant) {
+                                    superRef.set(
+                                        mapOf(
+                                            "email" to email,
+                                            "grantedByUid" to uid,
+                                            "createdAt" to FieldValue.serverTimestamp()
+                                        )
+                                    ).await()
+                                }
+                            }
+                            userRef.update(
                                 mapOf(
-                                    "email" to SUPER_ADMIN_EMAIL,
-                                    "grantedByUid" to uid,
-                                    "createdAt" to FieldValue.serverTimestamp()
+                                    "nombres" to SUPER_ADMIN_NOMBRES,
+                                    "apellidos" to SUPER_ADMIN_APELLIDOS,
+                                    "role" to UserRole.SUPER_ADMIN.name,
+                                    "activationStatus" to "ACTIVATED",
+                                    "mustResetAccessCode" to false,
+                                    "lastLoginAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
                                 )
                             ).await()
+                            return Result.success(
+                                existing.copy(
+                                    nombres = SUPER_ADMIN_NOMBRES,
+                                    apellidos = SUPER_ADMIN_APELLIDOS,
+                                    role = UserRole.SUPER_ADMIN.name,
+                                    activationStatus = "ACTIVATED",
+                                    mustResetAccessCode = false
+                                )
+                            )
                         }
-                        userRef.update(
-                            mapOf(
-                                "nombres" to SUPER_ADMIN_NOMBRES,
-                                "apellidos" to SUPER_ADMIN_APELLIDOS,
-                                "role" to UserRole.SUPER_ADMIN.name,
-                                "status" to AccountStatus.ACTIVE.name,
-                                "activationStatus" to "ACTIVATED",
-                                "mustResetAccessCode" to false,
-                                "lastLoginAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                        return Result.success(
-                            existing.copy(
-                                nombres = SUPER_ADMIN_NOMBRES,
-                                apellidos = SUPER_ADMIN_APELLIDOS,
-                                role = UserRole.SUPER_ADMIN.name,
-                                status = AccountStatus.ACTIVE.name,
-                                activationStatus = "ACTIVATED",
-                                mustResetAccessCode = false
-                            )
-                        )
                     }
-                    if (isBootstrappedAdmin && existing.parsedRole != UserRole.ADMIN && existing.parsedRole != UserRole.SUPER_ADMIN) {
+                    if (isBootstrappedAdmin &&
+                        existing.parsedStatus == AccountStatus.ACTIVE &&
+                        existing.parsedRole.isAdminAccess
+                    ) {
                         val adminRef = db.collection("admins").document(uid)
                         if (!adminRef.get().await().exists()) {
                             adminRef.set(
@@ -196,22 +282,6 @@ class AuthProfileRepository(
                                 )
                             ).await()
                         }
-                        userRef.update(
-                            mapOf(
-                                "role" to UserRole.ADMIN.name,
-                                "status" to AccountStatus.ACTIVE.name,
-                                "activationStatus" to "ACTIVATED",
-                                "lastLoginAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                        return Result.success(
-                            existing.copy(
-                                role = UserRole.ADMIN.name,
-                                status = AccountStatus.ACTIVE.name,
-                                activationStatus = "ACTIVATED"
-                            )
-                        )
                     }
                     if (existing.parsedStatus == AccountStatus.ACTIVE) {
                         try {
@@ -232,7 +302,7 @@ class AuthProfileRepository(
             // Only claim a non-admin invite automatically when the user also provided the matching secure invite code
             var matchedInvite: MemberInvite? = null
             val cleanCode = enteredAccessCode?.trim().orEmpty()
-            if (!isPrincipalSuperAdmin && !isBootstrappedAdmin && email.isNotBlank() && cleanCode.length >= 20) {
+            if (!isPrincipalSuperAdmin && !isBootstrappedAdmin && email.isNotBlank() && cleanCode.length >= 8) {
                 val expectedHash = CryptoAccessGenerator.sha256Hex(cleanCode)
                 val inviteSnap = db.collection("invites")
                     .whereEqualTo("email", email)
@@ -241,30 +311,31 @@ class AuthProfileRepository(
                 matchedInvite = inviteSnap.toObjects(MemberInvite::class.java)
                     .firstOrNull {
                         it.status == "PENDING" &&
-                            (it.role == UserRole.TEACHER.name || it.role == UserRole.STUDENT.name) &&
+                            (it.role == UserRole.TEACHER.name || it.role == UserRole.STUDENT.name || it.role == UserRole.PARENT.name) &&
                             it.codeHash == expectedHash &&
                             (it.expiresAt == null || it.expiresAt.toDate().after(Date()))
                     }
             }
 
+            val isExactPrincipalEmail = email == SUPER_ADMIN_EMAIL
             val assignedRole = when {
-                isPrincipalSuperAdmin -> UserRole.SUPER_ADMIN.name
+                isExactPrincipalEmail -> UserRole.SUPER_ADMIN.name
                 isBootstrappedAdmin -> UserRole.ADMIN.name
                 matchedInvite != null -> matchedInvite.role
                 else -> UserRole.GUEST.name
             }
 
             val resolvedNombres = when {
-                isPrincipalSuperAdmin -> SUPER_ADMIN_NOMBRES
+                isExactPrincipalEmail -> SUPER_ADMIN_NOMBRES
                 matchedInvite != null && matchedInvite.nombres.isNotBlank() -> matchedInvite.nombres
                 else -> nombres
             }
             val resolvedApellidos = when {
-                isPrincipalSuperAdmin -> SUPER_ADMIN_APELLIDOS
+                isExactPrincipalEmail -> SUPER_ADMIN_APELLIDOS
                 matchedInvite != null && matchedInvite.apellidos.isNotBlank() -> matchedInvite.apellidos
                 else -> apellidos
             }
-            val pendingFirstAccess = matchedInvite != null && !isPrincipalSuperAdmin
+            val pendingFirstAccess = matchedInvite != null && !isExactPrincipalEmail
 
             val payload = mutableMapOf<String, Any>(
                 "userId" to uid,
@@ -290,11 +361,11 @@ class AuthProfileRepository(
 
             val batch = db.batch()
             batch.set(userRef, payload)
-            if (isPrincipalSuperAdmin) {
+            if (isExactPrincipalEmail) {
                 batch.set(
                     db.collection("superAdmins").document(uid),
                     mapOf(
-                        "email" to SUPER_ADMIN_EMAIL,
+                        "email" to email,
                         "grantedByUid" to uid,
                         "createdAt" to FieldValue.serverTimestamp()
                     )
@@ -416,6 +487,42 @@ class AuthProfileRepository(
         )
     }
 
+    fun observeCreatedInvites(creatorUid: String): Flow<List<MemberInvite>> = flow {
+        val currentUid = requireUid()
+        if (currentUid != creatorUid) throw IllegalStateException("Sesión no coincide.")
+        emitAll(
+            db.collection("invites")
+                .whereEqualTo("createdByUid", creatorUid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(MemberInvite::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.seconds ?: 0L }
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    handleFirestoreError(fsErr ?: error, OperationType.LIST, "invites")
+                    throw error
+                }
+        )
+    }
+
+    fun observeUserCreationQuota(creatorUid: String): Flow<UserCreationQuota?> = flow {
+        val currentUid = requireUid()
+        if (currentUid != creatorUid) throw IllegalStateException("Sesión no coincide.")
+        emitAll(
+            db.collection("userCreationQuotas").document(creatorUid)
+                .snapshots()
+                .map { it.toObject(UserCreationQuota::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    handleFirestoreError(fsErr ?: error, OperationType.GET, "userCreationQuotas/$creatorUid")
+                    throw error
+                }
+        )
+    }
+
     fun observeAdminAccessCodes(isSuperAdmin: Boolean, callerEmail: String): Flow<List<AdminAccessCode>> = flow {
         requireUid()
         val col = db.collection("adminAccessCodes")
@@ -453,7 +560,7 @@ class AuthProfileRepository(
             val callerEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
             val callerSuperAdmin = isCurrentCallerSuperAdmin()
             val callerIsBootstrappedAdmin =
-                callerEmail == BOOTSTRAPPED_ADMIN_EMAIL
+                callerEmail == BOOTSTRAPPED_ADMIN_EMAIL && isCurrentCallerAdmin()
 
             if (!callerSuperAdmin && !(callerIsBootstrappedAdmin && (normalizedEmail == SUPER_ADMIN_EMAIL || normalizedEmail == callerEmail))) {
                 return Result.failure(SecurityException("Solo el SUPER_ADMIN o el administrador inicial habilitado puede configurar códigos administrativos."))
@@ -461,15 +568,23 @@ class AuthProfileRepository(
 
             val docId = AuthSecurityHelpers.adminAccessCodeDocId(normalizedEmail)
             val docRef = db.collection("adminAccessCodes").document(docId)
-            val existingSnap = try {
+            val existingSnap = if (callerSuperAdmin) {
                 docRef.get().await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED && !callerSuperAdmin && normalizedEmail != callerEmail) {
-                    null
-                } else {
+            } else if (normalizedEmail == callerEmail) {
+                db.collection("adminAccessCodes")
+                    .whereEqualTo("email", normalizedEmail)
+                    .limit(1)
+                    .get()
+                    .await()
+                    .documents
+                    .firstOrNull { it.id == docId }
+            } else {
+                try {
+                    docRef.get().await()
+                } catch (e: CancellationException) {
                     throw e
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) null else throw e
                 }
             }
             val existing = existingSnap?.toObject(AdminAccessCode::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -547,31 +662,28 @@ class AuthProfileRepository(
         }
     }
 
-    suspend fun fetchAdminAccessCodeForCurrentUser(email: String): AdminAccessCode? {
+    suspend fun fetchAdminAccessCodeForCurrentUser(email: String): AdminAccessCodeLookupResult {
         val normalized = email.trim().lowercase()
-        if (normalized.isBlank()) return null
-        val docId = AuthSecurityHelpers.adminAccessCodeDocId(normalized)
-        try {
-            val snap = db.collection("adminAccessCodes").document(docId).get().await()
-            if (snap.exists()) {
-                return snap.toObject(AdminAccessCode::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Fall through to filtered query scoped by verified token email
-        }
+        if (normalized.isBlank()) return AdminAccessCodeLookupResult.NotConfigured
         return try {
             val querySnap = db.collection("adminAccessCodes")
                 .whereEqualTo("email", normalized)
                 .limit(1)
                 .get()
                 .await()
-            querySnap.toObjects(AdminAccessCode::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE).firstOrNull()
+            val found = querySnap.toObjects(
+                AdminAccessCode::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).firstOrNull()
+            if (found != null) {
+                AdminAccessCodeLookupResult.Found(found)
+            } else {
+                AdminAccessCodeLookupResult.NotConfigured
+            }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            AdminAccessCodeLookupResult.fromError(e)
         }
     }
 
@@ -582,7 +694,8 @@ class AuthProfileRepository(
         role: UserRole,
         groupId: String = "",
         disciplineId: String = "",
-        categoryId: String = ""
+        categoryId: String = "",
+        parentPortalEnabled: Boolean? = null
     ): Result<CreatedInviteResult> {
         val normalizedEmail = email.trim().lowercase()
         val cleanNombres = nombres.trim()
@@ -594,56 +707,144 @@ class AuthProfileRepository(
             return Result.failure(IllegalArgumentException("Nombres y apellidos son obligatorios."))
         }
         if (role == UserRole.GUEST || role == UserRole.SUPER_ADMIN) {
-            return Result.failure(IllegalArgumentException("El rol SUPER_ADMIN es exclusivo del Administrador principal. Selecciona ADMIN, PROFESOR o ALUMNO."))
+            return Result.failure(IllegalArgumentException("El rol SUPER_ADMIN es exclusivo del Administrador principal. Selecciona un rol permitido."))
         }
         if (normalizedEmail == SUPER_ADMIN_EMAIL) {
             return Result.failure(IllegalArgumentException("La cuenta $SUPER_ADMIN_EMAIL activa directamente su rol SUPER_ADMIN al iniciar sesión con Google verificado."))
         }
 
         return try {
-            val adminUid = requireUid()
+            val creatorUid = requireUid()
+            val callerEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
             val callerSuperAdmin = isCurrentCallerSuperAdmin()
+            val callerIsAdmin = isCurrentCallerAdmin()
+
             if (role == UserRole.ADMIN && !callerSuperAdmin) {
                 return Result.failure(SecurityException("Solo el Administrador principal (SUPER_ADMIN) puede crear administradores adicionales."))
             }
+
+            // Duplicate check: prevent duplicate PENDING invite from the same creator to the same email
+            val duplicatePending = db.collection("invites")
+                .whereEqualTo("createdByUid", creatorUid)
+                .whereEqualTo("email", normalizedEmail)
+                .get()
+                .await()
+                .toObjects(MemberInvite::class.java)
+                .any { it.status == "PENDING" }
+            if (duplicatePending) {
+                return Result.failure(IllegalStateException("Ya tienes una invitación pendiente para $normalizedEmail."))
+            }
+
+            val remoteParentEnabled = parentPortalEnabled ?: try {
+                val settingsSnap = db.collection("appSettings").document("main").get().await()
+                settingsSnap.exists() && settingsSnap.getBoolean("parentPortalEnabled") == true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val code = generateSequence(e as Throwable) { it.cause }
+                    .filterIsInstance<com.google.firebase.firestore.FirebaseFirestoreException>()
+                    .firstOrNull()?.code?.name ?: e::class.java.simpleName
+                runCatching { android.util.Log.w("AppStatus", "createInvite parentPortalEnabled fallback=false code=$code") }
+                false
+            }
+            val effectiveParentPortalEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
 
             val inviteId = newId("inv")
             val rawCode = CryptoAccessGenerator.generateSecureCode(22)
             val codeHash = CryptoAccessGenerator.sha256Hex(rawCode)
             val expiresAt = Timestamp(Date(System.currentTimeMillis() + 7L * 24L * 3600L * 1000L))
 
-            val payload = mutableMapOf<String, Any>(
-                "email" to normalizedEmail,
-                "nombres" to cleanNombres,
-                "apellidos" to cleanApellidos,
-                "role" to role.name,
-                "codeHash" to codeHash,
-                "status" to "PENDING",
-                "createdByUid" to adminUid,
-                "expiresAt" to expiresAt,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (groupId.isNotBlank()) payload["groupId"] = groupId
-            if (disciplineId.isNotBlank()) payload["disciplineId"] = disciplineId
-            if (categoryId.isNotBlank()) payload["categoryId"] = categoryId
+            val userRef = db.collection("users").document(creatorUid)
+            val quotaRef = db.collection("userCreationQuotas").document(creatorUid)
+            val inviteRef = db.collection("invites").document(inviteId)
+            val auditRef = db.collection("auditLogs").document(newId("log"))
 
-            val batch = db.batch()
-            batch.set(db.collection("invites").document(inviteId), payload)
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                mapOf(
-                    "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
-                    "action" to "CREATE_INVITE",
-                    "entityType" to "invites",
-                    "entityId" to inviteId,
-                    "newSummary" to "Invitación ${role.name} para $normalizedEmail",
-                    "outcome" to "SUCCESS",
-                    "createdAt" to FieldValue.serverTimestamp()
+            db.runTransaction { tx ->
+                val userSnap = tx.get(userRef)
+                val userRole = when {
+                    callerSuperAdmin -> UserRole.SUPER_ADMIN
+                    callerIsAdmin -> UserRole.ADMIN
+                    else -> {
+                        val acct = userSnap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        if (acct == null || acct.parsedStatus != AccountStatus.ACTIVE) {
+                            throw SecurityException("Tu cuenta no está activa para crear usuarios.")
+                        }
+                        acct.parsedRole
+                    }
+                }
+
+                if (!UserCreationQuotaPolicy.canCreateRole(userRole, role, effectiveParentPortalEnabled)) {
+                    val msg = if ((role == UserRole.PARENT || userRole == UserRole.PARENT) && !effectiveParentPortalEnabled) {
+                        "El portal de padres/apoderados está deshabilitado actualmente por administración."
+                    } else {
+                        "No tienes permisos para crear usuarios con el rol ${role.spanishLabel}."
+                    }
+                    throw SecurityException(msg)
+                }
+
+                if (UserCreationQuotaPolicy.isLimitedCreator(userRole)) {
+                    val quotaSnap = tx.get(quotaRef)
+                    val currentUsers = if (quotaSnap.exists()) {
+                        (quotaSnap.getLong("currentUsers") ?: 0L).toInt()
+                    } else {
+                        0
+                    }
+                    val maxUsers = UserCreationQuotaPolicy.STANDARD_CREATOR_LIMIT
+                    if (currentUsers >= maxUsers) {
+                        throw IllegalStateException("Alcanzaste el límite global de $maxUsers/$maxUsers usuarios creados para tu cuenta.")
+                    }
+                    val nextCurrent = currentUsers + 1
+                    val nextRemaining = (maxUsers - nextCurrent).coerceAtLeast(0)
+                    val quotaPayload = mutableMapOf<String, Any>(
+                        "creatorUid" to creatorUid,
+                        "creatorRole" to userRole.name,
+                        "maximumUsers" to maxUsers,
+                        "currentUsers" to nextCurrent,
+                        "remainingUsers" to nextRemaining,
+                        "lastInviteId" to inviteId,
+                        "lastOperation" to "RESERVE",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (quotaSnap.exists()) {
+                        quotaPayload["createdAt"] = quotaSnap.getTimestamp("createdAt") ?: FieldValue.serverTimestamp()
+                        tx.update(quotaRef, quotaPayload)
+                    } else {
+                        quotaPayload["createdAt"] = FieldValue.serverTimestamp()
+                        tx.set(quotaRef, quotaPayload)
+                    }
+                }
+
+                val payload = mutableMapOf<String, Any>(
+                    "email" to normalizedEmail,
+                    "nombres" to cleanNombres,
+                    "apellidos" to cleanApellidos,
+                    "role" to role.name,
+                    "codeHash" to codeHash,
+                    "status" to "PENDING",
+                    "createdByUid" to creatorUid,
+                    "expiresAt" to expiresAt,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
-            )
-            batch.commit().await()
+                if (groupId.isNotBlank()) payload["groupId"] = groupId
+                if (disciplineId.isNotBlank()) payload["disciplineId"] = disciplineId
+                if (categoryId.isNotBlank()) payload["categoryId"] = categoryId
+
+                tx.set(inviteRef, payload)
+                tx.set(
+                    auditRef,
+                    mapOf(
+                        "actorUid" to creatorUid,
+                        "actorEmail" to callerEmail,
+                        "action" to "CREATE_INVITE",
+                        "entityType" to "invites",
+                        "entityId" to inviteId,
+                        "newSummary" to "Invitación ${role.name} para $normalizedEmail",
+                        "outcome" to "SUCCESS",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
 
             Result.success(
                 CreatedInviteResult(
@@ -661,6 +862,96 @@ class AuthProfileRepository(
             handleFirestoreError(e, OperationType.CREATE, "invites")
             Result.failure(e)
         }
+    }
+
+    suspend fun validateInviteBeforeRegistration(rawCode: String, email: String): Result<MemberInvite> {
+        val cleanCode = rawCode.trim()
+        val cleanEmail = email.trim().lowercase()
+        if (cleanCode.length < 8) {
+            return Result.failure(IllegalArgumentException("El código de activación debe tener al menos 8 caracteres."))
+        }
+        val emailErr = AuthSecurityHelpers.validateRequiredEmail(cleanEmail)
+        if (emailErr != null) {
+            return Result.failure(IllegalArgumentException(emailErr))
+        }
+
+        val user = auth.currentUser
+        if (user == null || !user.isEmailVerified) {
+            return Result.failure(
+                SecurityException("Debes iniciar sesión con un correo verificado para validar una invitación.")
+            )
+        }
+        val sessionEmail = user.email?.trim()?.lowercase().orEmpty()
+        if (sessionEmail != cleanEmail) {
+            return Result.failure(
+                SecurityException("El correo de la invitación debe coincidir con tu sesión verificada actual.")
+            )
+        }
+
+        return try {
+            val expectedHash = CryptoAccessGenerator.sha256Hex(cleanCode)
+            val snap = db.collection("invites")
+                .whereEqualTo("email", cleanEmail)
+                .get()
+                .await()
+            val candidate = snap.toObjects(MemberInvite::class.java)
+                .firstOrNull { it.codeHash == expectedHash }
+                ?: return Result.failure(IllegalArgumentException("El código de invitación es inválido o no corresponde a este correo."))
+
+            if (candidate.status != "PENDING") {
+                return Result.failure(IllegalStateException("Este código de invitación ya ha sido utilizado."))
+            }
+            if (candidate.expiresAt != null && candidate.expiresAt.toDate().before(Date())) {
+                return Result.failure(IllegalStateException("El código de invitación ha expirado. Solicita una nueva invitación a la administración."))
+            }
+            if (candidate.role != UserRole.TEACHER.name && candidate.role != UserRole.STUDENT.name && candidate.role != UserRole.PARENT.name) {
+                return Result.failure(SecurityException("Esta invitación no permite autoregistro. Contacta a la administración."))
+            }
+            Result.success(candidate)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun registerWithInvite(
+        rawCode: String,
+        email: String,
+        password: String
+    ): Result<UserAccount> {
+        val cleanCode = rawCode.trim()
+        val cleanEmail = email.trim().lowercase()
+        val cleanPass = password.trim()
+
+        if (auth.currentUser != null) {
+            return Result.failure(
+                IllegalStateException("Ya tienes una sesión activa. Para registrar una cuenta nueva con invitación sin cerrar tu sesión actual, comparte el código de un solo uso con el usuario invitado.")
+            )
+        }
+
+        if (cleanCode.length < 8) {
+            return Result.failure(IllegalArgumentException("El código de activación debe tener al menos 8 caracteres."))
+        }
+        val emailErr = AuthSecurityHelpers.validateRequiredEmail(cleanEmail)
+        if (emailErr != null) {
+            return Result.failure(IllegalArgumentException(emailErr))
+        }
+        if (cleanPass.length < 6) {
+            return Result.failure(IllegalArgumentException("La contraseña debe tener al menos 6 caracteres."))
+        }
+
+        // Pre-signup invite validation CANNOT query `invites` unauthenticated (Firestore rules deny
+        // unauthenticated reads to protect invite metadata), and this client must never create an
+        // account with an unvalidated invite or call user.delete() on transient failures.
+        if (!CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES) {
+            return Result.failure(
+                UnsupportedOperationException(INVITE_SIGNUP_BACKEND_DISABLED_MESSAGE)
+            )
+        }
+        return Result.failure(
+            UnsupportedOperationException(INVITE_SIGNUP_ENDPOINT_MISSING_MESSAGE)
+        )
     }
 
     suspend fun claimInviteWithCode(rawCode: String): Result<UserAccount> {
@@ -687,7 +978,7 @@ class AuthProfileRepository(
                         (it.expiresAt == null || it.expiresAt.toDate().after(Date()))
                 } ?: return Result.failure(IllegalArgumentException("Código inválido, expirado o no corresponde a tu correo $email."))
 
-            if (invite.role != UserRole.TEACHER.name && invite.role != UserRole.STUDENT.name) {
+            if (invite.role != UserRole.TEACHER.name && invite.role != UserRole.STUDENT.name && invite.role != UserRole.PARENT.name) {
                 return Result.failure(SecurityException("Las invitaciones administrativas deben ser activadas por el Administrador principal o servicio backend autorizado."))
             }
 
@@ -808,7 +1099,7 @@ class AuthProfileRepository(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
                     "actorUid" to actorUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to "UPDATE_USER_ACCOUNT",
                     "entityType" to "users",
                     "entityId" to targetUid,
@@ -871,7 +1162,7 @@ class AuthProfileRepository(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
                     "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to "UPDATE_USER_STATUS",
                     "entityType" to "users",
                     "entityId" to targetUid,
@@ -932,7 +1223,7 @@ class AuthProfileRepository(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
                     "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to "RESET_USER_ACCESS",
                     "entityType" to "users",
                     "entityId" to targetUid,
@@ -982,7 +1273,7 @@ class AuthProfileRepository(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
                     "actorUid" to uid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to "COMPLETE_FIRST_ACCESS_SETUP",
                     "entityType" to "users",
                     "entityId" to uid,
@@ -1026,29 +1317,73 @@ class AuthProfileRepository(
 
     suspend fun revokeInvite(inviteId: String): Result<Unit> {
         return try {
-            val adminUid = requireUid()
-            val batch = db.batch()
-            batch.update(
-                db.collection("invites").document(inviteId),
-                mapOf(
-                    "status" to "REVOKED",
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val actorUid = requireUid()
+            val callerEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
+            val callerSuperAdmin = isCurrentCallerSuperAdmin()
+            val callerIsAdmin = isCurrentCallerAdmin()
+
+            val inviteRef = db.collection("invites").document(inviteId)
+            val auditRef = db.collection("auditLogs").document(newId("log"))
+
+            db.runTransaction { tx ->
+                val inviteSnap = tx.get(inviteRef)
+                val invite = inviteSnap.toObject(MemberInvite::class.java)
+                    ?: throw IllegalArgumentException("Invitación no encontrada.")
+                if (!callerIsAdmin && invite.createdByUid != actorUid) {
+                    throw SecurityException("No puedes revocar invitaciones creadas por otro usuario.")
+                }
+                if (invite.role == UserRole.ADMIN.name && !callerSuperAdmin) {
+                    throw SecurityException("Solo el SUPER_ADMIN puede revocar invitaciones ADMIN.")
+                }
+                if (invite.status != "PENDING") {
+                    throw IllegalStateException("Solo se pueden revocar invitaciones en estado pendiente.")
+                }
+
+                val ownerUid = invite.createdByUid.trim()
+                val quotaRef = if (ownerUid.isNotBlank()) db.collection("userCreationQuotas").document(ownerUid) else null
+                val quotaSnap = if (quotaRef != null) tx.get(quotaRef) else null
+
+                tx.update(
+                    inviteRef,
+                    mapOf(
+                        "status" to "REVOKED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                mapOf(
-                    "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
-                    "action" to "REVOKE_INVITE",
-                    "entityType" to "invites",
-                    "entityId" to inviteId,
-                    "newSummary" to "Invitación revocada",
-                    "outcome" to "SUCCESS",
-                    "createdAt" to FieldValue.serverTimestamp()
+
+                if (quotaRef != null && quotaSnap != null && quotaSnap.exists()) {
+                    val currentUsers = (quotaSnap.getLong("currentUsers") ?: 0L).toInt()
+                    if (currentUsers > 0) {
+                        val maxUsers = (quotaSnap.getLong("maximumUsers") ?: UserCreationQuotaPolicy.STANDARD_CREATOR_LIMIT.toLong()).toInt()
+                        val nextCurrent = currentUsers - 1
+                        val nextRemaining = (maxUsers - nextCurrent).coerceAtLeast(0)
+                        tx.update(
+                            quotaRef,
+                            mapOf(
+                                "currentUsers" to nextCurrent,
+                                "remainingUsers" to nextRemaining,
+                                "lastInviteId" to inviteId,
+                                "lastOperation" to "RELEASE",
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                }
+
+                tx.set(
+                    auditRef,
+                    mapOf(
+                        "actorUid" to actorUid,
+                        "actorEmail" to callerEmail,
+                        "action" to "REVOKE_INVITE",
+                        "entityType" to "invites",
+                        "entityId" to inviteId,
+                        "newSummary" to "Invitación revocada",
+                        "outcome" to "SUCCESS",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1060,13 +1395,20 @@ class AuthProfileRepository(
 
     suspend fun regenerateInviteCode(inviteId: String): Result<CreatedInviteResult> {
         return try {
-            val adminUid = requireUid()
+            val actorUid = requireUid()
+            val callerSuperAdmin = isCurrentCallerSuperAdmin()
+            val callerIsAdmin = isCurrentCallerAdmin()
             val snap = db.collection("invites").document(inviteId).get().await()
             val invite = snap.toObject(MemberInvite::class.java)
                 ?: return Result.failure(IllegalArgumentException("Invitación no encontrada."))
-            val callerSuperAdmin = isCurrentCallerSuperAdmin()
+            if (!callerIsAdmin && invite.createdByUid != actorUid) {
+                return Result.failure(SecurityException("No puedes regenerar invitaciones creadas por otro usuario."))
+            }
             if (invite.role == UserRole.ADMIN.name && !callerSuperAdmin) {
                 return Result.failure(SecurityException("Solo el SUPER_ADMIN puede restablecer invitaciones ADMIN."))
+            }
+            if (invite.status != "PENDING") {
+                return Result.failure(IllegalStateException("Solo se puede regenerar el código de invitaciones pendientes."))
             }
 
             val rawCode = CryptoAccessGenerator.generateSecureCode(22)
@@ -1078,7 +1420,6 @@ class AuthProfileRepository(
                 db.collection("invites").document(inviteId),
                 mapOf(
                     "codeHash" to codeHash,
-                    "status" to "PENDING",
                     "expiresAt" to expiresAt,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -1086,8 +1427,8 @@ class AuthProfileRepository(
             batch.set(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
-                    "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorUid" to actorUid,
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to "REGENERATE_INVITE_CODE",
                     "entityType" to "invites",
                     "entityId" to inviteId,
@@ -1140,7 +1481,7 @@ class AuthProfileRepository(
             db.collection("auditLogs").document(newId("log")).set(
                 mapOf(
                     "actorUid" to actorUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty(),
+                    "actorEmail" to normalizedCurrentEmail(),
                     "action" to action.take(120),
                     "entityType" to entityType.take(80),
                     "entityId" to entityId.take(128),
@@ -1159,6 +1500,8 @@ class AuthProfileRepository(
         requireUid()
         emitAll(
             db.collection("auditLogs")
+                .orderBy("createdAt", com.google.firebase.firestore.Query.Direction.DESCENDING)
+                .limit(250)
                 .snapshots()
                 .map { snap -> snap.toObjects(AuditLogEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
                 .catch { error ->
@@ -1175,5 +1518,9 @@ class AuthProfileRepository(
         const val SUPER_ADMIN_NOMBRES = "Administrador"
         const val SUPER_ADMIN_APELLIDOS = "principal"
         const val BOOTSTRAPPED_ADMIN_EMAIL = "shadowtitanx2@gmail.com"
+        const val INVITE_SIGNUP_BACKEND_DISABLED_MESSAGE =
+            "El registro directo con código de invitación no está disponible porque requiere validación previa en el servidor (ENABLE_BACKEND_CALLABLES=false). Si ya tienes una cuenta verificada, inicia sesión y activa tu código desde el portal, o solicita apoyo a la administración."
+        const val INVITE_SIGNUP_ENDPOINT_MISSING_MESSAGE =
+            "El registro directo con código de invitación requiere una función de servidor dedicada para validar invitaciones sin sesión activa. Verifica tu cuenta primero y canjea tu código al iniciar sesión."
     }
 }

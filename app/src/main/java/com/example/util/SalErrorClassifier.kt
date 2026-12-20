@@ -1,0 +1,345 @@
+package com.example.util
+
+import java.util.Locale
+
+enum class SalErrorKind {
+    OFFLINE,
+    SLOW_CONNECTION,
+    AUTH_ERROR,
+    EMAIL_NOT_VERIFIED,
+    PERMISSION_DENIED,
+    MISSING_INDEX,
+    NOT_FOUND,
+    PENDING_SYNC,
+    UPLOAD_INTERRUPTED,
+    SESSION_EXPIRED,
+    GENERIC
+}
+
+data class FriendlyErrorInfo(
+    val kind: SalErrorKind,
+    val title: String,
+    val message: String,
+    val actionHint: String,
+    val canRetry: Boolean
+)
+
+/**
+ * Translates raw Firebase, network, and platform errors into clear, actionable Spanish guidance
+ * without hiding real failures or leaking internal SDK codes, stack traces, or tokens.
+ */
+object SalErrorClassifier {
+
+    fun classify(
+        throwable: Throwable?,
+        isOnline: Boolean = true,
+        subject: String = "la información"
+    ): FriendlyErrorInfo {
+        val raw = buildCauseText(throwable)
+        return classify(rawMessage = raw, isOnline = isOnline, subject = subject)
+    }
+
+    fun classify(
+        rawMessage: String?,
+        isOnline: Boolean = true,
+        subject: String = "la información"
+    ): FriendlyErrorInfo {
+        val normalized = rawMessage.orEmpty().trim().lowercase(Locale.ROOT)
+        val safeSubject = subject.trim().ifEmpty { "la información" }
+
+        if (!isOnline || matchesAny(
+                normalized,
+                "sin conexión",
+                "sin conexion",
+                "offline",
+                "unable to resolve host",
+                "unknownhostexception",
+                "network error",
+                "a network error",
+                "failed to get document because the client is offline",
+                "no address associated",
+                "connectexception",
+                "unavailable"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Sin conexión a internet",
+                message = "No se pudo consultar $safeSubject porque el dispositivo no tiene acceso estable a la red.",
+                actionHint = "Verifica tu Wi-Fi o datos móviles y vuelve a intentarlo.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "deadline_exceeded",
+                "deadline exceeded",
+                "timed out",
+                "timeout",
+                "sockettimeout",
+                "conexión lenta",
+                "conexion lenta"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.SLOW_CONNECTION,
+                title = "La conexión está tardando demasiado",
+                message = "El servidor tardó más de lo esperado en responder al cargar $safeSubject.",
+                actionHint = "Espera unos segundos o muévete a una zona con mejor señal y reintenta.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "token_expired",
+                "token expired",
+                "user-token-expired",
+                "session expired",
+                "sesión expirada",
+                "sesion expirada",
+                "requires-recent-login",
+                "unauthenticated",
+                "id token has been revoked"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.SESSION_EXPIRED,
+                title = "Tu sesión necesita renovarse",
+                message = "Por seguridad, tu sesión institucional venció o fue cerrada en otro dispositivo.",
+                actionHint = "Inicia sesión nuevamente para continuar con $safeSubject.",
+                canRetry = false
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "email_not_verified",
+                "email not verified",
+                "verificar tu correo",
+                "verifica tu correo",
+                "correo electrónico no verificado",
+                "correo no verificado"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.EMAIL_NOT_VERIFIED,
+                title = "Correo electrónico pendiente de verificación",
+                message = "Debes confirmar tu dirección de correo antes de acceder a $safeSubject.",
+                actionHint = "Revisa tu bandeja de entrada o spam, abre el enlace de verificación y vuelve a intentar.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "failed_precondition",
+                "failed precondition",
+                "requires an index",
+                "requiere un índice",
+                "requiere un indice",
+                "missing index"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.MISSING_INDEX,
+                title = "Consulta en configuración",
+                message = "La consulta de $safeSubject requiere un índice en el servidor que aún no está disponible.",
+                actionHint = "Intenta nuevamente más tarde o avisa al administrador de la academia.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "permission_denied",
+                "permission denied",
+                "missing or insufficient permissions",
+                "permisos insuficientes",
+                "no tienes permiso",
+                "no autorizado",
+                "unauthorized",
+                "forbidden",
+                "acceso denegado"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.PERMISSION_DENIED,
+                title = "Acceso no autorizado",
+                message = "Tu perfil actual no cuenta con permisos habilitados para acceder a $safeSubject.",
+                actionHint = "Si necesitas este acceso, solicita la verificación de tu rol al administrador de la academia.",
+                canRetry = false
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "wrong-password",
+                "invalid-credential",
+                "invalid_login_credentials",
+                "user-not-found",
+                "invalid-email",
+                "user-disabled",
+                "too-many-requests",
+                "firebaseauth",
+                "credenciales",
+                "autenticación",
+                "autenticacion"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.AUTH_ERROR,
+                title = "Error de autenticación",
+                message = "No pudimos validar tus credenciales para acceder a $safeSubject.",
+                actionHint = "Revisa tu correo y contraseña o vuelve a iniciar sesión.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "upload",
+                "subida",
+                "carga interrumpida",
+                "transfer interrupted",
+                "cancelled",
+                "canceled",
+                "aborted",
+                "broken pipe",
+                "stream was reset"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.UPLOAD_INTERRUPTED,
+                title = "Envío interrumpido",
+                message = "La operación sobre $safeSubject se detuvo antes de completarse.",
+                actionHint = "Mantén la pantalla activa con buena señal y vuelve a intentar el envío.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "pendiente de sincron",
+                "pending sync",
+                "pending_sync",
+                "cola de sincron",
+                "haspendingwrites"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.PENDING_SYNC,
+                title = "Sincronización pendiente",
+                message = "Tus cambios recientes en $safeSubject están guardados y esperan confirmación en la nube.",
+                actionHint = "Cuando vuelva la conexión estable, sincroniza o reintenta desde este panel.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "not_found",
+                "not found",
+                "no encontrado",
+                "no encontrada",
+                "no existe",
+                "document does not exist"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.NOT_FOUND,
+                title = "Elemento no encontrado",
+                message = "No encontramos $safeSubject o ya fue retirado.",
+                actionHint = "Actualiza la vista o regresa al panel principal.",
+                canRetry = false
+            )
+        }
+
+        // Preserve already-clean Spanish domain messages if they do not contain SDK/technical leakage.
+        val trimmed = rawMessage.orEmpty().trim()
+        if (trimmed.isNotEmpty() && isAlreadyFriendlyMessage(trimmed)) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.GENERIC,
+                title = "No se pudo completar la acción",
+                message = trimmed,
+                actionHint = "Intenta nuevamente en unos segundos.",
+                canRetry = true
+            )
+        }
+
+        return FriendlyErrorInfo(
+            kind = SalErrorKind.GENERIC,
+            title = "Ocurrió un inconveniente",
+            message = "No se pudo cargar $safeSubject en este momento.",
+            actionHint = "Por favor, reintenta. Si el problema persiste, informa a soporte de la academia.",
+            canRetry = true
+        )
+    }
+
+    fun toFriendlyMessage(
+        throwable: Throwable?,
+        subject: String = "los datos",
+        isOnline: Boolean = true
+    ): String {
+        val info = classify(throwable = throwable, isOnline = isOnline, subject = subject)
+        return "${info.title}: ${info.message}"
+    }
+
+    fun toFriendlyMessage(
+        rawMessage: String?,
+        subject: String = "los datos",
+        isOnline: Boolean = true
+    ): String {
+        val info = classify(rawMessage = rawMessage, isOnline = isOnline, subject = subject)
+        return "${info.title}: ${info.message}"
+    }
+
+    private fun buildCauseText(throwable: Throwable?): String {
+        if (throwable == null) return ""
+        val parts = mutableListOf<String>()
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 5) {
+            parts.add(current.javaClass.simpleName)
+            current.localizedMessage?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+            current.message?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+            current = current.cause
+            depth++
+        }
+        return parts.joinToString(" | ")
+    }
+
+    private fun matchesAny(haystack: String, vararg needles: String): Boolean {
+        if (haystack.isEmpty()) return false
+        return needles.any { haystack.contains(it) }
+    }
+
+    private fun isAlreadyFriendlyMessage(text: String): Boolean {
+        if (text.length > 220) return false
+        val lower = text.lowercase(Locale.ROOT)
+        val technicalMarkers = listOf(
+            "exception",
+            "firebase",
+            "firestore",
+            "grpc",
+            "io.",
+            "com.",
+            "java.",
+            "kotlin.",
+            "status{",
+            "nullpointer",
+            "illegalstate",
+            "illegalargument",
+            "failed_precondition",
+            "invalid_argument",
+            "resource_exhausted",
+            "http ",
+            "stacktrace",
+            "at com.",
+            "bearer ",
+            "eyj"
+        )
+        return technicalMarkers.none { lower.contains(it) }
+    }
+}

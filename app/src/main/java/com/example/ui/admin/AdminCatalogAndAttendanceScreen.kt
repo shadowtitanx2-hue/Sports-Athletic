@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,11 +34,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +52,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.AccountStatus
 import com.example.model.AttendanceRecord
 import com.example.model.AttendanceStatus
 import com.example.model.Category
@@ -59,6 +63,7 @@ import com.example.model.StudentProfile
 import com.example.model.TrainingGroup
 import com.example.model.UiState
 import com.example.model.UserAccount
+import com.example.model.UserRole
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.StatusInProgressBg
@@ -121,25 +126,56 @@ private fun AdminCatalogTab(vm: AcademySessionViewModel) {
 
         // Groups
         item {
+            val activeCoaches = users.filter {
+                it.parsedStatus == AccountStatus.ACTIVE &&
+                    (it.parsedRole == UserRole.TEACHER || it.parsedRole.isAdminAccess)
+            }
             SectionActionHeader("Grupos / Equipos (${groups.size})") {
                 showGroupDialog = TrainingGroup(
                     disciplineId = disciplines.firstOrNull()?.id.orEmpty(),
                     categoryId = categories.firstOrNull()?.id.orEmpty(),
                     facilityId = facilities.firstOrNull()?.id.orEmpty(),
                     facilityName = facilities.firstOrNull()?.name.orEmpty(),
-                    coachUid = users.firstOrNull { it.role == "TEACHER" || it.role == "ADMIN" }?.userId.orEmpty(),
-                    coachName = users.firstOrNull { it.role == "TEACHER" || it.role == "ADMIN" }?.fullName.orEmpty()
+                    coachUid = activeCoaches.firstOrNull()?.userId.orEmpty(),
+                    coachName = activeCoaches.firstOrNull()?.fullName.orEmpty()
                 )
             }
         }
         items(groups, key = { it.id }) { grp ->
+            val isActive = grp.status.uppercase() == "ACTIVE"
+            val discName = disciplines.firstOrNull { it.id == grp.disciplineId }?.name.orEmpty()
+            val catName = categories.firstOrNull { it.id == grp.categoryId }?.name.orEmpty()
             Card(modifier = Modifier.fillMaxWidth()) {
-                Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(grp.name, style = MaterialTheme.typography.titleMedium)
-                        Text("Prof. ${grp.coachName} · ${grp.facilityName} · ${grp.studentUids.size}/${grp.capacity} alumnos", style = MaterialTheme.typography.bodySmall)
+                Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(grp.name, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                buildString {
+                                    if (discName.isNotBlank()) append("$discName · ")
+                                    if (catName.isNotBlank()) append("$catName · ")
+                                    append(if (isActive) "Activo" else "Inactivo")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                            Text("Prof. ${grp.coachName.ifBlank { "Sin asignar" }} · ${grp.facilityName.ifBlank { "Sin sede" }} · ${grp.studentUids.size}/${grp.capacity} alumnos", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { vm.toggleGroupStatus(grp) },
+                                modifier = Modifier.testTag("toggle_group_status_${grp.id}")
+                            ) {
+                                Text(if (isActive) "Desactivar" else "Activar")
+                            }
+                            TextButton(
+                                onClick = { showGroupDialog = grp },
+                                modifier = Modifier.testTag("edit_group_${grp.id}")
+                            ) {
+                                Text("Editar")
+                            }
+                        }
                     }
-                    TextButton(onClick = { showGroupDialog = grp }) { Text("Editar") }
                 }
             }
         }
@@ -255,17 +291,26 @@ private fun AdminCatalogTab(vm: AcademySessionViewModel) {
     }
 
     showGroupDialog?.let { initial ->
+        val activeCoaches = users.filter {
+            it.parsedStatus == AccountStatus.ACTIVE &&
+                (it.parsedRole == UserRole.TEACHER || it.parsedRole.isAdminAccess)
+        }
+        val activeStudents = users.filter {
+            it.parsedStatus == AccountStatus.ACTIVE && it.parsedRole == UserRole.STUDENT
+        }
         GroupEditorDialog(
             initial = initial,
             disciplines = disciplines,
             categories = categories,
             facilities = facilities,
-            coaches = users.filter { it.role == "TEACHER" || it.role == "ADMIN" },
-            students = users.filter { it.role == "STUDENT" },
+            coaches = activeCoaches,
+            students = activeStudents,
             onDismiss = { showGroupDialog = null },
-            onSave = { n, dId, cId, coachUid, coachName, facId, facName, cap, stUids ->
-                vm.saveGroup(n, dId, cId, coachUid, coachName, facId, facName, cap, stUids, initial.id)
-                showGroupDialog = null
+            onSave = { n, dId, cId, coachUid, coachName, facId, facName, cap, stUids, status, onDone ->
+                vm.saveGroup(n, dId, cId, coachUid, coachName, facId, facName, cap, stUids, initial.id, status) { ok ->
+                    onDone(ok)
+                    if (ok) showGroupDialog = null
+                }
             }
         )
     }
@@ -293,7 +338,7 @@ private fun GroupEditorDialog(
     coaches: List<UserAccount>,
     students: List<UserAccount>,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String, String, String, String, Long, List<String>) -> Unit
+    onSave: (String, String, String, String, String, String, String, Long, List<String>, String, (Boolean) -> Unit) -> Unit
 ) {
     var name by remember { mutableStateOf(initial.name) }
     var discId by remember { mutableStateOf(initial.disciplineId.ifBlank { disciplines.firstOrNull()?.id.orEmpty() }) }
@@ -301,8 +346,18 @@ private fun GroupEditorDialog(
     var coachUid by remember { mutableStateOf(initial.coachUid.ifBlank { coaches.firstOrNull()?.userId.orEmpty() }) }
     var facId by remember { mutableStateOf(initial.facilityId.ifBlank { facilities.firstOrNull()?.id.orEmpty() }) }
     var cap by remember { mutableStateOf(initial.capacity.toString()) }
+    var isActive by remember { mutableStateOf(initial.status.uppercase() != "INACTIVE") }
     var selectedStudents by remember { mutableStateOf(initial.studentUids.toSet()) }
     var coachExpanded by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(disciplines, categories, facilities, coaches) {
+        if (discId.isBlank()) discId = disciplines.firstOrNull()?.id.orEmpty()
+        if (catId.isBlank()) catId = categories.firstOrNull()?.id.orEmpty()
+        if (facId.isBlank()) facId = facilities.firstOrNull()?.id.orEmpty()
+        if (coachUid.isBlank()) coachUid = coaches.firstOrNull()?.userId.orEmpty()
+    }
 
     val selectedCoachName = coaches.firstOrNull { it.userId == coachUid }?.fullName ?: initial.coachName
     val selectedFacilityName = facilities.firstOrNull { it.id == facId }?.name ?: initial.facilityName
@@ -312,7 +367,41 @@ private fun GroupEditorDialog(
         title = { Text(if (initial.id.isBlank()) "Crear Grupo" else "Editar Grupo") },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Nombre (ej. Cadetes A)") }, modifier = Modifier.fillMaxWidth())
+                if (disciplines.isEmpty() || categories.isEmpty() || facilities.isEmpty() || coaches.isEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                    ) {
+                        Text(
+                            "Faltan catálogos base (disciplinas, categorías, instalaciones o profesores). " +
+                                "Pulsa 'Inicializar Catálogo Oficial' antes de crear un grupo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it; validationError = null },
+                    label = { Text("Nombre (ej. Cadetes A)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("group_name_input")
+                )
+                Text("Disciplina:", style = MaterialTheme.typography.labelLarge)
+                if (disciplines.isEmpty()) {
+                    Text("Sin disciplinas registradas.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(disciplines, key = { it.id }) { disc ->
+                            FilterChip(
+                                selected = discId == disc.id,
+                                onClick = { discId = disc.id; validationError = null },
+                                label = { Text(disc.name) },
+                                modifier = Modifier.testTag("group_discipline_chip_${disc.id}")
+                            )
+                        }
+                    }
+                }
                 ExposedDropdownMenuBox(expanded = coachExpanded, onExpandedChange = { coachExpanded = !coachExpanded }) {
                     OutlinedTextField(
                         value = selectedCoachName.ifBlank { "Selecciona profesor" },
@@ -324,23 +413,39 @@ private fun GroupEditorDialog(
                     )
                     ExposedDropdownMenu(expanded = coachExpanded, onDismissRequest = { coachExpanded = false }) {
                         coaches.forEach { c ->
-                            DropdownMenuItem(text = { Text("${c.fullName} (${c.role})") }, onClick = { coachUid = c.userId; coachExpanded = false })
+                            DropdownMenuItem(text = { Text("${c.fullName} (${c.role})") }, onClick = { coachUid = c.userId; validationError = null; coachExpanded = false })
                         }
                     }
                 }
                 Text("Categoría:", style = MaterialTheme.typography.labelLarge)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(categories, key = { it.id }) { cat ->
-                        FilterChip(selected = catId == cat.id, onClick = { catId = cat.id }, label = { Text(cat.name) })
+                if (categories.isEmpty()) {
+                    Text("Sin categorías registradas.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(categories, key = { it.id }) { cat ->
+                            FilterChip(selected = catId == cat.id, onClick = { catId = cat.id; validationError = null }, label = { Text(cat.name) })
+                        }
                     }
                 }
                 Text("Instalación:", style = MaterialTheme.typography.labelLarge)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(facilities, key = { it.id }) { fac ->
-                        FilterChip(selected = facId == fac.id, onClick = { facId = fac.id }, label = { Text(fac.name) })
+                if (facilities.isEmpty()) {
+                    Text("Sin instalaciones registradas.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(facilities, key = { it.id }) { fac ->
+                            FilterChip(selected = facId == fac.id, onClick = { facId = fac.id; validationError = null }, label = { Text(fac.name) })
+                        }
                     }
                 }
-                OutlinedTextField(value = cap, onValueChange = { cap = it }, label = { Text("Cupo máximo") })
+                OutlinedTextField(value = cap, onValueChange = { cap = it }, label = { Text("Cupo máximo (1 - 200)") }, singleLine = true)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Estado del grupo: ${if (isActive) "Activo" else "Inactivo"}", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = isActive, onCheckedChange = { isActive = it })
+                }
                 if (students.isNotEmpty()) {
                     Text("Alumnos asignados (${selectedStudents.size}):", style = MaterialTheme.typography.labelLarge)
                     students.forEach { st ->
@@ -355,12 +460,48 @@ private fun GroupEditorDialog(
                         }
                     }
                 }
+                validationError?.let { err ->
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
             }
         },
         confirmButton = {
-            Button(onClick = {
-                onSave(name, discId, catId, coachUid, selectedCoachName, facId, selectedFacilityName, cap.toLongOrNull() ?: 20L, selectedStudents.toList())
-            }) { Text("Guardar") }
+            Button(
+                enabled = !isSaving,
+                onClick = {
+                    val parsedCap = cap.toLongOrNull()
+                    when {
+                        name.trim().length < 2 -> validationError = "Ingresa un nombre de al menos 2 caracteres."
+                        discId.isBlank() -> validationError = "Selecciona una disciplina."
+                        catId.isBlank() -> validationError = "Selecciona una categoría."
+                        coachUid.isBlank() -> validationError = "Asigna un profesor."
+                        facId.isBlank() -> validationError = "Selecciona una instalación."
+                        parsedCap == null || parsedCap !in 1L..200L -> validationError = "El cupo debe estar entre 1 y 200."
+                        else -> {
+                            isSaving = true
+                            validationError = null
+                            onSave(
+                                name.trim(),
+                                discId,
+                                catId,
+                                coachUid,
+                                selectedCoachName,
+                                facId,
+                                selectedFacilityName,
+                                parsedCap,
+                                selectedStudents.toList(),
+                                if (isActive) "ACTIVE" else "INACTIVE"
+                            ) { ok ->
+                                isSaving = false
+                                if (!ok) {
+                                    validationError = "No se pudo guardar el grupo. Revisa el aviso superior e intenta de nuevo."
+                                }
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("save_group_button")
+            ) { Text(if (isSaving) "Guardando..." else "Guardar") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
     )

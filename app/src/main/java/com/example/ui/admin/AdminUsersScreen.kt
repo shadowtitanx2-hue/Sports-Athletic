@@ -50,6 +50,7 @@ import com.example.security.currentUserReauthProviderMode
 import com.example.security.reauthenticateWithEmailPassword
 import com.example.security.reauthenticateWithGoogle
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.UserCreationQuotaBanner
 import com.example.ui.theme.BasketballOrange
 import com.example.util.ExternalIntentResult
 import com.example.util.MaintenancePolicy
@@ -80,6 +81,7 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
     val lastCreatedInvite by vm.lastCreatedInvite.collectAsStateWithLifecycle()
     val lastResetAccess by vm.lastResetAccess.collectAsStateWithLifecycle()
     val lastConfiguredAdminCode by vm.lastConfiguredAdminCode.collectAsStateWithLifecycle()
+    val quotaSummary by vm.userCreationQuotaSummary.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -118,8 +120,10 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
     val principalAccessCode = remember(adminAccessCodes) {
         adminAccessCodes.firstOrNull { it.email.trim().lowercase() == AuthProfileRepository.SUPER_ADMIN_EMAIL }
     }
-    val canManagePrincipalCode = vm.isSuperAdmin ||
-        (callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && principalAccessCode?.lockedBySuperAdmin != true)
+    val callerIsActiveAdmin = vm.currentUser.parsedStatus == AccountStatus.ACTIVE &&
+        vm.currentUser.parsedRole.isAdminAccess
+    val canManagePrincipalCode = (vm.isSuperAdmin && vm.currentUser.parsedStatus == AccountStatus.ACTIVE) ||
+        (callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && principalAccessCode?.lockedBySuperAdmin != true)
 
     val filteredUsers = remember(users, searchQuery, roleFilter, statusFilter) {
         val q = searchQuery.trim().lowercase()
@@ -181,6 +185,10 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                     copyToClipboard(context, "Bootstrap SUPER_ADMIN", "node backend-functions/bootstrap-super-admin.js")
                 }
             )
+        }
+
+        item {
+            UserCreationQuotaBanner(summary = quotaSummary)
         }
 
         item {
@@ -400,7 +408,7 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                 val canManageUserAdminCode = when {
                     !user.parsedRole.isAdminAccess && !user.isSuperAdminAccount -> false
                     vm.isSuperAdmin -> true
-                    callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.isSuperAdminAccount ->
+                    callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.isSuperAdminAccount ->
                         existingAdminCode?.lockedBySuperAdmin != true
                     else -> user.userId == vm.currentUser.userId
                 }

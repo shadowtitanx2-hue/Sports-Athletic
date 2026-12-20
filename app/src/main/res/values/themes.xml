@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.SportsAthletic" parent="android:Theme.DeviceDefault.NoActionBar" />
+    <style name="Theme.SportsAthletic" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/sport_black</item>
+        <item name="android:colorBackground">@color/sport_black</item>
+        <item name="android:statusBarColor">@color/sport_black</item>
+        <item name="android:navigationBarColor">@color/sport_black</item>
+    </style>
+
+    <style name="Theme.SportsAthletic.Splash" parent="Theme.SportsAthletic">
+        <item name="android:windowBackground">@color/sport_black</item>
+        <item name="android:colorBackground">@color/sport_black</item>
+        <item name="android:statusBarColor">@color/sport_black</item>
+        <item name="android:navigationBarColor">@color/sport_black</item>
+    </style>
 </resources>

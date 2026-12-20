@@ -27,6 +27,12 @@ object LimaTime {
         return formatYmd(cal)
     }
 
+    fun addDaysToDateStr(baseDateStr: String, days: Int): String {
+        val cal = parseYmd(baseDateStr) ?: calendarLima()
+        cal.add(Calendar.DAY_OF_MONTH, days)
+        return formatYmd(cal)
+    }
+
     fun formatYmd(cal: Calendar): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         sdf.timeZone = limaTimeZone

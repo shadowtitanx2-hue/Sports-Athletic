@@ -9,6 +9,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -85,6 +86,8 @@ fun attemptAutoSignIn(
             } else {
                 onUnauthenticated()
             }
+        } catch (_: NoCredentialException) {
+            onUnauthenticated()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -128,18 +131,72 @@ fun registerWithEmailAndPassword(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Registration failed", e)
+            Log.e("Auth", "Registration failed: ${(e as? FirebaseAuthException)?.errorCode ?: e.javaClass.simpleName}")
             val errorCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
             val msg = when {
                 e is FirebaseAuthUserCollisionException ||
                     errorCode == "ERROR_EMAIL_ALREADY_IN_USE" ||
                     e.localizedMessage?.contains("email-already-in-use") == true ||
                     e.localizedMessage?.contains("already in use") == true ->
-                    "Ya existe una cuenta registrada con este correo. Inicia sesión o usa '¿Olvidaste tu contraseña?'."
-                else -> e.localizedMessage ?: "No se pudo registrar la cuenta."
+                    "No se pudo completar el registro con este correo. Si ya tienes cuenta, inicia sesión o usa '¿Olvidaste tu contraseña?'."
+                errorCode == "ERROR_WEAK_PASSWORD" ->
+                    "La contraseña no cumple los requisitos mínimos de seguridad."
+                else -> "No se pudo registrar la cuenta. Verifica tus datos e intenta nuevamente."
             }
             onError(msg)
         }
+    }
+}
+
+enum class AuthSignInErrorKind {
+    INVALID_CREDENTIALS,
+    USER_DISABLED,
+    USER_NOT_FOUND,
+    TOO_MANY_REQUESTS,
+    NETWORK_OR_UNKNOWN
+}
+
+data class AuthSignInFailure(
+    val message: String,
+    val kind: AuthSignInErrorKind
+)
+
+fun mapFirebaseAuthSignInError(errorCode: String?, rawMessage: String?): AuthSignInFailure {
+    val code = errorCode?.trim()?.uppercase().orEmpty()
+    val raw = rawMessage.orEmpty()
+    return when {
+        code == "ERROR_USER_DISABLED" ||
+            raw.contains("USER_DISABLED", ignoreCase = true) ||
+            raw.contains("has been disabled", ignoreCase = true) ->
+            AuthSignInFailure(
+                message = "Esta cuenta ha sido deshabilitada o suspendida por la administración. No puede iniciar sesión.",
+                kind = AuthSignInErrorKind.USER_DISABLED
+            )
+        code == "ERROR_USER_NOT_FOUND" ||
+            raw.contains("USER_NOT_FOUND", ignoreCase = true) ->
+            AuthSignInFailure(
+                message = "No encontramos esta cuenta en Firebase (puede haber sido eliminada). Puedes quitarla de este dispositivo.",
+                kind = AuthSignInErrorKind.USER_NOT_FOUND
+            )
+        code == "ERROR_WRONG_PASSWORD" ||
+            code == "ERROR_INVALID_CREDENTIAL" ||
+            raw.contains("password", ignoreCase = true) ||
+            raw.contains("credential", ignoreCase = true) ||
+            raw.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true) ->
+            AuthSignInFailure(
+                message = "Correo o contraseña incorrectos. Si no recuerdas tu clave, usa '¿Olvidaste tu contraseña?'.",
+                kind = AuthSignInErrorKind.INVALID_CREDENTIALS
+            )
+        code == "ERROR_TOO_MANY_REQUESTS" ->
+            AuthSignInFailure(
+                message = "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.",
+                kind = AuthSignInErrorKind.TOO_MANY_REQUESTS
+            )
+        else ->
+            AuthSignInFailure(
+                message = "No se pudo iniciar sesión. Verifica tu conexión e intenta nuevamente.",
+                kind = AuthSignInErrorKind.NETWORK_OR_UNKNOWN
+            )
     }
 }
 
@@ -149,17 +206,22 @@ fun signInWithEmailAndPasswordClicked(
     accessCode: String = "",
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    onAuthErrorDetail: ((AuthSignInFailure) -> Unit)? = null
 ) {
     val cleanEmail = email.trim().lowercase()
     val cleanPass = pass.trim()
 
     if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
-        onAuthError("Ingresa un correo electrónico válido.")
+        val failure = AuthSignInFailure("Ingresa un correo electrónico válido.", AuthSignInErrorKind.INVALID_CREDENTIALS)
+        onAuthErrorDetail?.invoke(failure)
+        onAuthError(failure.message)
         return
     }
     if (cleanPass.length < 6) {
-        onAuthError("Ingresa tu contraseña (mínimo 6 caracteres).")
+        val failure = AuthSignInFailure("Ingresa tu contraseña (mínimo 6 caracteres).", AuthSignInErrorKind.INVALID_CREDENTIALS)
+        onAuthErrorDetail?.invoke(failure)
+        onAuthError(failure.message)
         return
     }
 
@@ -170,20 +232,11 @@ fun signInWithEmailAndPasswordClicked(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Sign-in failed", e)
             val errCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
-            val errorMessage = when {
-                errCode == "ERROR_USER_NOT_FOUND" ->
-                    "No hay una cuenta registrada con este correo. Cambia a la pestaña 'Registrarse'."
-                errCode == "ERROR_WRONG_PASSWORD" ||
-                    errCode == "ERROR_INVALID_CREDENTIAL" ||
-                    e.localizedMessage?.contains("password", ignoreCase = true) == true ||
-                    e.localizedMessage?.contains("credential", ignoreCase = true) == true ||
-                    e.localizedMessage?.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true) == true ->
-                    "Correo o contraseña incorrectos. Si no recuerdas tu clave, usa '¿Olvidaste tu contraseña?'."
-                else -> e.localizedMessage ?: "No se pudo iniciar sesión."
-            }
-            onAuthError(errorMessage)
+            Log.e("Auth", "Sign-in failed: ${errCode.ifBlank { e.javaClass.simpleName }}")
+            val failure = mapFirebaseAuthSignInError(errCode, e.localizedMessage)
+            onAuthErrorDetail?.invoke(failure)
+            onAuthError(failure.message)
         }
     }
 }
@@ -204,8 +257,8 @@ fun resendVerificationEmail(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Resend verification failed", e)
-            onError(e.localizedMessage ?: "No se pudo reenviar el correo de verificación.")
+            Log.e("Auth", "Resend verification failed: ${(e as? FirebaseAuthException)?.errorCode ?: e.javaClass.simpleName}")
+            onError("No se pudo reenviar el correo de verificación. Intenta nuevamente en unos minutos.")
         }
     }
 }
@@ -233,8 +286,8 @@ fun refreshEmailVerificationStatus(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Refresh verification status failed", e)
-            onError(e.localizedMessage ?: "No se pudo comprobar el estado de verificación.")
+            Log.e("Auth", "Refresh verification status failed: ${(e as? FirebaseAuthException)?.errorCode ?: e.javaClass.simpleName}")
+            onError("No se pudo comprobar el estado de verificación. Verifica tu conexión.")
         }
     }
 }
@@ -257,8 +310,8 @@ fun sendPasswordResetEmailClicked(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Password reset failed", e)
-            onError(e.localizedMessage ?: "No se pudo enviar el correo de recuperación.")
+            Log.e("Auth", "Password reset failed: ${(e as? FirebaseAuthException)?.errorCode ?: e.javaClass.simpleName}")
+            onError("No se pudo enviar el correo de recuperación. Verifica el correo ingresado e intenta nuevamente.")
         }
     }
 }
@@ -379,6 +432,9 @@ fun reauthenticateWithGoogle(
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Reauthentication cancelled: ${e.message}", e)
             onCancelled()
+        } catch (e: NoCredentialException) {
+            Log.w("Auth", "No Google credential available for reauth: ${e.message}", e)
+            onError("No hay cuentas de Google disponibles en este dispositivo para reautenticarte.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

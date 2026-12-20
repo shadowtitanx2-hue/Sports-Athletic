@@ -9,6 +9,8 @@ enum class PortalDestination {
     ADMIN_DASHBOARD,
     TEACHER_PORTAL,
     STUDENT_PORTAL,
+    PARENT_PORTAL,
+    PARENT_PORTAL_DISABLED,
     GUEST_ENROLLMENT_PORTAL,
     BLOCKED_INACTIVE,
     BLOCKED_SUSPENDED
@@ -106,7 +108,8 @@ object AuthSecurityHelpers {
     fun resolveAuthorizedDestination(
         account: UserAccount,
         tokenRoleClaim: String? = null,
-        emailVerified: Boolean = true
+        emailVerified: Boolean = true,
+        parentPortalEnabled: Boolean = false
     ): PortalDestination {
         when (account.parsedStatus) {
             AccountStatus.INACTIVE -> return PortalDestination.BLOCKED_INACTIVE
@@ -120,11 +123,11 @@ object AuthSecurityHelpers {
 
         val cleanEmail = account.email.trim().lowercase()
         val effectiveRole = when {
-            account.isSuperAdminAccount || cleanEmail == "eltails9000@gmail.com" || tokenRoleClaim == UserRole.SUPER_ADMIN.name -> UserRole.SUPER_ADMIN
-            account.parsedRole == UserRole.ADMIN || cleanEmail == "shadowtitanx2@gmail.com" || tokenRoleClaim == UserRole.ADMIN.name -> UserRole.ADMIN
+            account.parsedRole == UserRole.SUPER_ADMIN -> UserRole.SUPER_ADMIN
+            cleanEmail == "eltails9000@gmail.com" && account.role.isBlank() -> UserRole.SUPER_ADMIN
+            account.parsedRole == UserRole.ADMIN ||
+                (cleanEmail == "shadowtitanx2@gmail.com" && account.role.isBlank()) -> UserRole.ADMIN
             account.parsedRole != UserRole.GUEST -> account.parsedRole
-            tokenRoleClaim == UserRole.TEACHER.name -> UserRole.TEACHER
-            tokenRoleClaim == UserRole.STUDENT.name -> UserRole.STUDENT
             else -> UserRole.GUEST
         }
 
@@ -133,6 +136,7 @@ object AuthSecurityHelpers {
             UserRole.ADMIN -> PortalDestination.ADMIN_DASHBOARD
             UserRole.TEACHER -> PortalDestination.TEACHER_PORTAL
             UserRole.STUDENT -> PortalDestination.STUDENT_PORTAL
+            UserRole.PARENT -> if (parentPortalEnabled) PortalDestination.PARENT_PORTAL else PortalDestination.PARENT_PORTAL_DISABLED
             UserRole.GUEST -> PortalDestination.GUEST_ENROLLMENT_PORTAL
         }
     }

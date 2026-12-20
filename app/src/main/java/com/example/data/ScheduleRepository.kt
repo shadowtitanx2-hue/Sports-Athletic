@@ -9,6 +9,7 @@ import com.example.model.ChangeRequestStatus
 import com.example.model.ClassSession
 import com.example.model.Discipline
 import com.example.model.Facility
+import com.example.model.NotificationCategory
 import com.example.model.PublicCatalog
 import com.example.model.ScheduleChangeRequest
 import com.example.model.ScheduleTemplate
@@ -173,31 +174,25 @@ class ScheduleRepository(
         if (isAdmin) col else col.whereEqualTo("status", AccountStatus.ACTIVE.name)
     }
 
-    fun observeGroups(role: UserRole, uid: String): Flow<List<TrainingGroup>> = observeQuery("groups") {
-        val col = db.collection("groups")
-        when {
-            role.isAdminAccess -> col
-            role == UserRole.TEACHER -> col.whereEqualTo("coachUid", uid)
-            else -> col.whereArrayContains("studentUids", uid)
-        }
+    fun observeGroups(role: UserRole, uid: String): Flow<List<TrainingGroup>> = when {
+        role.isAdminAccess -> observeQuery("groups") { db.collection("groups") }
+        role == UserRole.TEACHER -> observeQuery("groups") { db.collection("groups").whereEqualTo("coachUid", uid) }
+        role == UserRole.STUDENT -> observeQuery("groups") { db.collection("groups").whereArrayContains("studentUids", uid) }
+        else -> kotlinx.coroutines.flow.flowOf(emptyList())
     }
 
-    fun observeScheduleTemplates(role: UserRole, uid: String): Flow<List<ScheduleTemplate>> = observeQuery("scheduleTemplates") {
-        val col = db.collection("scheduleTemplates")
-        when {
-            role.isAdminAccess -> col
-            role == UserRole.TEACHER -> col.whereEqualTo("coachUid", uid)
-            else -> col.whereEqualTo("status", "ACTIVE")
-        }
+    fun observeScheduleTemplates(role: UserRole, uid: String): Flow<List<ScheduleTemplate>> = when {
+        role.isAdminAccess -> observeQuery("scheduleTemplates") { db.collection("scheduleTemplates") }
+        role == UserRole.TEACHER -> observeQuery("scheduleTemplates") { db.collection("scheduleTemplates").whereEqualTo("coachUid", uid) }
+        role == UserRole.STUDENT -> observeQuery("scheduleTemplates") { db.collection("scheduleTemplates").whereEqualTo("status", "ACTIVE") }
+        else -> kotlinx.coroutines.flow.flowOf(emptyList())
     }
 
-    fun observeClassSessions(role: UserRole, uid: String): Flow<List<ClassSession>> = observeQuery("classSessions") {
-        val col = db.collection("classSessions")
-        when {
-            role.isAdminAccess -> col
-            role == UserRole.TEACHER -> col.whereEqualTo("coachUid", uid)
-            else -> col.whereArrayContains("participantUids", uid)
-        }
+    fun observeClassSessions(role: UserRole, uid: String): Flow<List<ClassSession>> = when {
+        role.isAdminAccess -> observeQuery("classSessions") { db.collection("classSessions") }
+        role == UserRole.TEACHER -> observeQuery("classSessions") { db.collection("classSessions").whereEqualTo("coachUid", uid) }
+        role == UserRole.STUDENT -> observeQuery("classSessions") { db.collection("classSessions").whereArrayContains("participantUids", uid) }
+        else -> kotlinx.coroutines.flow.flowOf(emptyList())
     }
 
     fun observeScheduleChangeRequests(role: UserRole, uid: String): Flow<List<ScheduleChangeRequest>> =
@@ -382,58 +377,147 @@ class ScheduleRepository(
         facilityName: String,
         capacity: Long,
         studentUids: List<String> = emptyList(),
-        existingId: String = ""
+        existingId: String = "",
+        status: String = AccountStatus.ACTIVE.name,
+        expectedUpdatedAtSeconds: Long? = null
     ): Result<Unit> {
-        if (name.trim().length < 2) return Result.failure(IllegalArgumentException("Nombre del grupo obligatorio."))
+        val cleanName = name.trim()
+        val cleanDiscId = disciplineId.trim()
+        val cleanCatId = categoryId.trim()
+        val cleanCoachUid = coachUid.trim()
+        val cleanFacilityId = facilityId.trim()
+        val normalizedStatus = if (status.trim().uppercase() == "INACTIVE") "INACTIVE" else AccountStatus.ACTIVE.name
+
+        if (cleanName.length < 2) {
+            return Result.failure(IllegalArgumentException("El nombre del grupo debe tener al menos 2 caracteres."))
+        }
+        if (cleanDiscId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Debes seleccionar una disciplina (inicializa el catálogo oficial si está vacío)."))
+        }
+        if (cleanCatId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Debes seleccionar una categoría."))
+        }
+        if (cleanCoachUid.isBlank()) {
+            return Result.failure(IllegalArgumentException("Debes asignar un profesor responsable."))
+        }
+        if (cleanFacilityId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Debes seleccionar una instalación / cancha."))
+        }
+        val safeCapacity = capacity.coerceIn(1L, 200L)
+        val safeStudents = studentUids.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(100)
+
         val id = existingId.ifBlank { newId("grp") }
         return try {
             val uid = requireUid()
-            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
-            val batch = db.batch()
+            val groupRef = db.collection("groups").document(id)
+            val logRef = db.collection("auditLogs").document(newId("log"))
             if (existingId.isBlank()) {
+                val batch = db.batch()
                 batch.set(
-                    db.collection("groups").document(id),
+                    groupRef,
                     mapOf(
-                        "name" to name.trim(),
-                        "disciplineId" to disciplineId,
-                        "categoryId" to categoryId,
-                        "coachUid" to coachUid,
-                        "coachName" to coachName,
-                        "facilityId" to facilityId,
-                        "facilityName" to facilityName,
-                        "capacity" to capacity.coerceIn(1L, 200L),
-                        "studentUids" to studentUids.distinct(),
-                        "status" to AccountStatus.ACTIVE.name,
+                        "name" to cleanName,
+                        "disciplineId" to cleanDiscId,
+                        "categoryId" to cleanCatId,
+                        "coachUid" to cleanCoachUid,
+                        "coachName" to coachName.trim(),
+                        "facilityId" to cleanFacilityId,
+                        "facilityName" to facilityName.trim(),
+                        "capacity" to safeCapacity,
+                        "studentUids" to safeStudents,
+                        "status" to normalizedStatus,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
-            } else {
-                batch.update(
-                    db.collection("groups").document(id),
-                    mapOf(
-                        "name" to name.trim(),
-                        "disciplineId" to disciplineId,
-                        "categoryId" to categoryId,
-                        "coachUid" to coachUid,
-                        "coachName" to coachName,
-                        "facilityId" to facilityId,
-                        "facilityName" to facilityName,
-                        "capacity" to capacity.coerceIn(1L, 200L),
-                        "studentUids" to studentUids.distinct(),
-                        "updatedAt" to FieldValue.serverTimestamp()
+                batch.set(
+                    logRef,
+                    FirestoreRepoHelpers.auditPayload(
+                        auth = auth,
+                        actorUid = uid,
+                        action = "CREATE_GROUP",
+                        entityType = "groups",
+                        entityId = id,
+                        newSummary = "Grupo $cleanName ($normalizedStatus) · Coach: ${coachName.trim()}"
                     )
                 )
+                batch.commit().await()
+            } else {
+                db.runTransaction { tx ->
+                    val snap = tx.get(groupRef)
+                    if (!snap.exists()) throw IllegalStateException("El grupo ya no existe.")
+                    val actualSeconds = snap.getTimestamp("updatedAt")?.seconds
+                    if (com.example.util.SyncAndConflictPolicy.hasTimestampConflict(expectedUpdatedAtSeconds, actualSeconds)) {
+                        throw com.example.util.OptimisticConflictException(
+                            "El grupo fue modificado por otro administrador. Recarga los datos antes de guardar."
+                        )
+                    }
+                    val prevName = snap.getString("name").orEmpty()
+                    val prevStatus = snap.getString("status").orEmpty()
+                    val prevCoach = snap.getString("coachName").orEmpty()
+                    tx.update(
+                        groupRef,
+                        mapOf(
+                            "name" to cleanName,
+                            "disciplineId" to cleanDiscId,
+                            "categoryId" to cleanCatId,
+                            "coachUid" to cleanCoachUid,
+                            "coachName" to coachName.trim(),
+                            "facilityId" to cleanFacilityId,
+                            "facilityName" to facilityName.trim(),
+                            "capacity" to safeCapacity,
+                            "studentUids" to safeStudents,
+                            "status" to normalizedStatus,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.set(
+                        logRef,
+                        FirestoreRepoHelpers.auditPayload(
+                            auth = auth,
+                            actorUid = uid,
+                            action = "UPDATE_GROUP",
+                            entityType = "groups",
+                            entityId = id,
+                            previousSummary = "$prevName · $prevStatus · $prevCoach",
+                            newSummary = "Grupo $cleanName ($normalizedStatus) · Coach: ${coachName.trim()}"
+                        )
+                    )
+                }.await()
             }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "groups/$id")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setGroupStatus(groupId: String, groupName: String, active: Boolean): Result<Unit> {
+        val cleanId = groupId.trim()
+        if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("ID de grupo inválido."))
+        val newStatus = if (active) AccountStatus.ACTIVE.name else "INACTIVE"
+        return try {
+            val uid = requireUid()
+            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
+            val batch = db.batch()
+            batch.update(
+                db.collection("groups").document(cleanId),
+                mapOf(
+                    "status" to newStatus,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
             batch.set(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
                     "actorUid" to uid,
                     "actorEmail" to actorEmail,
-                    "action" to if (existingId.isBlank()) "CREATE_GROUP" else "UPDATE_GROUP",
+                    "action" to "SET_GROUP_STATUS",
                     "entityType" to "groups",
-                    "entityId" to id,
-                    "newSummary" to "Grupo ${name.trim()} · Coach: $coachName",
+                    "entityId" to cleanId,
+                    "newSummary" to "Grupo ${groupName.trim()} -> $newStatus",
                     "outcome" to "SUCCESS",
                     "createdAt" to FieldValue.serverTimestamp()
                 )
@@ -443,7 +527,7 @@ class ScheduleRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "groups/$id")
+            handleFirestoreError(e, OperationType.UPDATE, "groups/$cleanId")
             Result.failure(e)
         }
     }
@@ -544,7 +628,8 @@ class ScheduleRepository(
     suspend fun saveClassSession(
         session: ClassSession,
         existingSessions: List<ClassSession>,
-        overrideWithJustification: String? = null
+        overrideWithJustification: String? = null,
+        expectedUpdatedAtSeconds: Long? = null
     ): Result<String> {
         val conflicts = ScheduleConflictDetector.findSessionConflicts(
             sessionDate = session.sessionDate,
@@ -562,11 +647,11 @@ class ScheduleRepository(
         val id = session.id.ifBlank { newId("sess") }
         return try {
             val uid = requireUid()
-            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
             val notes = listOf(session.notes, overrideWithJustification?.let { "Autorizado: $it" })
                 .filter { !it.isNullOrBlank() }
                 .joinToString(" | ")
-            val batch = db.batch()
+            val sessRef = db.collection("classSessions").document(id)
+            val logRef = db.collection("auditLogs").document(newId("log"))
             if (session.id.isBlank()) {
                 val payload = mutableMapOf<String, Any>(
                     "sessionDate" to session.sessionDate,
@@ -587,41 +672,95 @@ class ScheduleRepository(
                 if (session.templateId.isNotBlank()) payload["templateId"] = session.templateId
                 if (session.disciplineId.isNotBlank()) payload["disciplineId"] = session.disciplineId
                 if (session.categoryId.isNotBlank()) payload["categoryId"] = session.categoryId
-                batch.set(db.collection("classSessions").document(id), payload)
-            } else {
-                batch.update(
-                    db.collection("classSessions").document(id),
-                    mapOf(
-                        "sessionDate" to session.sessionDate,
-                        "startMinutes" to session.startMinutes,
-                        "endMinutes" to session.endMinutes,
-                        "groupId" to session.groupId,
-                        "groupName" to session.groupName,
-                        "coachUid" to session.coachUid,
-                        "coachName" to session.coachName,
-                        "facilityId" to session.facilityId,
-                        "facilityName" to session.facilityName,
-                        "participantUids" to session.participantUids.distinct(),
-                        "status" to session.status,
-                        "notes" to notes,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                val batch = db.batch()
+                batch.set(sessRef, payload)
+                batch.set(
+                    logRef,
+                    FirestoreRepoHelpers.auditPayload(
+                        auth = auth,
+                        actorUid = uid,
+                        action = "CREATE_SESSION",
+                        entityType = "classSessions",
+                        entityId = id,
+                        newSummary = "${session.groupName} (${session.sessionDate})"
                     )
                 )
+                batch.commit().await()
+            } else {
+                val excRef = db.collection("scheduleExceptions").document(newId("exc"))
+                db.runTransaction { tx ->
+                    val snap = tx.get(sessRef)
+                    if (!snap.exists()) throw IllegalStateException("La sesión ya no existe.")
+                    val actualSeconds = snap.getTimestamp("updatedAt")?.seconds
+                    if (com.example.util.SyncAndConflictPolicy.hasTimestampConflict(expectedUpdatedAtSeconds, actualSeconds)) {
+                        throw com.example.util.OptimisticConflictException(
+                            "La sesión fue actualizada por otro usuario. Recarga el calendario antes de guardar."
+                        )
+                    }
+                    val oldDate = snap.getString("sessionDate").orEmpty()
+                    val oldStart = (snap.getLong("startMinutes") ?: 0L).toInt()
+                    val oldEnd = (snap.getLong("endMinutes") ?: 0L).toInt()
+                    val oldFacilityId = snap.getString("facilityId").orEmpty()
+                    val oldFacilityName = snap.getString("facilityName").orEmpty()
+                    val oldStatus = snap.getString("status").orEmpty()
+                    val oldRange = LimaTime.formatRange12h(oldStart, oldEnd)
+                    val dateOrTimeChanged = oldDate != session.sessionDate ||
+                        oldStart.toLong() != session.startMinutes ||
+                        oldEnd.toLong() != session.endMinutes
+                    val facilityChanged = oldFacilityId != session.facilityId
+
+                    tx.update(
+                        sessRef,
+                        mapOf(
+                            "sessionDate" to session.sessionDate,
+                            "startMinutes" to session.startMinutes,
+                            "endMinutes" to session.endMinutes,
+                            "groupId" to session.groupId,
+                            "groupName" to session.groupName,
+                            "coachUid" to session.coachUid,
+                            "coachName" to session.coachName,
+                            "facilityId" to session.facilityId,
+                            "facilityName" to session.facilityName,
+                            "participantUids" to session.participantUids.distinct(),
+                            "status" to session.status,
+                            "notes" to notes,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    if (dateOrTimeChanged || facilityChanged) {
+                        val excType = if (dateOrTimeChanged) "RESCHEDULED" else "RELOCATED"
+                        val excReason = (overrideWithJustification?.trim().orEmpty().ifBlank { notes.trim() })
+                            .takeIf { it.length >= 2 }
+                            ?.take(300)
+                            ?: "Actualización administrativa de sesión"
+                        val newRange = LimaTime.formatRange12h(session.startMinutes.toInt(), session.endMinutes.toInt())
+                        val excPayload = mutableMapOf<String, Any>(
+                            "sessionId" to id,
+                            "affectedDate" to oldDate.ifBlank { session.sessionDate },
+                            "exceptionType" to excType,
+                            "reason" to excReason,
+                            "additionalInfo" to "Anterior: $oldDate $oldRange ($oldFacilityName) -> Nuevo: ${session.sessionDate} $newRange (${session.facilityName})".take(400),
+                            "createdByUid" to uid,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                        val tplId = snap.getString("templateId").orEmpty().ifBlank { session.templateId }
+                        if (tplId.isNotBlank()) excPayload["templateId"] = tplId
+                        tx.set(excRef, excPayload)
+                    }
+                    tx.set(
+                        logRef,
+                        FirestoreRepoHelpers.auditPayload(
+                            auth = auth,
+                            actorUid = uid,
+                            action = "UPDATE_SESSION",
+                            entityType = "classSessions",
+                            entityId = id,
+                            previousSummary = "$oldDate $oldRange $oldFacilityName $oldStatus",
+                            newSummary = "${session.groupName} (${session.sessionDate})"
+                        )
+                    )
+                }.await()
             }
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                mapOf(
-                    "actorUid" to uid,
-                    "actorEmail" to actorEmail,
-                    "action" to if (session.id.isBlank()) "CREATE_SESSION" else "UPDATE_SESSION",
-                    "entityType" to "classSessions",
-                    "entityId" to id,
-                    "newSummary" to "${session.groupName} (${session.sessionDate})",
-                    "outcome" to "SUCCESS",
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
             Result.success(id)
         } catch (e: CancellationException) {
             throw e
@@ -643,10 +782,8 @@ class ScheduleRepository(
     ): Result<Int> {
         return try {
             val uid = requireUid()
-            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
             val groupById = groups.associateBy { it.id }
-            val batch = db.batch()
-            var createdCount = 0
+            val pending = mutableListOf<Pair<String, Map<String, Any>>>()
             for (offset in 0 until daysAhead) {
                 val dateStr = LimaTime.dateStrOffset(offset)
                 val dayIso = LimaTime.dayOfWeekIso(dateStr)
@@ -655,49 +792,53 @@ class ScheduleRepository(
                         it.templateId == tpl.id && it.sessionDate == dateStr
                     }
                     if (!alreadyExists) {
-                        val sessionId = "sess_${tpl.id}_$dateStr"
+                        val sessionId = FirestoreRepoHelpers.safeDocId("sess", tpl.id, dateStr)
                         val participants = groupById[tpl.groupId]?.studentUids ?: emptyList()
-                        batch.set(
-                            db.collection("classSessions").document(sessionId),
-                            mapOf(
-                                "templateId" to tpl.id,
-                                "sessionDate" to dateStr,
-                                "startMinutes" to tpl.startMinutes,
-                                "endMinutes" to tpl.endMinutes,
-                                "groupId" to tpl.groupId,
-                                "groupName" to tpl.groupName,
-                                "disciplineId" to tpl.disciplineId,
-                                "categoryId" to tpl.categoryId,
-                                "coachUid" to tpl.coachUid,
-                                "coachName" to tpl.coachName,
-                                "facilityId" to tpl.facilityId,
-                                "facilityName" to tpl.facilityName,
-                                "participantUids" to participants,
-                                "status" to SessionStatus.SCHEDULED.name,
-                                "notes" to tpl.adminNotes,
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
+                        pending += sessionId to mapOf(
+                            "templateId" to tpl.id,
+                            "sessionDate" to dateStr,
+                            "startMinutes" to tpl.startMinutes,
+                            "endMinutes" to tpl.endMinutes,
+                            "groupId" to tpl.groupId,
+                            "groupName" to tpl.groupName,
+                            "disciplineId" to tpl.disciplineId,
+                            "categoryId" to tpl.categoryId,
+                            "coachUid" to tpl.coachUid,
+                            "coachName" to tpl.coachName,
+                            "facilityId" to tpl.facilityId,
+                            "facilityName" to tpl.facilityName,
+                            "participantUids" to participants,
+                            "status" to SessionStatus.SCHEDULED.name,
+                            "notes" to tpl.adminNotes,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        createdCount++
                     }
                 }
             }
+            val createdCount = pending.size
             if (createdCount > 0) {
-                batch.set(
-                    db.collection("auditLogs").document(newId("log")),
-                    mapOf(
-                        "actorUid" to uid,
-                        "actorEmail" to actorEmail,
-                        "action" to "GENERATE_SESSIONS_BATCH",
-                        "entityType" to "classSessions",
-                        "entityId" to "batch_${LimaTime.todayDateStr()}",
-                        "newSummary" to "Generadas $createdCount sesiones programadas para los próximos $daysAhead días",
-                        "outcome" to "SUCCESS",
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                batch.commit().await()
+                val chunks = pending.chunked(450)
+                chunks.forEachIndexed { idx, chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { (sessionId, payload) ->
+                        batch.set(db.collection("classSessions").document(sessionId), payload)
+                    }
+                    if (idx == chunks.lastIndex) {
+                        batch.set(
+                            db.collection("auditLogs").document(newId("log")),
+                            FirestoreRepoHelpers.auditPayload(
+                                auth = auth,
+                                actorUid = uid,
+                                action = "GENERATE_SESSIONS_BATCH",
+                                entityType = "classSessions",
+                                entityId = "batch_${LimaTime.todayDateStr()}",
+                                newSummary = "Generadas $createdCount sesiones programadas para los próximos $daysAhead días"
+                            )
+                        )
+                    }
+                    batch.commit().await()
+                }
             }
             Result.success(createdCount)
         } catch (e: CancellationException) {
@@ -827,6 +968,34 @@ class ScheduleRepository(
                 )
             }
 
+            // Emit deduplicated in-app userNotifications while keeping batch safely below 500 writes
+            val primarySession = sessions.first()
+            val notifBudget = (460 - sessions.size * 2 - targetUidsList.size - 4).coerceAtLeast(0)
+            targetUidsList.take(notifBudget).forEach { targetUid ->
+                val dedupeKey = com.example.util.InstitutionalAutomationEngine.buildDedupeKey(
+                    com.example.util.InstitutionalEventType.TRAINING_CANCELLED,
+                    primarySession.id,
+                    targetUid
+                )
+                batch.set(
+                    db.collection("userNotifications").document(dedupeKey),
+                    mapOf(
+                        "recipientUid" to targetUid,
+                        "title" to title.take(160),
+                        "message" to "Se canceló únicamente la sesión de $groupNames ($datesLabel). Los demás días no cambian. Motivo: ${reason.trim()}.".take(1000),
+                        "category" to NotificationCategory.SCHEDULE_CHANGE.name,
+                        "isRead" to false,
+                        "relatedEntityType" to "classSessions",
+                        "relatedEntityId" to primarySession.id,
+                        "eventDateLabel" to primarySession.sessionDate.take(40),
+                        "dedupeKey" to dedupeKey,
+                        "targetTab" to "agenda",
+                        "deepLinkEntityId" to primarySession.id,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+
             batch.set(
                 db.collection("auditLogs").document(newId("log")),
                 mapOf(
@@ -888,46 +1057,308 @@ class ScheduleRepository(
         }
     }
 
-    suspend fun reviewScheduleChangeRequest(request: ScheduleChangeRequest, approve: Boolean): Result<Unit> {
+    suspend fun updateSessionStatus(
+        session: ClassSession,
+        newStatus: SessionStatus,
+        notes: String = session.notes,
+        cancelReason: String = session.cancelReason
+    ): Result<Unit> {
+        if (session.id.isBlank()) return Result.failure(IllegalArgumentException("Sesión inválida."))
+        if (newStatus == SessionStatus.CANCELLED && cancelReason.trim().length < 2) {
+            return Result.failure(IllegalArgumentException("Indica un motivo para cancelar la sesión."))
+        }
         return try {
-            val adminUid = requireUid()
-            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
-            val batch = db.batch()
-            batch.update(
-                db.collection("scheduleChangeRequests").document(request.id),
-                mapOf(
-                    "status" to if (approve) ChangeRequestStatus.APPROVED.name else ChangeRequestStatus.REJECTED.name,
-                    "reviewedByUid" to adminUid,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
+            val actorUid = requireUid()
+            val payload = mutableMapOf<String, Any>(
+                "status" to newStatus.name,
+                "notes" to notes.trim().take(500),
+                "updatedAt" to FieldValue.serverTimestamp()
             )
-            if (approve) {
-                batch.update(
-                    db.collection("classSessions").document(request.sessionId),
-                    mapOf(
-                        "sessionDate" to request.proposedDate,
-                        "startMinutes" to request.proposedStartMinutes,
-                        "endMinutes" to request.proposedEndMinutes,
-                        "status" to SessionStatus.MODIFIED.name,
-                        "notes" to "Cambio aprobado: ${request.reason}",
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
+            if (newStatus == SessionStatus.CANCELLED) {
+                payload["cancelReason"] = cancelReason.trim().take(300)
             }
+            val batch = db.batch()
+            batch.update(db.collection("classSessions").document(session.id), payload)
             batch.set(
                 db.collection("auditLogs").document(newId("log")),
-                mapOf(
-                    "actorUid" to adminUid,
-                    "actorEmail" to actorEmail,
-                    "action" to if (approve) "APPROVE_SCHEDULE_CHANGE" else "REJECT_SCHEDULE_CHANGE",
-                    "entityType" to "scheduleChangeRequests",
-                    "entityId" to request.id,
-                    "newSummary" to "Solicitud de ${request.requestedByName} para ${request.proposedDate}: ${if (approve) "APROBADA" else "RECHAZADA"}",
-                    "outcome" to "SUCCESS",
-                    "createdAt" to FieldValue.serverTimestamp()
+                FirestoreRepoHelpers.auditPayload(
+                    auth = auth,
+                    actorUid = actorUid,
+                    action = "UPDATE_SESSION_STATUS_${newStatus.name}",
+                    entityType = "classSessions",
+                    entityId = session.id,
+                    previousSummary = session.status,
+                    newSummary = "${session.groupName} (${session.sessionDate}) → ${newStatus.spanishLabel}"
                 )
             )
             batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "classSessions/${session.id}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Reschedules a session without deleting the historical record:
+     * 1) Marks the original session as MODIFIED with traceability note.
+     * 2) Creates a new SCHEDULED session referencing the original session ID inside notes
+     *    (keeping Firestore `hasOnly` schema keys compatible) and records a ScheduleException.
+     * 3) Dispatches deduplicated `userNotifications` to affected coach and participants.
+     */
+    suspend fun rescheduleSessionPreservingHistory(
+        original: ClassSession,
+        newDate: String,
+        newStartMinutes: Int,
+        newEndMinutes: Int,
+        reason: String
+    ): Result<String> {
+        if (original.id.isBlank()) return Result.failure(IllegalArgumentException("Sesión original inválida."))
+        if (newDate.trim().length != 10) return Result.failure(IllegalArgumentException("Fecha inválida (usa YYYY-MM-DD)."))
+        if (newStartMinutes !in 0 until 1440 || newEndMinutes !in (newStartMinutes + 1)..1440) {
+            return Result.failure(IllegalArgumentException("Horario inválido."))
+        }
+        if (reason.trim().length < 3) return Result.failure(IllegalArgumentException("Indica el motivo de reprogramación."))
+        return try {
+            val adminUid = requireUid()
+            val newSessionId = newId("sess")
+            val cleanDate = newDate.trim()
+            val cleanReason = reason.trim().take(280)
+            val originalNote = "Reprogramada hacia $cleanDate (ref: $newSessionId). Motivo: $cleanReason".take(500)
+            val newNote = "Reprogramada desde ${original.sessionDate} (orig: ${original.id}). $cleanReason".take(500)
+            val originalRef = db.collection("classSessions").document(original.id)
+            val newRef = db.collection("classSessions").document(newSessionId)
+            val excRef = db.collection("scheduleExceptions").document(newId("exc"))
+            val logRef = db.collection("auditLogs").document(newId("log"))
+
+            db.runTransaction { tx ->
+                val origSnap = tx.get(originalRef)
+                if (!origSnap.exists()) throw IllegalStateException("La sesión original ya no existe.")
+                val currentStatus = origSnap.getString("status").orEmpty()
+                if (currentStatus == SessionStatus.CANCELLED.name || currentStatus == SessionStatus.MODIFIED.name) {
+                    throw com.example.util.OptimisticConflictException(
+                        "La sesión ya fue ${if (currentStatus == SessionStatus.CANCELLED.name) "cancelada" else "reprogramada"} previamente."
+                    )
+                }
+
+                tx.update(
+                    originalRef,
+                    mapOf(
+                        "status" to SessionStatus.MODIFIED.name,
+                        "notes" to originalNote,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                val newPayload = mutableMapOf<String, Any>(
+                    "sessionDate" to cleanDate,
+                    "startMinutes" to newStartMinutes.toLong(),
+                    "endMinutes" to newEndMinutes.toLong(),
+                    "groupId" to original.groupId,
+                    "groupName" to original.groupName,
+                    "disciplineId" to original.disciplineId,
+                    "categoryId" to original.categoryId,
+                    "coachUid" to original.coachUid,
+                    "coachName" to original.coachName,
+                    "facilityId" to original.facilityId,
+                    "facilityName" to original.facilityName,
+                    "participantUids" to original.participantUids.take(100),
+                    "status" to SessionStatus.SCHEDULED.name,
+                    "notes" to newNote,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (original.templateId.isNotBlank()) newPayload["templateId"] = original.templateId
+                tx.set(newRef, newPayload)
+
+                val excPayload = mutableMapOf<String, Any>(
+                    "sessionId" to original.id,
+                    "affectedDate" to original.sessionDate,
+                    "exceptionType" to "RESCHEDULED",
+                    "reason" to cleanReason,
+                    "additionalInfo" to "Nueva sesión: $newSessionId · Fecha: $cleanDate · Horario: ${LimaTime.formatRange12h(newStartMinutes, newEndMinutes)}",
+                    "createdByUid" to adminUid,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                if (original.templateId.isNotBlank()) excPayload["templateId"] = original.templateId
+                tx.set(excRef, excPayload)
+
+                val recipients = buildSet {
+                    if (original.coachUid.isNotBlank()) add(original.coachUid)
+                    addAll(original.participantUids)
+                }.take(100)
+                recipients.forEach { recipientUid ->
+                    val dedupeKey = FirestoreRepoHelpers.safeDocId("resched", original.id, newSessionId, recipientUid)
+                    tx.set(
+                        db.collection("userNotifications").document(dedupeKey),
+                        mapOf(
+                            "recipientUid" to recipientUid,
+                            "title" to "Sesión reprogramada: ${original.groupName}".take(160),
+                            "message" to "La sesión del ${original.sessionDate} pasó al $cleanDate (${LimaTime.formatRange12h(newStartMinutes, newEndMinutes)}). Motivo: $cleanReason".take(1000),
+                            "category" to NotificationCategory.SCHEDULE_CHANGE.name,
+                            "isRead" to false,
+                            "relatedEntityType" to "classSessions",
+                            "relatedEntityId" to newSessionId,
+                            "eventDateLabel" to cleanDate,
+                            "dedupeKey" to dedupeKey,
+                            "targetTab" to "agenda",
+                            "deepLinkEntityId" to newSessionId,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+
+                tx.set(
+                    logRef,
+                    FirestoreRepoHelpers.auditPayload(
+                        auth = auth,
+                        actorUid = adminUid,
+                        action = "RESCHEDULE_SESSION",
+                        entityType = "classSessions",
+                        entityId = original.id,
+                        previousSummary = "${original.sessionDate} (${currentStatus.ifBlank { original.status }})",
+                        newSummary = "Reprogramada ${original.groupName}: ${original.sessionDate} → $cleanDate (nueva $newSessionId)"
+                    )
+                )
+            }.await()
+            Result.success(newSessionId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "classSessions/${original.id}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun reviewScheduleChangeRequest(request: ScheduleChangeRequest, approve: Boolean): Result<Unit> {
+        return try {
+            val adminUid = requireUid()
+            val reqRef = db.collection("scheduleChangeRequests").document(request.id)
+            val sessRef = if (approve) db.collection("classSessions").document(request.sessionId) else null
+            val excRef = if (approve) db.collection("scheduleExceptions").document(newId("exc")) else null
+            val logRef = db.collection("auditLogs").document(newId("log"))
+
+            db.runTransaction { tx ->
+                val reqSnap = tx.get(reqRef)
+                if (!reqSnap.exists()) throw IllegalStateException("La solicitud de cambio ya no existe.")
+                val currentReqStatus = reqSnap.getString("status").orEmpty()
+                if (currentReqStatus != ChangeRequestStatus.PENDING.name) {
+                    throw com.example.util.OptimisticConflictException(
+                        "Esta solicitud ya fue revisada ($currentReqStatus)."
+                    )
+                }
+                val sessSnap = sessRef?.let { tx.get(it) }
+                if (approve && (sessSnap == null || !sessSnap.exists())) {
+                    throw IllegalStateException("La sesión asociada a la solicitud ya no existe.")
+                }
+
+                tx.update(
+                    reqRef,
+                    mapOf(
+                        "status" to if (approve) ChangeRequestStatus.APPROVED.name else ChangeRequestStatus.REJECTED.name,
+                        "reviewedByUid" to adminUid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (approve && sessRef != null && sessSnap != null) {
+                    val existingParticipants = (sessSnap.get("participantUids") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        .orEmpty()
+                    val coachUid = sessSnap.getString("coachUid").orEmpty()
+                    val groupName = sessSnap.getString("groupName").orEmpty().ifBlank { "Grupo" }
+                    val oldDate = sessSnap.getString("sessionDate").orEmpty()
+                    val oldRange = LimaTime.formatRange12h(
+                        (sessSnap.getLong("startMinutes") ?: 0L).toInt(),
+                        (sessSnap.getLong("endMinutes") ?: 0L).toInt()
+                    )
+                    val timeRange = LimaTime.formatRange12h(
+                        request.proposedStartMinutes.toInt(),
+                        request.proposedEndMinutes.toInt()
+                    )
+                    tx.update(
+                        sessRef,
+                        mapOf(
+                            "sessionDate" to request.proposedDate,
+                            "startMinutes" to request.proposedStartMinutes,
+                            "endMinutes" to request.proposedEndMinutes,
+                            "status" to SessionStatus.MODIFIED.name,
+                            "notes" to "Cambio aprobado: ${request.reason}".take(500),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    if (excRef != null) {
+                        val excPayload = mutableMapOf<String, Any>(
+                            "sessionId" to request.sessionId,
+                            "affectedDate" to oldDate.ifBlank { request.proposedDate },
+                            "exceptionType" to "RESCHEDULED",
+                            "reason" to request.reason.trim().ifBlank { "Solicitud de cambio aprobada" }.take(300),
+                            "additionalInfo" to "Anterior: $oldDate $oldRange -> Nuevo: ${request.proposedDate} $timeRange".take(400),
+                            "createdByUid" to adminUid,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                        val tplId = sessSnap.getString("templateId").orEmpty()
+                        if (tplId.isNotBlank()) excPayload["templateId"] = tplId
+                        tx.set(excRef, excPayload)
+                    }
+                    val recipients = buildSet {
+                        if (coachUid.isNotBlank()) add(coachUid)
+                        if (request.requestedByUid.isNotBlank()) add(request.requestedByUid)
+                        addAll(existingParticipants)
+                    }.take(100)
+                    recipients.forEach { recipientUid ->
+                        val dedupeKey = FirestoreRepoHelpers.safeDocId("chgreq", request.id, recipientUid)
+                        tx.set(
+                            db.collection("userNotifications").document(dedupeKey),
+                            mapOf(
+                                "recipientUid" to recipientUid,
+                                "title" to "Cambio de horario aprobado: $groupName".take(160),
+                                "message" to "Nueva fecha: ${request.proposedDate} ($timeRange). Motivo: ${request.reason}".take(1000),
+                                "category" to NotificationCategory.SCHEDULE_CHANGE.name,
+                                "isRead" to false,
+                                "relatedEntityType" to "classSessions",
+                                "relatedEntityId" to request.sessionId,
+                                "eventDateLabel" to request.proposedDate.take(40),
+                                "dedupeKey" to dedupeKey,
+                                "targetTab" to "agenda",
+                                "deepLinkEntityId" to request.sessionId,
+                                "createdAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                } else if (request.requestedByUid.isNotBlank()) {
+                    val dedupeKey = FirestoreRepoHelpers.safeDocId("chgreq_rej", request.id, request.requestedByUid)
+                    tx.set(
+                        db.collection("userNotifications").document(dedupeKey),
+                        mapOf(
+                            "recipientUid" to request.requestedByUid,
+                            "title" to "Solicitud de cambio rechazada",
+                            "message" to "La solicitud para ${request.proposedDate} no fue aprobada por administración.",
+                            "category" to NotificationCategory.SCHEDULE_CHANGE.name,
+                            "isRead" to false,
+                            "relatedEntityType" to "scheduleChangeRequests",
+                            "relatedEntityId" to request.id,
+                            "eventDateLabel" to request.proposedDate.take(40),
+                            "dedupeKey" to dedupeKey,
+                            "targetTab" to "agenda",
+                            "deepLinkEntityId" to request.sessionId,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                tx.set(
+                    logRef,
+                    FirestoreRepoHelpers.auditPayload(
+                        auth = auth,
+                        actorUid = adminUid,
+                        action = if (approve) "APPROVE_SCHEDULE_CHANGE" else "REJECT_SCHEDULE_CHANGE",
+                        entityType = "scheduleChangeRequests",
+                        entityId = request.id,
+                        previousSummary = currentReqStatus,
+                        newSummary = "Solicitud de ${request.requestedByName} para ${request.proposedDate}: ${if (approve) "APROBADA" else "RECHAZADA"}"
+                    )
+                )
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1017,6 +1448,7 @@ class ScheduleRepository(
                 existingAppSnap.getTimestamp("maintenanceUpdatedAt")?.let { ts ->
                     mergedSettings["maintenanceUpdatedAt"] = ts
                 }
+                FirestoreRepoHelpers.preserveAppSettingsExtras(existingAppSnap, mergedSettings)
                 transaction.set(appSettingsRef, mergedSettings)
 
                 if (!existingWebSnap.exists()) {

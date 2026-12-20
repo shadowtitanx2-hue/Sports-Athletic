@@ -65,19 +65,30 @@ import com.example.model.EnrollmentRequest
 import com.example.model.PublicCatalog
 import com.example.model.UiState
 import com.example.model.UserAccount
+import androidx.compose.foundation.BorderStroke
+import com.example.ui.components.CinematicBackdropIntensity
+import com.example.ui.components.CinematicBackground
+import com.example.ui.components.CinematicCrestBadge
+import com.example.ui.components.CinematicDivider
+import com.example.ui.components.DashboardEntranceMotion
 import com.example.ui.components.LoadingSection
-import com.example.ui.components.OfficialCrestBadge
 import com.example.ui.components.StatusBadge
-import com.example.ui.theme.BasketballOrange
 import com.example.ui.theme.GoldAccent
-import com.example.ui.theme.NavyDeep
-import com.example.ui.theme.NavyPrimary
+import com.example.ui.theme.SportOutline
 import com.example.ui.theme.StatusCancelledBg
 import com.example.ui.theme.StatusCancelledFg
 import com.example.ui.theme.StatusInProgressBg
 import com.example.ui.theme.StatusInProgressFg
 import com.example.ui.theme.StatusScheduledBg
 import com.example.ui.theme.StatusScheduledFg
+import com.example.ui.theme.WelcomeAbyss
+import com.example.ui.theme.WelcomeBorderSoft
+import com.example.ui.theme.WelcomeElectricCyan
+import com.example.ui.theme.WelcomeElectricViolet
+import com.example.ui.theme.WelcomeElectricVioletBright
+import com.example.ui.theme.WelcomeIndigoDeep
+import com.example.ui.theme.WelcomeSurfaceDark
+import com.example.ui.theme.WelcomeTextSecondary
 import com.example.util.ExternalIntentHelper
 import com.example.viewmodel.AcademySessionViewModel
 
@@ -109,32 +120,38 @@ fun GuestPortalScreen(
     var notes by remember { mutableStateOf("") }
     var guestWhatsappError by remember { mutableStateOf<String?>(null) }
 
+    CinematicBackground(intensity = CinematicBackdropIntensity.SUBTLE) {
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = NavyPrimary, titleContentColor = Color.White),
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OfficialCrestBadge(sizeDp = 34)
-                        Column {
-                            Text("Portal de Invitado / Inscripción", style = MaterialTheme.typography.titleLarge, color = GoldAccent)
-                            Text(user.email, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f))
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = WelcomeAbyss.copy(alpha = 0.92f), titleContentColor = Color.White),
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CinematicCrestBadge(sizeDp = 36, glowEnabled = false)
+                            Column {
+                                Text("Portal de Invitado / Inscripción", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                                Text(user.email, style = MaterialTheme.typography.labelSmall, color = WelcomeElectricCyan)
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = onOpenPublicSite, modifier = Modifier.testTag("guest_public_button")) {
+                            Icon(Icons.Default.SportsBasketball, contentDescription = "Sitio público", tint = Color.White)
+                        }
+                        IconButton(onClick = onSignOut, modifier = Modifier.testTag("guest_signout_button")) {
+                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Cerrar sesión", tint = GoldAccent)
                         }
                     }
-                },
-                actions = {
-                    IconButton(onClick = onOpenPublicSite, modifier = Modifier.testTag("guest_public_button")) {
-                        Icon(Icons.Default.SportsBasketball, contentDescription = "Sitio público", tint = Color.White)
-                    }
-                    IconButton(onClick = onSignOut, modifier = Modifier.testTag("guest_signout_button")) {
-                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Cerrar sesión", tint = GoldAccent)
-                    }
-                }
-            )
+                )
+                CinematicDivider()
+            }
         }
     ) { innerPadding ->
+        DashboardEntranceMotion(index = 0, modifier = Modifier.fillMaxSize().padding(innerPadding)) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -242,7 +259,7 @@ fun GuestPortalScreen(
                                 )
                             },
                             modifier = Modifier.fillMaxWidth().height(50.dp).testTag("submit_enrollment_button"),
-                            colors = ButtonDefaults.buttonColors(containerColor = BasketballOrange, contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White)
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
@@ -307,6 +324,8 @@ fun GuestPortalScreen(
                 }
             }
         }
+        }
+    }
     }
 }
 
@@ -317,22 +336,26 @@ private fun InviteClaimCard(
     inviteMessage: String?,
     onClaim: () -> Unit
 ) {
-    Card(colors = CardDefaults.cardColors(containerColor = NavyPrimary)) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = WelcomeIndigoDeep.copy(alpha = 0.92f)),
+        border = BorderStroke(1.dp, WelcomeElectricVioletBright.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(16.dp)
+    ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Key, contentDescription = null, tint = GoldAccent)
+                Icon(Icons.Default.Key, contentDescription = null, tint = WelcomeElectricCyan)
                 Spacer(Modifier.width(8.dp))
                 Text("Activar Código de Invitación", style = MaterialTheme.typography.titleLarge, color = Color.White)
             }
             Text(
                 "Si la administración te asignó un rol de Profesor o Alumno, pega aquí tu código seguro (mínimo 20 caracteres).",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.88f)
+                color = WelcomeTextSecondary
             )
             OutlinedTextField(
                 value = inviteCode,
                 onValueChange = onInviteCodeChange,
-                label = { Text("Código institucional", color = GoldAccent) },
+                label = { Text("Código institucional", color = WelcomeElectricCyan) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("claim_invite_code_input")
             )
@@ -341,7 +364,8 @@ private fun InviteClaimCard(
             }
             Button(
                 onClick = onClaim,
-                colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = NavyDeep),
+                colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth().height(48.dp).testTag("claim_invite_button")
             ) {
                 Text("Validar y Activar Acceso", fontWeight = FontWeight.Bold)
@@ -373,20 +397,28 @@ fun InactiveAccountScreen(
     onSignOut: () -> Unit
 ) {
     val isSuspended = user.parsedStatus == AccountStatus.SUSPENDED
+    CinematicBackground(intensity = CinematicBackdropIntensity.SUBTLE) {
     Box(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
-        Card(modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()) {
+        Card(
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, SportOutline),
+            colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.94f))
+        ) {
             Column(
                 modifier = Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(Icons.Default.Block, contentDescription = null, tint = StatusCancelledFg, modifier = Modifier.size(48.dp))
+                CinematicCrestBadge(sizeDp = 52, glowEnabled = false)
+                Icon(Icons.Default.Block, contentDescription = null, tint = StatusCancelledFg, modifier = Modifier.size(44.dp))
                 Text(
                     text = if (isSuspended) "Cuenta Suspendida" else "Cuenta Desactivada",
-                    style = MaterialTheme.typography.headlineMedium
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Color.White
                 )
                 Text(
                     text = if (isSuspended) {
@@ -394,7 +426,8 @@ fun InactiveAccountScreen(
                     } else {
                         "Tu cuenta (${user.email}) está marcada como INACTIVA por administración. Comunícate al ${PublicCatalog.WHATSAPP_NUMBER_DISPLAY} para más información."
                     },
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = WelcomeTextSecondary
                 )
                 if (user.suspendedReason.isNotBlank()) {
                     Surface(color = StatusCancelledBg, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -408,12 +441,14 @@ fun InactiveAccountScreen(
                 }
                 Button(
                     onClick = onSignOut,
+                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("inactive_signout_button")
                 ) {
-                    Text("Cerrar Sesión")
+                    Text("Cerrar Sesión", fontWeight = FontWeight.Bold)
                 }
             }
         }
+    }
     }
 }
 
@@ -442,7 +477,7 @@ fun FirstAccessSetupModal(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Key, contentDescription = null, tint = BasketballOrange)
+                    Icon(Icons.Default.Key, contentDescription = null, tint = WelcomeElectricCyan)
                     Text("Activación de Primer Acceso", style = MaterialTheme.typography.titleLarge)
                 }
                 Text(
@@ -494,7 +529,7 @@ fun FirstAccessSetupModal(
                         )
                     },
                     enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("complete_first_access_button")
                 ) {
                     Text(if (busy) "Activando..." else "Completar Activación")
@@ -521,6 +556,7 @@ fun EmailVerificationPendingScreen(
     onResendVerification: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    CinematicBackground(intensity = CinematicBackdropIntensity.SUBTLE) {
     Box(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         contentAlignment = Alignment.Center
@@ -528,19 +564,20 @@ fun EmailVerificationPendingScreen(
         Card(
             modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            border = BorderStroke(1.dp, WelcomeElectricVioletBright.copy(alpha = 0.45f)),
+            colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.94f))
         ) {
             Column(
                 modifier = Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                OfficialCrestBadge(sizeDp = 52)
+                CinematicCrestBadge(sizeDp = 56, glowEnabled = true)
                 Icon(
                     imageVector = Icons.Default.MarkEmailRead,
                     contentDescription = null,
-                    tint = BasketballOrange,
-                    modifier = Modifier.size(44.dp)
+                    tint = WelcomeElectricCyan,
+                    modifier = Modifier.size(40.dp)
                 )
                 Text(
                     text = "Verifica tu correo electrónico",
@@ -583,7 +620,7 @@ fun EmailVerificationPendingScreen(
                 Button(
                     onClick = onCheckVerified,
                     enabled = !busy,
-                    colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
+                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("verify_email_refresh_button")
                 ) {
                     Text(if (busy) "Comprobando..." else "Ya verifiqué mi correo · Continuar", fontWeight = FontWeight.Bold)
@@ -606,5 +643,6 @@ fun EmailVerificationPendingScreen(
                 }
             }
         }
+    }
     }
 }

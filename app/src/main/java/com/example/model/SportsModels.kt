@@ -11,6 +11,7 @@ enum class UserRole {
     ADMIN,
     TEACHER,
     STUDENT,
+    PARENT,
     GUEST;
 
     val isAdminAccess: Boolean get() = this == SUPER_ADMIN || this == ADMIN
@@ -22,8 +23,16 @@ enum class UserRole {
             ADMIN -> "ADMIN"
             TEACHER -> "PROFESOR"
             STUDENT -> "ALUMNO"
+            PARENT -> "APODERADO"
             GUEST -> "INVITADO"
         }
+
+    companion object {
+        fun fromRaw(raw: String?): UserRole {
+            val clean = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.name == clean } ?: GUEST
+        }
+    }
 }
 
 enum class AccountStatus {
@@ -39,10 +48,16 @@ enum class AccountStatus {
         }
 }
 
-enum class SessionStatus { SCHEDULED, IN_PROGRESS, FINISHED, MODIFIED, CANCELLED }
+enum class SessionStatus(val spanishLabel: String) {
+    SCHEDULED("Programada"),
+    IN_PROGRESS("En curso"),
+    FINISHED("Completada"),
+    MODIFIED("Reprogramada"),
+    CANCELLED("Cancelada")
+}
 enum class AttendanceStatus { PRESENT, ABSENT, LATE, EXCUSED }
 enum class AnnouncementPriority { INFO, IMPORTANT, URGENT, MANDATORY }
-enum class TargetAudience { ALL, STUDENTS, TEACHERS, GROUP }
+enum class TargetAudience { ALL, STUDENTS, TEACHERS, GROUP, CATEGORY, DISCIPLINE }
 enum class DeliveryStatus { PENDING, DELIVERED, OPENED, CONFIRMED, FAILED }
 enum class EnrollmentStatus { NEW, IN_REVIEW, APPROVED, REJECTED, WAITLIST }
 enum class ChangeRequestStatus { PENDING, APPROVED, REJECTED }
@@ -110,7 +125,24 @@ data class MemberInvite(
     val status: String = "PENDING",
     val claimedByUid: String = "",
     val createdByUid: String = "",
+    val linkedStudentUid: String = "",
+    val linkedStudentName: String = "",
     val expiresAt: Timestamp? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class UserCreationQuota(
+    @DocumentId val id: String = "",
+    val creatorUid: String = "",
+    val creatorRole: String = UserRole.GUEST.name,
+    val maximumUsers: Int = 3,
+    val currentUsers: Int = 0,
+    val remainingUsers: Int = 3,
+    val lastInviteId: String = "",
+    val lastOperation: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -170,6 +202,8 @@ data class Discipline(
     val name: String = "",
     val description: String = "",
     val publicInfo: String = "",
+    val imageUrl: String = "",
+    val configNotes: String = "",
     val status: String = AccountStatus.ACTIVE.name,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -193,10 +227,12 @@ data class Category(
 data class TrainingGroup(
     @DocumentId val id: String = "",
     val name: String = "",
+    val description: String = "",
     val disciplineId: String = "",
     val categoryId: String = "",
     val coachUid: String = "",
     val coachName: String = "",
+    val additionalCoachUids: List<String> = emptyList(),
     val facilityId: String = "",
     val facilityName: String = "",
     val capacity: Long = 20L,
@@ -261,6 +297,7 @@ data class ClassSession(
     val status: String = SessionStatus.SCHEDULED.name,
     val cancelReason: String = "",
     val notes: String = "",
+    val originalSessionId: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -299,6 +336,8 @@ data class AttendanceRecord(
     val sportObservation: String = "",
     val recordedByUid: String = "",
     val correctionReason: String = "",
+    val checkInSource: String = "MANUAL",
+    val qrTokenId: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -318,9 +357,15 @@ data class Announcement(
     val requiresAck: Boolean = false,
     val targetAudience: String = TargetAudience.ALL.name,
     val targetGroupId: String = "",
+    val targetDisciplineId: String = "",
+    val targetCategoryId: String = "",
     val targetUids: List<String> = emptyList(),
     val affectedDate: String = "",
     val affectedGroupsLabel: String = "",
+    val sendPushNotification: Boolean = false,
+    val publishStatus: String = "PUBLISHED",
+    val scheduledAtIso: String = "",
+    val expiresAtIso: String = "",
     val version: Long = 1L,
     val active: Boolean = true,
     val createdByUid: String = "",
@@ -329,6 +374,36 @@ data class Announcement(
 ) {
     val parsedPriority: AnnouncementPriority get() = safeEnum(priority, AnnouncementPriority.INFO)
     val parsedAudience: TargetAudience get() = safeEnum(targetAudience, TargetAudience.ALL)
+    val inferredCategory: AnnouncementCategoryType get() = AnnouncementCategoryType.infer(title, body, reason)
+}
+
+enum class AnnouncementCategoryType(val labelEs: String) {
+    GENERAL("Anuncio general"),
+    SCHEDULE_CHANGE("Cambio de horario"),
+    CANCELLATION("Cancelación"),
+    RESCHEDULE("Reprogramación"),
+    LOCATION_CHANGE("Cambio de sede"),
+    PAYMENT_REMINDER("Recordatorio de pago"),
+    TOURNAMENT_NOTICE("Aviso de torneo"),
+    CALL_UP("Convocatoria"),
+    IMPORTANT_INFO("Información importante");
+
+    companion object {
+        fun infer(title: String, body: String, reason: String = ""): AnnouncementCategoryType {
+            val haystack = "$title $body $reason".lowercase()
+            return when {
+                "cancel" in haystack || "suspend" in haystack -> CANCELLATION
+                "reprogram" in haystack -> RESCHEDULE
+                "horario" in haystack -> SCHEDULE_CHANGE
+                "cancha" in haystack || "sede" in haystack || "coliseo" in haystack || "ubicación" in haystack -> LOCATION_CHANGE
+                "pago" in haystack || "mensualidad" in haystack || "cuota" in haystack || "venc" in haystack -> PAYMENT_REMINDER
+                "convoc" in haystack || "alineaci" in haystack -> CALL_UP
+                "torneo" in haystack || "partido" in haystack || "campeonato" in haystack -> TOURNAMENT_NOTICE
+                "importante" in haystack || "urgente" in haystack -> IMPORTANT_INFO
+                else -> GENERAL
+            }
+        }
+    }
 }
 
 @Keep
@@ -465,6 +540,22 @@ data class AcademySettings(
     val whatsappNumber: String = "",
     val whatsappInitialMessage: String = "Hola, quisiera obtener información sobre las inscripciones de SPORTS ATHLETIC LAMBAYEQUE.",
     val officialContactInfo: String = "",
+    val defaultMonthlyFeePen: Double = 70.0,
+    val defaultFeeDueDay: Long = 10L,
+    val sportsTopsVisibleToStudents: Boolean = true,
+    val sportsTopsVisibleToTeachers: Boolean = true,
+    val izipayEnabled: Boolean = false,
+    val izipayEnvironment: String = "PRODUCTION",
+    val izipayMerchantId: String = "",
+    val izipayPublicKey: String = "",
+    val izipayEndpoint: String = "https://api.micuentaweb.pe/api-payment/V4/Charge/CreatePayment",
+    val feeRemindersEnabled: Boolean = true,
+    val reminderDaysBeforeDue: Long = 3L,
+    val overdueRemindersEnabled: Boolean = true,
+    val announcementPushDefaultEnabled: Boolean = true,
+    val parentPortalEnabled: Boolean = false,
+    val parentConsentVersion: String = "2026.1",
+    val parentConsentSummary: String = "Acceso de solo lectura exclusivamente a la información deportiva y de mensualidades del menor expresamente vinculado y verificado por administración.",
     val updatedByUid: String = "",
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

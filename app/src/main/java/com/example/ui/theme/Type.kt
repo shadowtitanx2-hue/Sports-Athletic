@@ -36,6 +36,13 @@ val SportsTypography = Typography(
         lineHeight = 36.sp,
         letterSpacing = 0.4.sp
     ),
+    displaySmall = TextStyle(
+        fontFamily = BarlowCondensedFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 28.sp,
+        lineHeight = 32.sp,
+        letterSpacing = 0.35.sp
+    ),
     headlineLarge = TextStyle(
         fontFamily = BarlowCondensedFontFamily,
         fontWeight = FontWeight.Bold,
@@ -49,6 +56,13 @@ val SportsTypography = Typography(
         fontSize = 22.sp,
         lineHeight = 26.sp
     ),
+    headlineSmall = TextStyle(
+        fontFamily = BarlowCondensedFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 20.sp,
+        lineHeight = 24.sp,
+        letterSpacing = 0.2.sp
+    ),
     titleLarge = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.Bold,
@@ -60,6 +74,13 @@ val SportsTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
         lineHeight = 20.sp
+    ),
+    titleSmall = TextStyle(
+        fontFamily = PlusJakartaSansFontFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.5.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.1.sp
     ),
     bodyLarge = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
@@ -73,12 +94,26 @@ val SportsTypography = Typography(
         fontSize = 13.5.sp,
         lineHeight = 19.sp
     ),
+    bodySmall = TextStyle(
+        fontFamily = PlusJakartaSansFontFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        letterSpacing = 0.1.sp
+    ),
     labelLarge = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 13.sp,
         lineHeight = 18.sp,
         letterSpacing = 0.2.sp
+    ),
+    labelMedium = TextStyle(
+        fontFamily = PlusJakartaSansFontFamily,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.25.sp
     ),
     labelSmall = TextStyle(
         fontFamily = PlusJakartaSansFontFamily,
@@ -88,3 +123,9 @@ val SportsTypography = Typography(
         letterSpacing = 0.3.sp
     )
 )
+
+/** Shared tabular-numeral modifier style for scores, KPIs, timers, and counters. */
+val TabularNumericStyle = TextStyle(
+    fontFeatureSettings = "tnum"
+)
+

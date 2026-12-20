@@ -2,20 +2,41 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AdminAccessCodeLookupResult
 import com.example.data.AuthProfileRepository
 import com.example.data.LocalPreferencesStore
 import com.example.model.AccountStatus
 import com.example.model.UiState
 import com.example.model.UserAccount
 import com.example.model.UserRole
+import com.example.security.ActiveSessionGuard
+import com.example.security.ActiveSessionSnapshot
+import com.example.security.AuthSecurityHelpers
+import com.example.security.AuthSessionUiState
 import com.example.security.CryptoAccessGenerator
+import com.example.security.GuestRestrictedReason
+import com.example.security.MAX_SAVED_ACCOUNTS
+import com.example.security.RootNavigationPolicy
+import com.example.security.RootNavigationState
+import com.example.security.SavedAccountRecord
+import com.example.security.SavedAccountsCodec
+import com.example.security.SessionAction
+import com.example.security.SessionAuthDecision
+import com.example.security.SessionProfileLoadState
+import com.example.security.isAuthorizedSuperAdminSession
+import com.example.security.mapFirebaseAuthSignInError
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
@@ -43,6 +64,46 @@ class AuthGateViewModel(
         initialValue = true
     )
 
+    private val savedAccountsRaw: StateFlow<List<SavedAccountRecord>?> = prefsStore.savedAccounts
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = null
+        )
+
+    val savedAccountsLoaded: StateFlow<Boolean> = savedAccountsRaw
+        .map { it != null }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false
+        )
+
+    val savedAccounts: StateFlow<List<SavedAccountRecord>> = savedAccountsRaw
+        .map { it.orEmpty() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList()
+        )
+
+    val hasSeenCinematicIntro: StateFlow<Boolean?> = prefsStore.hasSeenCinematicIntro.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000L),
+        initialValue = null
+    )
+
+    var hasCompletedIntroInSession: Boolean = false
+        private set
+
+    fun markIntroCompletedInSession() {
+        if (hasCompletedIntroInSession) return
+        hasCompletedIntroInSession = true
+        viewModelScope.launch {
+            prefsStore.markCinematicIntroSeen()
+        }
+    }
+
     private val _profileState = MutableStateFlow<UiState<UserAccount>?>(null)
     val profileState: StateFlow<UiState<UserAccount>?> = _profileState.asStateFlow()
 
@@ -55,8 +116,115 @@ class AuthGateViewModel(
     private val _pendingAdminCodeChallenge = MutableStateFlow<AdminCodeChallenge?>(null)
     val pendingAdminCodeChallenge: StateFlow<AdminCodeChallenge?> = _pendingAdminCodeChallenge.asStateFlow()
 
+    private val _navigationState = MutableStateFlow(RootNavigationState())
+    val navigationState: StateFlow<RootNavigationState> = _navigationState.asStateFlow()
+
+    private val _isSessionTransitioning = MutableStateFlow(false)
+    val isSessionTransitioning: StateFlow<Boolean> = _isSessionTransitioning.asStateFlow()
+
     private var pendingSignInAccessCode: String? = null
     private var pendingChallengeUser: FirebaseUser? = null
+    private var shouldRememberNextLogin: Boolean = true
+    private var hydrateJob: Job? = null
+
+    fun setShouldRememberNextLogin(remember: Boolean) {
+        shouldRememberNextLogin = remember
+    }
+
+    fun openLogin(fromPublicSite: Boolean = false) {
+        shouldRememberNextLogin = rememberEmailEnabled.value
+        _navigationState.update { RootNavigationPolicy.openLogin(it, fromPublicSite) }
+    }
+
+    fun openInviteRegistration(fromPublicSite: Boolean = false) {
+        shouldRememberNextLogin = rememberEmailEnabled.value
+        _navigationState.update { RootNavigationPolicy.openInviteRegistration(it, fromPublicSite) }
+    }
+
+    fun switchAuthMode(isRegisterInvite: Boolean) {
+        _navigationState.update { RootNavigationPolicy.switchAuthMode(it, isRegisterInvite) }
+    }
+
+    fun continueAsGuest() {
+        _navigationState.update { RootNavigationPolicy.continueAsGuest(it) }
+    }
+
+    fun requestRestrictedSectionAsGuest(reason: GuestRestrictedReason) {
+        _navigationState.update { RootNavigationPolicy.requestRestrictedSectionAsGuest(it, reason) }
+    }
+
+    fun dismissGuestAuthPrompt() {
+        _navigationState.update { RootNavigationPolicy.dismissGuestAuthPrompt(it) }
+    }
+
+    fun navigateBackFromAuth(isSignedIn: Boolean) {
+        _navigationState.update { RootNavigationPolicy.navigateBackFromAuth(it, isSignedIn) }
+    }
+
+    fun openPublicSiteWhileSignedIn() {
+        _navigationState.update { RootNavigationPolicy.openPublicSiteWhileSignedIn(it) }
+    }
+
+    fun returnToPrivatePortal(highlightEnrollment: Boolean = false) {
+        _navigationState.update { RootNavigationPolicy.returnToPrivatePortalWhileSignedIn(it, highlightEnrollment) }
+    }
+
+    fun openAddAccount() {
+        shouldRememberNextLogin = true
+        _navigationState.update { RootNavigationPolicy.openAddAccount(it) }
+    }
+
+    fun openUseOtherAccount() {
+        shouldRememberNextLogin = false
+        _navigationState.update { RootNavigationPolicy.openUseOtherAccount(it) }
+    }
+
+    fun openAccountSelector() {
+        _navigationState.update { RootNavigationPolicy.openAccountSelector(it) }
+    }
+
+    fun dismissAccountSelector() {
+        _navigationState.update { RootNavigationPolicy.dismissAccountSelector(it) }
+    }
+
+    fun openWelcomeFromAccountSelector() {
+        _navigationState.update { RootNavigationPolicy.openWelcomeFromAccountSelector(it) }
+    }
+
+    fun openAddAccountFromSelector() {
+        shouldRememberNextLogin = true
+        _navigationState.update { RootNavigationPolicy.openAddAccountFromSelector(it) }
+    }
+
+    fun openUseOtherAccountFromSelector() {
+        shouldRememberNextLogin = false
+        _navigationState.update { RootNavigationPolicy.openUseOtherAccountFromSelector(it) }
+    }
+
+    fun onSessionAuthenticated() {
+        _navigationState.update { RootNavigationPolicy.onSessionAuthenticated(it) }
+    }
+
+    fun prepareForSignOut() {
+        _navigationState.update { RootNavigationPolicy.prepareForSignOut(it) }
+    }
+
+    fun beginAccountSwitch() {
+        _isSessionTransitioning.value = true
+        clearProfile()
+        com.example.security.AuthAuditTracer.clearSessionContext()
+    }
+
+    fun endAccountSwitch() {
+        _isSessionTransitioning.value = false
+    }
+
+    fun onSignedOut() {
+        shouldRememberNextLogin = true
+        _isSessionTransitioning.value = false
+        clearProfile()
+        _navigationState.value = RootNavigationPolicy.onSignedOut()
+    }
 
     fun setPendingSignInAccessCode(rawCode: String?) {
         pendingSignInAccessCode = rawCode?.trim()?.takeIf { it.isNotBlank() }
@@ -68,31 +236,241 @@ class AuthGateViewModel(
         }
     }
 
-    fun hydrateProfile(firebaseUser: FirebaseUser) {
+    fun buildActiveSessionSnapshot(
+        firebaseUser: FirebaseUser?,
+        databaseId: String = ""
+    ): ActiveSessionSnapshot {
+        val state = _profileState.value
+        val loadState = when (state) {
+            null -> SessionProfileLoadState.IDLE
+            is UiState.Loading -> SessionProfileLoadState.LOADING
+            is UiState.Error -> SessionProfileLoadState.ERROR
+            is UiState.Success -> SessionProfileLoadState.LOADED
+        }
+        val loaded = (state as? UiState.Success)?.data
+        return ActiveSessionSnapshot(
+            authUid = firebaseUser?.uid,
+            authEmail = firebaseUser?.email,
+            emailVerified = firebaseUser?.isEmailVerified == true,
+            isSessionTransitioning = _isSessionTransitioning.value,
+            profileLoadState = loadState,
+            loadedAccount = loaded,
+            databaseId = databaseId
+        )
+    }
+
+    fun authorizeActiveSession(
+        firebaseUser: FirebaseUser?,
+        action: SessionAction,
+        databaseId: String = ""
+    ): SessionAuthDecision = ActiveSessionGuard.authorize(
+        snapshot = buildActiveSessionSnapshot(firebaseUser, databaseId),
+        action = action
+    )
+
+    fun isCurrentSessionAuthorizedSuperAdmin(firebaseUser: FirebaseUser?): Boolean {
+        if (firebaseUser == null || _isSessionTransitioning.value) return false
+        val loaded = (_profileState.value as? UiState.Success)?.data ?: return false
+        if (loaded.userId.trim() != firebaseUser.uid.trim()) return false
+        return isAuthorizedSuperAdminSession(
+            isSignedIn = true,
+            email = firebaseUser.email,
+            emailVerified = firebaseUser.isEmailVerified,
+            status = loaded.parsedStatus,
+            role = loaded.parsedRole
+        )
+    }
+
+    fun canAddAnotherAccount(
+        candidateEmail: String? = null,
+        candidateUid: String? = null,
+        isSuperAdminActive: Boolean = false
+    ): Boolean = SavedAccountsCodec.canAddAccount(
+        existing = savedAccounts.value,
+        candidateEmail = candidateEmail,
+        maxAccounts = MAX_SAVED_ACCOUNTS,
+        candidateUid = candidateUid,
+        isSuperAdminActive = isSuperAdminActive
+    )
+
+    fun removeSavedAccount(uidOrEmail: String, isSuperAdminActive: Boolean = false) {
         viewModelScope.launch {
-            val email = firebaseUser.email?.trim()?.lowercase().orEmpty()
-            val isSuperAdminPrincipal = email == AuthProfileRepository.SUPER_ADMIN_EMAIL
-            if (!firebaseUser.isEmailVerified && !isSuperAdminPrincipal) {
-                _profileState.value = UiState.Error("Debes verificar tu correo electrónico antes de continuar.")
-                return@launch
+            prefsStore.removeSavedAccount(uidOrEmail, isSuperAdminActive)
+        }
+    }
+
+    fun clearAllSavedAccounts() {
+        viewModelScope.launch {
+            prefsStore.clearAllSavedAccounts()
+        }
+    }
+
+    fun clearTemporarySessionData() {
+        viewModelScope.launch {
+            prefsStore.clearTemporarySessionData()
+        }
+    }
+
+    fun syncLiveAccountMetadata(
+        account: UserAccount,
+        photoUrl: String? = null,
+        activeFirebaseUser: FirebaseUser? = null
+    ) {
+        if (activeFirebaseUser != null && account.userId.trim() != activeFirebaseUser.uid.trim()) {
+            return
+        }
+        val currentState = _profileState.value
+        if (currentState is UiState.Success && currentState.data.userId == account.userId) {
+            val prev = currentState.data
+            if (prev.role != account.role ||
+                prev.status != account.status ||
+                prev.email != account.email ||
+                prev.nombres != account.nombres ||
+                prev.apellidos != account.apellidos
+            ) {
+                _profileState.value = UiState.Success(account)
             }
+        }
+        if (account.parsedStatus != AccountStatus.ACTIVE || account.email.isBlank() || account.userId.isBlank()) {
+            return
+        }
+        viewModelScope.launch {
+            val currentSaved = prefsStore.savedAccounts.first()
+            val cleanUid = account.userId.trim()
+            val cleanEmail = account.email.trim().lowercase()
+            val existing = currentSaved.firstOrNull {
+                it.uid.trim() == cleanUid || it.normalizedEmail == cleanEmail
+            } ?: return@launch
+            val resolvedPhoto = SavedAccountsCodec.sanitizePhotoUrl(photoUrl).ifBlank { existing.photoUrl }
+            val updated = existing.copy(
+                uid = cleanUid,
+                email = cleanEmail,
+                displayName = account.fullName.trim(),
+                role = account.role.trim().uppercase().ifBlank { existing.role },
+                photoUrl = resolvedPhoto
+            )
+            if (updated != existing) {
+                val isSuper = activeFirebaseUser != null && isAuthorizedSuperAdminSession(
+                    isSignedIn = true,
+                    email = activeFirebaseUser.email,
+                    emailVerified = activeFirebaseUser.isEmailVerified,
+                    status = account.parsedStatus,
+                    role = account.parsedRole
+                )
+                prefsStore.updateSavedAccountIfPresent(updated, isSuperAdminActive = isSuper)
+            }
+        }
+    }
+
+    fun resolveSessionUiState(firebaseUser: FirebaseUser?): AuthSessionUiState {
+        if (firebaseUser == null) return AuthSessionUiState.SignedOut
+        if (_isSessionTransitioning.value) return AuthSessionUiState.Loading
+        return when (val st = _profileState.value) {
+            null, is UiState.Loading -> AuthSessionUiState.Loading
+            is UiState.Error -> AuthSessionUiState.SignedOut
+            is UiState.Success -> {
+                if (st.data.userId.trim() != firebaseUser.uid.trim()) {
+                    AuthSessionUiState.Loading
+                } else {
+                    AuthSessionUiState.Authenticated(
+                        activeAccount = st.data,
+                        savedAccounts = savedAccounts.value
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun persistActiveSavedAccount(firebaseUser: FirebaseUser?, account: UserAccount) {
+        if (account.parsedStatus != AccountStatus.ACTIVE || account.email.isBlank() || account.userId.isBlank()) {
+            shouldRememberNextLogin = true
+            return
+        }
+        val providerId = firebaseUser?.providerData
+            ?.firstOrNull { it.providerId == "google.com" }
+            ?.providerId ?: "password"
+        val record = SavedAccountRecord(
+            uid = account.userId,
+            email = account.email,
+            displayName = account.fullName,
+            role = account.role,
+            providerId = providerId,
+            lastActiveEpochMs = System.currentTimeMillis(),
+            photoUrl = SavedAccountsCodec.sanitizePhotoUrl(firebaseUser?.photoUrl?.toString().orEmpty())
+        )
+        val currentSaved = prefsStore.savedAccounts.first()
+        val alreadySaved = SavedAccountsCodec.containsAccount(
+            currentSaved,
+            candidateUid = record.uid,
+            candidateEmail = record.email
+        )
+        val isSuperAdminActive = isAuthorizedSuperAdminSession(
+            isSignedIn = firebaseUser != null,
+            email = firebaseUser?.email ?: account.email,
+            emailVerified = firebaseUser?.isEmailVerified == true,
+            status = account.parsedStatus,
+            role = account.parsedRole
+        )
+        if (alreadySaved) {
+            val existing = currentSaved.firstOrNull {
+                it.uid.trim() == record.uid.trim() || it.normalizedEmail == record.normalizedEmail
+            }
+            val merged = if (record.photoUrl.isBlank() && existing != null) {
+                record.copy(photoUrl = existing.photoUrl)
+            } else {
+                record
+            }
+            prefsStore.updateSavedAccountIfPresent(merged, isSuperAdminActive)
+        } else if (shouldRememberNextLogin) {
+            prefsStore.upsertSavedAccount(record, isSuperAdminActive)
+        }
+        shouldRememberNextLogin = true
+    }
+
+    fun hydrateProfile(firebaseUser: FirebaseUser) {
+        hydrateJob?.cancel()
+        hydrateJob = viewModelScope.launch {
             _profileState.value = UiState.Loading
             _pendingAdminCodeChallenge.value = null
             pendingChallengeUser = null
             try {
-                if (rememberEmailEnabled.value && !firebaseUser.email.isNullOrBlank()) {
+                try {
+                    firebaseUser.reload().await()
+                } catch (reloadErr: CancellationException) {
+                    throw reloadErr
+                } catch (reloadErr: Exception) {
+                    val code = (reloadErr as? FirebaseAuthException)?.errorCode.orEmpty()
+                    if (code == "ERROR_USER_DISABLED" || code == "ERROR_USER_NOT_FOUND" || code == "ERROR_USER_TOKEN_EXPIRED") {
+                        if (code == "ERROR_USER_NOT_FOUND") {
+                            prefsStore.removeSavedAccount(firebaseUser.uid)
+                        }
+                        val mapped = mapFirebaseAuthSignInError(code, reloadErr.localizedMessage)
+                        _profileState.value = UiState.Error(mapped.message)
+                        return@launch
+                    }
+                }
+                if (!firebaseUser.isEmailVerified) {
+                    _profileState.value = UiState.Error("Debes verificar tu correo electrónico antes de continuar.")
+                    return@launch
+                }
+                if (shouldRememberNextLogin && rememberEmailEnabled.value && !firebaseUser.email.isNullOrBlank()) {
                     prefsStore.setRememberedEmail(firebaseUser.email.orEmpty(), true)
                 }
                 val claimRole = try {
-                    firebaseUser.getIdToken(false).await().claims["role"] as? String
+                    firebaseUser.getIdToken(true).await().claims["role"] as? String
                 } catch (_: Exception) {
-                    null
+                    try {
+                        firebaseUser.getIdToken(false).await().claims["role"] as? String
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
                 _tokenRoleClaim.value = claimRole
 
-                val enteredCode = pendingSignInAccessCode
-                pendingSignInAccessCode = null
                 val email = firebaseUser.email?.trim()?.lowercase().orEmpty()
+                val storedCode = if (email.isNotBlank()) prefsStore.getPendingInviteCodeForEmail(email) else null
+                val enteredCode = pendingSignInAccessCode?.takeIf { it.isNotBlank() } ?: storedCode
+                pendingSignInAccessCode = null
                 val existingAccount = authRepo.fetchExistingUserProfile(firebaseUser.uid)
 
                 if (existingAccount != null && existingAccount.parsedStatus != AccountStatus.ACTIVE) {
@@ -100,17 +478,42 @@ class AuthGateViewModel(
                     return@launch
                 }
 
-                val isAdminCandidate =
-                    existingAccount?.parsedRole?.isAdminAccess == true ||
-                        existingAccount?.isSuperAdminAccount == true ||
-                        claimRole == UserRole.ADMIN.name ||
+                val isAdminCandidate = if (existingAccount != null) {
+                    existingAccount.parsedRole.isAdminAccess ||
+                        existingAccount.isSuperAdminAccount ||
+                        email == AuthProfileRepository.SUPER_ADMIN_EMAIL ||
+                        (existingAccount.role.isBlank() && email == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+                } else {
+                    claimRole == UserRole.ADMIN.name ||
                         claimRole == UserRole.SUPER_ADMIN.name ||
                         email == AuthProfileRepository.SUPER_ADMIN_EMAIL ||
                         email == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL
+                }
 
                 var verifiedCodeId: String? = null
                 if (isAdminCandidate) {
-                    val configuredCode = authRepo.fetchAdminAccessCodeForCurrentUser(email)
+                    val configuredCode = when (val lookup = authRepo.fetchAdminAccessCodeForCurrentUser(email)) {
+                        is AdminAccessCodeLookupResult.Found -> lookup.code
+                        AdminAccessCodeLookupResult.NotConfigured -> null
+                        AdminAccessCodeLookupResult.NetworkError -> {
+                            _profileState.value = UiState.Error(
+                                "No pudimos verificar tu código de acceso administrativo por un problema de conexión. Intenta nuevamente."
+                            )
+                            return@launch
+                        }
+                        AdminAccessCodeLookupResult.PermissionDenied -> {
+                            _profileState.value = UiState.Error(
+                                "No fue posible validar el acceso administrativo con los permisos actuales. Cierra sesión e intenta de nuevo o contacta al administrador principal."
+                            )
+                            return@launch
+                        }
+                        AdminAccessCodeLookupResult.UnknownError -> {
+                            _profileState.value = UiState.Error(
+                                "No se pudo confirmar la verificación de acceso administrativo en este momento. Intenta nuevamente más tarde."
+                            )
+                            return@launch
+                        }
+                    }
                     if (configuredCode != null && (configuredCode.requireOnLogin || !enteredCode.isNullOrBlank())) {
                         val matchesEntered = !enteredCode.isNullOrBlank() &&
                             CryptoAccessGenerator.sha256Hex(enteredCode) == configuredCode.codeHash
@@ -169,7 +572,12 @@ class AuthGateViewModel(
                     )
                 }
 
+                if (account.parsedRole != UserRole.GUEST) {
+                    prefsStore.clearPendingInviteCode()
+                }
+
                 _profileState.value = UiState.Success(account)
+                persistActiveSavedAccount(firebaseUser, account)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -192,6 +600,7 @@ class AuthGateViewModel(
             val targetUser = pendingChallengeUser
             _pendingAdminCodeChallenge.value = null
             pendingChallengeUser = null
+            pendingSignInAccessCode = null
             viewModelScope.launch {
                 if (targetUser != null) {
                     _profileState.value = UiState.Loading
@@ -207,6 +616,7 @@ class AuthGateViewModel(
                         summary = "Acceso administrativo verificado para ${challenge.email}"
                     )
                     _profileState.value = UiState.Success(account)
+                    persistActiveSavedAccount(targetUser, account)
                 }
             }
         } else {
@@ -225,22 +635,95 @@ class AuthGateViewModel(
         }
     }
 
+    fun registerWithInvite(
+        rawCode: String,
+        email: String,
+        password: String,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val cleanCode = rawCode.trim()
+        val cleanEmail = email.trim().lowercase()
+        if (cleanCode.length < 8) {
+            onError("Ingresa el código de invitación provisto (mínimo 8 caracteres).")
+            return
+        }
+        val emailErr = AuthSecurityHelpers.validateRequiredEmail(cleanEmail)
+        if (emailErr != null) {
+            onError(emailErr)
+            return
+        }
+        if (password.trim().length < 6) {
+            onError("La contraseña debe tener al menos 6 caracteres.")
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val result = authRepo.registerWithInvite(cleanCode, cleanEmail, password.trim())
+                result.fold(
+                    onSuccess = { userAccount ->
+                        if (userAccount.activationStatus == "PENDING_VERIFICATION") {
+                            setPendingSignInAccessCode(cleanCode)
+                            prefsStore.setPendingInviteCode(cleanEmail, cleanCode)
+                        }
+                        val successMsg = if (userAccount.activationStatus == "PENDING_VERIFICATION" && userAccount.parsedRole == UserRole.GUEST) {
+                            "Cuenta creada exitosamente. Verifica tu correo ($cleanEmail) e inicia sesión para validar y activar tu invitación."
+                        } else {
+                            val roleLabel = when (userAccount.parsedRole) {
+                                UserRole.TEACHER -> "Profesor"
+                                UserRole.STUDENT -> "Alumno"
+                                UserRole.PARENT -> "Padre/Tutor"
+                                else -> userAccount.role
+                            }
+                            "Cuenta de $roleLabel creada exitosamente. Se envió un enlace de verificación a $cleanEmail para activar tu acceso."
+                        }
+                        onSuccess(successMsg)
+                    },
+                    onFailure = { err ->
+                        setPendingSignInAccessCode(null)
+                        onError(err.localizedMessage ?: "No se pudo completar el registro con la invitación.")
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                setPendingSignInAccessCode(null)
+                onError("Error inesperado al registrar la invitación. Intenta nuevamente.")
+            }
+        }
+    }
+
     fun clearProfile() {
+        hydrateJob?.cancel()
+        hydrateJob = null
         _profileState.value = null
         _tokenRoleClaim.value = null
+        _inviteMessage.value = null
         _pendingAdminCodeChallenge.value = null
         pendingSignInAccessCode = null
         pendingChallengeUser = null
     }
 
-    fun claimInvite(code: String) {
+    fun claimInvite(code: String, activeFirebaseUser: FirebaseUser? = null) {
         viewModelScope.launch {
             _inviteMessage.value = null
+            if (_isSessionTransitioning.value) {
+                _inviteMessage.value = "Cambio de sesión en curso. Espera a que finalice."
+                return@launch
+            }
             val res = authRepo.claimInviteWithCode(code)
             res.fold(
                 onSuccess = { account ->
+                    if (activeFirebaseUser != null && account.userId.trim() != activeFirebaseUser.uid.trim()) {
+                        _inviteMessage.value = "La invitación reclamada no coincide con la sesión activa."
+                        return@fold
+                    }
                     _profileState.value = UiState.Success(account)
                     _inviteMessage.value = "Acceso institucional activado como ${account.role}."
+                    viewModelScope.launch {
+                        persistActiveSavedAccount(activeFirebaseUser, account)
+                    }
                 },
                 onFailure = { err ->
                     _inviteMessage.value = err.localizedMessage ?: "No se pudo validar el código."

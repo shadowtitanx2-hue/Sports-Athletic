@@ -21,6 +21,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -63,7 +65,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -79,26 +80,44 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.PublicCatalog
 import com.example.model.PublicCategoryInfo
-import com.example.ui.components.OfficialCrestBadge
+import com.example.ui.components.CinematicCrestBadge
+import com.example.ui.components.CinematicDivider
+import com.example.ui.components.cinematicNavBarColors
 import com.example.ui.theme.GoldAccent
-import com.example.ui.theme.NavyDeep
-import com.example.ui.theme.NavyPrimary
-import com.example.ui.theme.SportBlack
-import com.example.ui.theme.SportCharcoal
-import com.example.ui.theme.SportRed
-import com.example.ui.theme.SportRedDeep
+import com.example.ui.theme.SportOutline
+import com.example.ui.theme.WelcomeAbyss
+import com.example.ui.theme.WelcomeBorderSoft
+import com.example.ui.theme.WelcomeElectricBlue
+import com.example.ui.theme.WelcomeElectricCyan
+import com.example.ui.theme.WelcomeElectricViolet
+import com.example.ui.theme.WelcomeElectricVioletBright
+import com.example.ui.theme.WelcomeElectricVioletPressed
+import com.example.ui.theme.WelcomeIndigoAccent
+import com.example.ui.theme.WelcomeIndigoDeep
+import com.example.ui.theme.WelcomeMidnightNavy
+import com.example.ui.theme.WelcomeSurfaceDark
+import com.example.ui.theme.WelcomeSurfaceElevated
+import com.example.ui.theme.WelcomeTextPrimary
+import com.example.ui.theme.WelcomeTextSecondary
+import com.example.ui.theme.WelcomeVioletGlow
 import kotlinx.coroutines.delay
 
 enum class PublicTab(val index: Int, val label: String) {
@@ -131,14 +150,14 @@ fun PublicHeader(
         label = "header_pad"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (isScrolled) SportBlack.copy(alpha = 0.96f) else NavyDeep,
+        targetValue = if (isScrolled) WelcomeAbyss.copy(alpha = 0.96f) else WelcomeMidnightNavy.copy(alpha = 0.88f),
         animationSpec = tween(PublicMotionSpec.resolveDuration(260, reducedMotion)),
         label = "header_bg"
     )
 
     Surface(
         color = bgColor,
-        shadowElevation = if (isScrolled) 6.dp else 2.dp,
+        shadowElevation = if (isScrolled) 8.dp else 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
@@ -164,7 +183,10 @@ fun PublicHeader(
                         offsetY = 0.dp,
                         initialScale = 0.86f
                     ) {
-                        OfficialCrestBadge(sizeDp = if (isScrolled && isWideScreen) 34 else 38)
+                        CinematicCrestBadge(
+                            sizeDp = if (isScrolled && isWideScreen) 36 else 40,
+                            glowEnabled = false
+                        )
                     }
                     StaggeredEntrance(
                         visible = entered,
@@ -185,7 +207,7 @@ fun PublicHeader(
                             Text(
                                 text = "LAMBAYEQUE · BÁSQUETBOL",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = GoldAccent,
+                                color = WelcomeElectricCyan,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -210,16 +232,16 @@ fun PublicHeader(
                         Spacer(Modifier.width(4.dp))
                         if (signedInEmail != null) {
                             Surface(
-                                color = Color.White.copy(alpha = 0.12f),
+                                color = WelcomeSurfaceElevated.copy(alpha = 0.85f),
                                 shape = RoundedCornerShape(20.dp),
-                                border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.5f))
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.45f))
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Icon(Icons.Default.AccountCircle, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.AccountCircle, contentDescription = null, tint = WelcomeElectricCyan, modifier = Modifier.size(18.dp))
                                     Text(
                                         text = signedInEmail,
                                         style = MaterialTheme.typography.labelMedium,
@@ -232,9 +254,10 @@ fun PublicHeader(
                             }
                             Button(
                                 onClick = onOpenPrivatePortal,
-                                colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("header_panel_button")
@@ -249,15 +272,15 @@ fun PublicHeader(
                                     .minimumInteractiveComponentSize()
                                     .testTag("header_signout_button")
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Cerrar sesión", tint = Color.White.copy(alpha = 0.85f))
+                                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Cerrar sesión", tint = WelcomeTextSecondary)
                             }
                         } else {
                             OutlinedButton(
                                 onClick = onOpenPrivatePortal,
-                                border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.78f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent),
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.65f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = WelcomeTextPrimary),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("open_private_portal_button")
@@ -266,9 +289,10 @@ fun PublicHeader(
                             }
                             Button(
                                 onClick = onOpenLogin,
-                                colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("header_login_button")
@@ -287,9 +311,10 @@ fun PublicHeader(
                         if (signedInEmail != null) {
                             Button(
                                 onClick = onOpenPrivatePortal,
-                                colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("header_panel_button")
@@ -301,9 +326,10 @@ fun PublicHeader(
                         } else {
                             Button(
                                 onClick = onOpenLogin,
-                                colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
+                                colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.4f)),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("header_login_button")
@@ -340,7 +366,7 @@ fun PublicHeader(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(SportCharcoal)
+                            .background(WelcomeSurfaceDark.copy(alpha = 0.98f))
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -349,8 +375,8 @@ fun PublicHeader(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) NavyPrimary else Color.Transparent)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) WelcomeElectricViolet.copy(alpha = 0.24f) else Color.Transparent)
                                     .clickable {
                                         onSelectTab(tab.index)
                                         mobileMenuOpen = false
@@ -362,7 +388,7 @@ fun PublicHeader(
                                 Text(
                                     text = tab.label,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.82f),
+                                    color = if (isSelected) Color.White else WelcomeTextSecondary,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                 )
                                 if (isSelected) {
@@ -370,16 +396,17 @@ fun PublicHeader(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
-                                            .background(SportRed)
+                                            .background(WelcomeElectricCyan)
                                     )
                                 }
                             }
                         }
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.14f), modifier = Modifier.padding(vertical = 4.dp))
+                        HorizontalDivider(color = SportOutline.copy(alpha = 0.6f), modifier = Modifier.padding(vertical = 4.dp))
                         if (signedInEmail != null) {
                             Surface(
-                                color = Color.White.copy(alpha = 0.10f),
-                                shape = RoundedCornerShape(8.dp),
+                                color = WelcomeSurfaceElevated.copy(alpha = 0.9f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, SportOutline),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -387,9 +414,9 @@ fun PublicHeader(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Default.AccountCircle, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(24.dp))
+                                    Icon(Icons.Default.AccountCircle, contentDescription = null, tint = WelcomeElectricCyan, modifier = Modifier.size(24.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("Sesión activa", style = MaterialTheme.typography.labelSmall, color = GoldAccent)
+                                        Text("Sesión activa", style = MaterialTheme.typography.labelSmall, color = WelcomeElectricCyan)
                                         Text(signedInEmail, style = MaterialTheme.typography.bodySmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
@@ -403,8 +430,8 @@ fun PublicHeader(
                                         mobileMenuOpen = false
                                         onOpenPrivatePortal()
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.weight(1f).height(48.dp).testTag("open_private_portal_button")
                                 ) {
                                     Icon(Icons.Default.Dashboard, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -416,9 +443,9 @@ fun PublicHeader(
                                         mobileMenuOpen = false
                                         onSignOut?.invoke()
                                     },
-                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+                                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.55f)),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.weight(1f).height(48.dp).testTag("header_signout_button")
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -436,8 +463,8 @@ fun PublicHeader(
                                         mobileMenuOpen = false
                                         onOpenEnrollment()
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = SportRed, contentColor = Color.White),
-                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
@@ -450,9 +477,9 @@ fun PublicHeader(
                                         mobileMenuOpen = false
                                         onOpenLogin()
                                     },
-                                    border = BorderStroke(1.dp, GoldAccent),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent),
-                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.65f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = WelcomeTextPrimary),
+                                    shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
@@ -467,12 +494,12 @@ fun PublicHeader(
                                 mobileMenuOpen = false
                                 onOpenWhatsApp()
                             },
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                            border = BorderStroke(1.dp, SportOutline),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth().height(48.dp)
                         ) {
-                            Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp), tint = SportRed)
+                            Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(18.dp), tint = WelcomeElectricCyan)
                             Spacer(Modifier.width(8.dp))
                             Text("Contactar (${PublicCatalog.WHATSAPP_NUMBER_DISPLAY})", fontWeight = FontWeight.Bold)
                         }
@@ -480,13 +507,7 @@ fun PublicHeader(
                 }
             }
 
-            // Crisp 2.dp institutional red underline along header bottom
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .background(SportRed)
-            )
+            CinematicDivider()
         }
     }
 }
@@ -504,8 +525,8 @@ private fun HeaderNavLink(
     val textColor by animateColorAsState(
         targetValue = when {
             selected -> Color.White
-            hovered -> GoldAccent
-            else -> Color.White.copy(alpha = 0.82f)
+            hovered -> WelcomeElectricCyan
+            else -> WelcomeTextSecondary
         },
         animationSpec = tween(PublicMotionSpec.resolveDuration(200, reducedMotion)),
         label = "nav_link_color"
@@ -523,7 +544,8 @@ private fun HeaderNavLink(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(8.dp))
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
@@ -538,7 +560,10 @@ private fun HeaderNavLink(
             modifier = Modifier
                 .width(indicatorWidth)
                 .height(2.5.dp)
-                .background(if (selected) SportRed else GoldAccent, RoundedCornerShape(2.dp))
+                .background(
+                    Brush.horizontalGradient(listOf(WelcomeElectricBlue, WelcomeElectricCyan, WelcomeElectricVioletBright)),
+                    RoundedCornerShape(2.dp)
+                )
         )
     }
 }
@@ -550,18 +575,13 @@ fun PublicBottomNavBar(
     onSelectTab: (Int) -> Unit
 ) {
     Surface(
-        color = NavyDeep,
-        shadowElevation = 8.dp
+        color = WelcomeAbyss.copy(alpha = 0.96f),
+        shadowElevation = 10.dp
     ) {
         Column(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.5.dp)
-                    .background(Color.White.copy(alpha = 0.1f))
-            )
+            CinematicDivider()
             NavigationBar(
-                containerColor = NavyDeep,
+                containerColor = Color.Transparent,
                 contentColor = Color.White,
                 windowInsets = WindowInsets(0, 0, 0, 0)
             ) {
@@ -571,6 +591,7 @@ fun PublicBottomNavBar(
                     Icons.Default.SportsBasketball,
                     Icons.Default.Info
                 )
+                val navColors = cinematicNavBarColors()
                 PublicTab.entries.forEach { tab ->
                     val isSelected = selectedTab == tab.index
                     val pillWidth by animateDpAsState(
@@ -581,20 +602,14 @@ fun PublicBottomNavBar(
                     NavigationBarItem(
                         selected = isSelected,
                         onClick = { onSelectTab(tab.index) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = Color.White,
-                            selectedTextColor = Color.White,
-                            indicatorColor = SportRed,
-                            unselectedIconColor = Color.White.copy(alpha = 0.68f),
-                            unselectedTextColor = Color.White.copy(alpha = 0.68f)
-                        ),
+                        colors = navColors,
                         icon = {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(
                                     modifier = Modifier
                                         .width(pillWidth)
                                         .height(2.dp)
-                                        .background(GoldAccent, RoundedCornerShape(2.dp))
+                                        .background(WelcomeElectricCyan, RoundedCornerShape(2.dp))
                                 )
                                 Spacer(Modifier.height(3.dp))
                                 Icon(icons[tab.index], contentDescription = tab.label)
@@ -604,7 +619,8 @@ fun PublicBottomNavBar(
                             Text(
                                 text = tab.label,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         modifier = Modifier.testTag("bottom_nav_${tab.label.lowercase()}")
@@ -645,7 +661,7 @@ fun PublicHeroSection(
         }
     }
 
-    val heroHeight = if (isWideScreen) 430.dp else 365.dp
+    val heroHeight = if (isWideScreen) 470.dp else 430.dp
     // One-shot calm arrival zoom (zero infinite loop overhead on large photo)
     val heroScale by animateFloatAsState(
         targetValue = if (entered || reducedMotion) 1.0f else 1.06f,
@@ -665,9 +681,19 @@ fun PublicHeroSection(
     )
 
     Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = SportBlack),
-        border = BorderStroke(1.dp, NavyPrimary),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = WelcomeAbyss),
+        border = BorderStroke(
+            width = 1.25.dp,
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    WelcomeElectricBlue.copy(alpha = 0.65f),
+                    WelcomeElectricVioletBright.copy(alpha = 0.8f),
+                    WelcomeElectricCyan.copy(alpha = 0.45f)
+                )
+            )
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Box(modifier = Modifier.fillMaxWidth().height(heroHeight)) {
@@ -691,38 +717,90 @@ fun PublicHeroSection(
                 )
             }
 
-            // Controlled athletic dark scrim for maximum legibility
+            // Deep midnight-navy scrim + electric blue/violet stadium corner glow (draw phase, cached)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                SportBlack.copy(alpha = 0.28f),
-                                NavyDeep.copy(alpha = 0.68f),
-                                SportBlack.copy(alpha = 0.95f)
+                    .drawWithCache {
+                        val verticalScrim = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to WelcomeAbyss.copy(alpha = 0.36f),
+                                0.42f to WelcomeIndigoDeep.copy(alpha = 0.62f),
+                                0.78f to WelcomeMidnightNavy.copy(alpha = 0.88f),
+                                1.00f to WelcomeAbyss.copy(alpha = 0.97f)
                             )
                         )
-                    )
+                        val blueGlow = Brush.radialGradient(
+                            colors = listOf(WelcomeElectricBlue.copy(alpha = 0.32f), Color.Transparent),
+                            center = Offset(size.width * 0.12f, size.height * 0.18f),
+                            radius = (size.width * 0.68f).coerceAtLeast(1f)
+                        )
+                        val violetGlow = Brush.radialGradient(
+                            colors = listOf(WelcomeElectricVioletBright.copy(alpha = 0.30f), Color.Transparent),
+                            center = Offset(size.width * 0.88f, size.height * 0.80f),
+                            radius = (size.width * 0.72f).coerceAtLeast(1f)
+                        )
+                        onDrawBehind {
+                            drawRect(verticalScrim)
+                            drawRect(blueGlow)
+                            drawRect(violetGlow)
+                        }
+                    }
             )
 
-            // Top slide selector dots & red corner accent
+            // Prominent official transparent crest with luminous halo (no white box or circle)
+            StaggeredEntrance(
+                visible = entered,
+                delayMs = 70,
+                durationMs = 420,
+                reducedMotion = reducedMotion,
+                offsetY = (-6).dp,
+                initialScale = 0.9f,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(14.dp)
+            ) {
+                CinematicCrestBadge(
+                    sizeDp = if (isWideScreen) 78 else 64,
+                    glowEnabled = true
+                )
+            }
+
+            // Accessible slide selector indicators (each reserves a full 48.dp x 48.dp touch target)
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(top = 6.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 heroSlides.indices.forEach { idx ->
                     val active = idx == slideIndex
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .width(if (active) 22.dp else 8.dp)
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(if (active) SportRed else Color.White.copy(alpha = 0.45f))
-                            .clickable { slideIndex = idx }
-                    )
+                            .minimumInteractiveComponentSize()
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { slideIndex = idx }
+                            .semantics {
+                                contentDescription = "Mostrar fotografía ${idx + 1} de ${heroSlides.size}"
+                            }
+                            .testTag("hero_slide_dot_$idx")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(if (active) 24.dp else 8.dp)
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(
+                                    if (active) {
+                                        Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright))
+                                    } else {
+                                        Brush.horizontalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.45f)))
+                                    }
+                                )
+                        )
+                    }
                 }
             }
 
@@ -741,16 +819,22 @@ fun PublicHeroSection(
                     offsetY = 12.dp
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(modifier = Modifier.width(26.dp).height(3.dp).background(SportRed))
+                        Box(
+                            modifier = Modifier
+                                .width(26.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Brush.horizontalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
+                        )
                         Surface(
-                            color = NavyPrimary.copy(alpha = 0.92f),
-                            border = BorderStroke(1.dp, SportRed.copy(alpha = 0.7f)),
-                            shape = RoundedCornerShape(4.dp)
+                            color = WelcomeIndigoDeep.copy(alpha = 0.90f),
+                            border = BorderStroke(1.dp, WelcomeElectricCyan.copy(alpha = 0.60f)),
+                            shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
                                 text = "ESCUELA DE BÁSQUETBOL · LAMBAYEQUE",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
+                                color = WelcomeTextPrimary,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
@@ -768,13 +852,19 @@ fun PublicHeroSection(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = PublicCatalog.MOTTO,
-                            style = if (isWideScreen) MaterialTheme.typography.displayLarge else MaterialTheme.typography.displayMedium,
+                            style = (if (isWideScreen) MaterialTheme.typography.displayLarge else MaterialTheme.typography.displayMedium).copy(
+                                shadow = Shadow(
+                                    color = WelcomeElectricViolet.copy(alpha = 0.55f),
+                                    offset = Offset(0f, 3f),
+                                    blurRadius = 14f
+                                )
+                            ),
                             color = Color.White
                         )
                         Text(
                             text = PublicCatalog.SUB_MOTTO,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = Color.White.copy(alpha = 0.88f)
+                            color = WelcomeTextSecondary
                         )
                     }
                 }
@@ -787,7 +877,7 @@ fun PublicHeroSection(
                     offsetY = 14.dp
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().widthIn(max = 500.dp),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         AthleticPrimaryButton(
@@ -798,22 +888,27 @@ fun PublicHeroSection(
                         )
                         OutlinedButton(
                             onClick = if (signedInEmail != null) onOpenPrivatePortal else onOpenLogin,
-                            border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.85f)),
+                            border = BorderStroke(1.25.dp, WelcomeBorderSoft.copy(alpha = 0.78f)),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = NavyDeep.copy(alpha = 0.65f),
+                                containerColor = WelcomeMidnightNavy.copy(alpha = 0.74f),
                                 contentColor = Color.White
                             ),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f).height(48.dp).testTag("hero_login_button")
                         ) {
                             Icon(
                                 if (signedInEmail != null) Icons.Default.Dashboard else Icons.AutoMirrored.Filled.Login,
                                 contentDescription = null,
                                 modifier = Modifier.size(17.dp),
-                                tint = GoldAccent
+                                tint = WelcomeElectricCyan
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (signedInEmail != null) "Mi Panel" else "Iniciar sesión", fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(
+                                if (signedInEmail != null) "Mi Panel" else "Iniciar sesión",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -833,6 +928,7 @@ fun PublicHeroSection(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(onClick = onExploreClick)
                                 .padding(vertical = 4.dp)
@@ -841,25 +937,26 @@ fun PublicHeroSection(
                             Icon(
                                 imageVector = Icons.Default.KeyboardArrowDown,
                                 contentDescription = "Descubrir más",
-                                tint = GoldAccent,
+                                tint = WelcomeElectricCyan,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = "Explorar disciplinas y logros",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.82f)
+                                color = WelcomeTextSecondary
                             )
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(onClick = onOpenWhatsApp)
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                                 .testTag("public_whatsapp_cta")
                         ) {
-                            Icon(Icons.Default.Call, contentDescription = null, tint = SportRed, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Default.Call, contentDescription = null, tint = WelcomeElectricCyan, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = "WhatsApp",
@@ -896,20 +993,28 @@ fun AthleticPrimaryButton(
         animationSpec = tween(PublicMotionSpec.resolveDuration(160, reducedMotion)),
         label = "btn_scale"
     )
-    val bgColor by animateColorAsState(
-        targetValue = if (pressed || hovered) SportRedDeep else SportRed,
+    val startColor by animateColorAsState(
+        targetValue = if (pressed) WelcomeElectricVioletPressed else WelcomeElectricViolet,
         animationSpec = tween(PublicMotionSpec.resolveDuration(180, reducedMotion)),
-        label = "btn_color"
+        label = "btn_grad_start"
     )
+    val endColor by animateColorAsState(
+        targetValue = if (pressed) WelcomeIndigoAccent else WelcomeElectricBlue,
+        animationSpec = tween(PublicMotionSpec.resolveDuration(180, reducedMotion)),
+        label = "btn_grad_end"
+    )
+    val shape = RoundedCornerShape(12.dp)
 
     Button(
         onClick = onClick,
         interactionSource = interaction,
-        colors = ButtonDefaults.buttonColors(containerColor = bgColor, contentColor = Color.White),
-        shape = RoundedCornerShape(8.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = Color.White),
+        border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.45f)),
+        shape = shape,
+        contentPadding = PaddingValues(0.dp),
         elevation = ButtonDefaults.buttonElevation(
-            defaultElevation = 2.dp,
-            hoveredElevation = 6.dp,
+            defaultElevation = 4.dp,
+            hoveredElevation = 8.dp,
             pressedElevation = 1.dp
         ),
         modifier = modifier
@@ -919,9 +1024,22 @@ fun AthleticPrimaryButton(
                 this.scaleY = scale
             }
     ) {
-        Text(text, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.width(6.dp))
-        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.horizontalGradient(listOf(startColor, WelcomeIndigoAccent, endColor)), shape)
+                .padding(horizontal = 14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+        }
     }
 }
 
@@ -948,24 +1066,24 @@ fun AthleticCategoryCard(
         label = "cat_card_elev"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (hovered || pressed) SportRed else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+        targetValue = if (hovered || pressed) WelcomeElectricVioletBright else SportOutline.copy(alpha = 0.72f),
         animationSpec = tween(PublicMotionSpec.resolveDuration(220, reducedMotion)),
         label = "cat_border"
     )
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         elevation = CardDefaults.cardElevation(defaultElevation = elevation),
         border = BorderStroke(if (hovered || pressed) 1.5.dp else 1.dp, borderColor),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        colors = CardDefaults.cardColors(containerColor = WelcomeSurfaceDark.copy(alpha = 0.92f))
     ) {
         Column {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(175.dp)
-                    .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                     .clickable(interactionSource = interaction, indication = null, onClick = onPhotoClick)
             ) {
                 Image(
@@ -984,7 +1102,7 @@ fun AthleticCategoryCard(
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, SportBlack.copy(alpha = if (hovered) 0.55f else 0.72f))
+                                colors = listOf(Color.Transparent, WelcomeAbyss.copy(alpha = if (hovered) 0.58f else 0.78f))
                             )
                         )
                 )
@@ -999,9 +1117,16 @@ fun AthleticCategoryCard(
                     Text(
                         text = category.name.uppercase(),
                         style = MaterialTheme.typography.headlineMedium,
-                        color = Color.White
+                        color = Color.White,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Surface(color = SportRed, shape = RoundedCornerShape(4.dp)) {
+                    Surface(
+                        color = WelcomeElectricViolet,
+                        border = BorderStroke(1.dp, WelcomeBorderSoft.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
                         Text(
                             text = category.ageRange,
                             style = MaterialTheme.typography.labelSmall,
@@ -1018,7 +1143,7 @@ fun AthleticCategoryCard(
                     modifier = Modifier
                         .width(4.dp)
                         .height(132.dp)
-                        .background(SportRed)
+                        .background(Brush.verticalGradient(listOf(WelcomeElectricCyan, WelcomeElectricVioletBright)))
                 )
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -1027,21 +1152,21 @@ fun AthleticCategoryCard(
                     Text(
                         text = "Disciplina: Básquetbol Formativo",
                         style = MaterialTheme.typography.labelSmall,
-                        color = SportRed,
+                        color = WelcomeElectricCyan,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = category.highlight,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = WelcomeTextPrimary
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(15.dp), tint = WelcomeVioletGlow)
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = category.scheduleInfo,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = WelcomeTextSecondary
                         )
                     }
                     Row(
@@ -1050,7 +1175,7 @@ fun AthleticCategoryCard(
                     ) {
                         TextButton(
                             onClick = onConsult,
-                            colors = ButtonDefaults.textButtonColors(contentColor = SportRed),
+                            colors = ButtonDefaults.textButtonColors(contentColor = WelcomeElectricCyan),
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("consult_cat_${category.name}")
                         ) {
                             Text("Consultar categoría", fontWeight = FontWeight.Bold)
@@ -1064,20 +1189,23 @@ fun AthleticCategoryCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PublicFooter(
     onSelectTab: (Int) -> Unit,
     onOpenLogin: () -> Unit,
     onOpenPortal: () -> Unit,
     onOpenInstagram: () -> Unit,
-    onOpenWhatsApp: () -> Unit
+    onOpenWhatsApp: () -> Unit,
+    signedInEmail: String? = null,
+    onSignOut: (() -> Unit)? = null
 ) {
     Surface(
-        color = SportBlack,
+        color = WelcomeAbyss.copy(alpha = 0.96f),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Box(modifier = Modifier.fillMaxWidth().height(3.dp).background(SportRed))
+            CinematicDivider()
             Column(
                 modifier = Modifier
                     .widthIn(max = 960.dp)
@@ -1089,7 +1217,7 @@ fun PublicFooter(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OfficialCrestBadge(sizeDp = 50)
+                    CinematicCrestBadge(sizeDp = 52, glowEnabled = false)
                     Column {
                         Text(
                             text = PublicCatalog.SHORT_NAME.uppercase(),
@@ -1099,7 +1227,7 @@ fun PublicFooter(
                         Text(
                             text = "Escuela de Básquetbol · Formación y Valores",
                             style = MaterialTheme.typography.bodySmall,
-                            color = GoldAccent
+                            color = WelcomeElectricCyan
                         )
                     }
                 }
@@ -1107,20 +1235,23 @@ fun PublicFooter(
                 Text(
                     text = PublicCatalog.SUB_MOTTO,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.8f)
+                    color = WelcomeTextSecondary
                 )
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.LocationOn, contentDescription = null, tint = SportRed, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.LocationOn, contentDescription = null, tint = WelcomeElectricCyan, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("${PublicCatalog.VENUE_NAME} · ${PublicCatalog.VENUE_CITY}", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.85f))
+                        Text("${PublicCatalog.VENUE_NAME} · ${PublicCatalog.VENUE_CITY}", style = MaterialTheme.typography.bodySmall, color = WelcomeTextSecondary)
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable { onOpenWhatsApp() }.padding(vertical = 2.dp)
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onOpenWhatsApp() }
+                            .padding(vertical = 2.dp)
                     ) {
-                        Icon(Icons.Default.Call, contentDescription = null, tint = SportRed, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Call, contentDescription = null, tint = WelcomeVioletGlow, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
                             "WhatsApp: +51 ${PublicCatalog.WHATSAPP_NUMBER_DISPLAY} · Alt: ${PublicCatalog.SECONDARY_PHONE_DISPLAY}",
@@ -1130,59 +1261,114 @@ fun PublicFooter(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable { onOpenInstagram() }.padding(vertical = 2.dp)
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onOpenInstagram() }
+                            .padding(vertical = 2.dp)
                     ) {
                         Icon(Icons.Default.SportsBasketball, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
                             "Instagram: ${PublicCatalog.INSTAGRAM_HANDLE}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = GoldAccent,
+                            color = WelcomeElectricCyan,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     PublicTab.entries.forEach { tab ->
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White.copy(alpha = 0.85f),
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clickable { onSelectTab(tab.index) }
                                 .padding(vertical = 6.dp)
-                        )
+                        ) {
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = WelcomeTextSecondary
+                            )
+                        }
                     }
-                    Text(
-                        text = "Iniciar sesión",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = SportRed,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clickable { onOpenLogin() }
-                            .padding(vertical = 6.dp)
-                    )
-                    Text(
-                        text = "Portal",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = GoldAccent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clickable { onOpenPortal() }
-                            .padding(vertical = 6.dp)
-                    )
+                    if (signedInEmail != null) {
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { onOpenPortal() }
+                                .padding(vertical = 6.dp)
+                                .testTag("footer_panel_link")
+                        ) {
+                            Text(
+                                text = "Mi Panel",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = WelcomeElectricCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (onSignOut != null) {
+                            Box(
+                                contentAlignment = Alignment.CenterStart,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable { onSignOut() }
+                                    .padding(vertical = 6.dp)
+                                    .testTag("footer_signout_link")
+                            ) {
+                                Text(
+                                    text = "Cerrar sesión",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = WelcomeVioletGlow,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else {
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { onOpenLogin() }
+                                .padding(vertical = 6.dp)
+                                .testTag("footer_login_link")
+                        ) {
+                            Text(
+                                text = "Iniciar sesión",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = WelcomeElectricCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { onOpenPortal() }
+                                .padding(vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Portal",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = WelcomeVioletGlow,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
 
-                HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
+                HorizontalDivider(color = SportOutline.copy(alpha = 0.6f))
 
                 Text(
                     text = "© 2026 Sports Athletic Lambayeque. Todos los derechos reservados.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color.White.copy(alpha = 0.6f)
+                    color = WelcomeTextSecondary.copy(alpha = 0.72f)
                 )
             }
         }

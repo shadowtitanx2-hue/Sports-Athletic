@@ -77,9 +77,9 @@ fun CreateUserInviteDialog(
     var selectedCategoryId by remember { mutableStateOf(categories.firstOrNull()?.id.orEmpty()) }
 
     val availableRoles = if (isSuperAdmin) {
-        listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.ADMIN)
+        listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.PARENT, UserRole.ADMIN)
     } else {
-        listOf(UserRole.STUDENT, UserRole.TEACHER)
+        listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.PARENT)
     }
 
     AlertDialog(
@@ -137,6 +137,13 @@ fun CreateUserInviteDialog(
                         color = BasketballOrange
                     )
                 }
+                if (selectedRole == UserRole.PARENT) {
+                    Text(
+                        "El portal de padres permanecerá desactivado hasta que administración verifique el vínculo con el menor, el consentimiento y la bandera de seguridad.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (groups.isNotEmpty() && selectedRole == UserRole.STUDENT) {
                     Text("Grupo inicial:", style = MaterialTheme.typography.labelLarge)
                     Row(
@@ -156,7 +163,7 @@ fun CreateUserInviteDialog(
                         }
                     }
                 }
-                if (disciplines.isNotEmpty() && selectedRole != UserRole.ADMIN) {
+                if (disciplines.isNotEmpty() && selectedRole != UserRole.ADMIN && selectedRole != UserRole.PARENT) {
                     Text("Disciplina:", style = MaterialTheme.typography.labelLarge)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -191,10 +198,11 @@ fun CreateUserInviteDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val grp = groups.firstOrNull { it.id == selectedGroupId }
-                    val finalDisc = grp?.disciplineId?.ifBlank { selectedDisciplineId } ?: selectedDisciplineId
-                    val finalCat = grp?.categoryId?.ifBlank { selectedCategoryId } ?: selectedCategoryId
-                    onConfirm(email, nombres, apellidos, selectedRole, selectedGroupId, finalDisc, finalCat)
+                    val grp = if (selectedRole == UserRole.PARENT) null else groups.firstOrNull { it.id == selectedGroupId }
+                    val finalGroup = if (selectedRole == UserRole.PARENT) "" else selectedGroupId
+                    val finalDisc = if (selectedRole == UserRole.PARENT) "" else (grp?.disciplineId?.ifBlank { selectedDisciplineId } ?: selectedDisciplineId)
+                    val finalCat = if (selectedRole == UserRole.PARENT) "" else (grp?.categoryId?.ifBlank { selectedCategoryId } ?: selectedCategoryId)
+                    onConfirm(email, nombres, apellidos, selectedRole, finalGroup, finalDisc, finalCat)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
                 modifier = Modifier.testTag("confirm_create_invite_button")
@@ -234,8 +242,8 @@ fun EditUserAccountDialog(
 
     val editableRoles = when {
         targetUser.isSuperAdminAccount -> listOf(UserRole.SUPER_ADMIN)
-        callerIsSuperAdmin -> listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.ADMIN, UserRole.GUEST)
-        else -> listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.GUEST)
+        callerIsSuperAdmin -> listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.PARENT, UserRole.ADMIN, UserRole.GUEST)
+        else -> listOf(UserRole.STUDENT, UserRole.TEACHER, UserRole.PARENT, UserRole.GUEST)
     }
 
     AlertDialog(
