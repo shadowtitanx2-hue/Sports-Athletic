@@ -260,7 +260,12 @@ private fun ScoreBarRow(label: String, score: Double) {
 @Composable
 fun StudentPaymentsTab(vm: AcademySessionViewModel) {
     val fees = (vm.expansion.studentFeesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
-    val settings = (vm.appSettingsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: AcademySettings()
+    val settingsReadState by vm.appSettingsReadState.collectAsStateWithLifecycle()
+    val settings = (settingsReadState as? com.example.data.AppSettingsReadState.Verified)?.settings ?: AcademySettings(
+        izipayEnabled = false,
+        parentPortalEnabled = false
+    )
+    val isSettingsVerified = settingsReadState is com.example.data.AppSettingsReadState.Verified
     val checkoutState by vm.expansion.izipayCheckoutState.collectAsStateWithLifecycle()
     val today = remember { FinanceCalculators.todayLimaIso() }
     val summary = remember(fees, today) { FinanceCalculators.summarize(fees, today) }
@@ -283,7 +288,11 @@ fun StudentPaymentsTab(vm: AcademySessionViewModel) {
                             color = GoldAccent,
                             modifier = Modifier.testTag("student_fees_header")
                         )
-                        StatusBadge("Ref. S/ ${"%.2f".format(settings.defaultMonthlyFeePen)}/mes", GoldContainer, NavyPrimary)
+                        StatusBadge(
+                            if (isSettingsVerified) "Ref. S/ ${"%.2f".format(settings.defaultMonthlyFeePen)}/mes" else "Tarifa ref. no verificable",
+                            GoldContainer,
+                            NavyPrimary
+                        )
                     }
                     Text("Total pagado: S/ ${"%.2f".format(summary.totalCollectedPen)}", style = MaterialTheme.typography.headlineMedium, color = Color.White)
                     Text(
@@ -292,8 +301,11 @@ fun StudentPaymentsTab(vm: AcademySessionViewModel) {
                         color = Color.White.copy(alpha = 0.88f)
                     )
                     Text(
-                        if (settings.izipayEnabled) "Izipay habilitado por Administración (verificación HMAC en servidor)."
-                        else "Pasarela Izipay preparada (pendiente de activación comercial). Puedes registrar comprobantes para revisión.",
+                        when {
+                            !isSettingsVerified -> "Pagos en línea protegidos hasta verificar configuración institucional."
+                            settings.izipayEnabled -> "Izipay habilitado por Administración (verificación HMAC en servidor)."
+                            else -> "Pasarela Izipay preparada (pendiente de activación comercial). Puedes registrar comprobantes para revisión."
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = GoldAccent
                     )

@@ -21,26 +21,31 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,7 +53,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModel
@@ -59,6 +66,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.AcademyOperationsRepository
 import com.example.data.AiAssistantRepository
+import com.example.data.AppSettingsAccessFailureKind
+import com.example.data.AppSettingsReadState
 import com.example.data.AuthProfileRepository
 import com.example.data.FinanceRepository
 import com.example.data.LiveSportsRepository
@@ -203,23 +212,33 @@ fun SportsAthleticRootApp(
         opsRepo.observePublicAppStatusState()
     }.collectAsStateWithLifecycle(initialValue = PublicAppStatusResult.Loading)
     val publicAppSettings = (publicAppStatus as? PublicAppStatusResult.Available)?.settings
+        ?: (publicAppStatus as? PublicAppStatusResult.PublicRemoteConfigActive)?.settings
         ?: (publicAppStatus as? PublicAppStatusResult.DefaultsActive)?.settings
-    val publicStatusUnavailableInfo = publicAppStatus as? PublicAppStatusResult.Unavailable
-    val publicStatusPermissionDenied =
-        publicStatusUnavailableInfo?.state == PublicAppStatusState.PERMISSION_DENIED
+    val publicStatusUnavailableInfo = (publicAppStatus as? PublicAppStatusResult.Unavailable)
+        ?: (publicAppStatus as? PublicAppStatusResult.PublicRemoteConfigActive)?.firestoreDiagnostic
     val publicStatusNetworkUnavailable =
         publicStatusUnavailableInfo?.state == PublicAppStatusState.NETWORK_UNAVAILABLE
-    val publicStatusUnavailable = publicStatusUnavailableInfo != null
+    val publicStatusUnavailable = publicAppStatus is PublicAppStatusResult.Unavailable
     val statusNoticeMessage = when (val st = publicAppStatus) {
         is PublicAppStatusResult.DefaultsActive -> st.bannerMessage
-        is PublicAppStatusResult.Unavailable -> if (st.state == PublicAppStatusState.NETWORK_UNAVAILABLE) {
-            "Sin conexión temporal con el servidor. Navegación pública disponible; funciones privadas requieren conexión."
+        is PublicAppStatusResult.PublicRemoteConfigActive -> if (st.firestoreDiagnostic != null) {
+            "Configuración pública activa vía Remote Config. Los ajustes privados permanecen protegidos hasta verificar la lectura institucional."
         } else {
             null
         }
+        is PublicAppStatusResult.Unavailable -> when (st.state) {
+            PublicAppStatusState.NETWORK_UNAVAILABLE ->
+                "Sin conexión temporal con el servidor. Navegación pública disponible; funciones privadas requieren conexión."
+            PublicAppStatusState.PERMISSION_DENIED ->
+                "Configuración institucional protegida o no verificable en este momento (no corresponde a mantenimiento)."
+            else ->
+                "No se pudo verificar la configuración del servicio en este momento. Funciones sensibles deshabilitadas por seguridad."
+        }
         else -> null
     }
-    val confirmedMaintenanceEnabled = (publicAppStatus as? PublicAppStatusResult.Available)?.settings?.maintenanceEnabled == true
+    val confirmedMaintenanceEnabled =
+        (publicAppStatus as? PublicAppStatusResult.Available)?.settings?.maintenanceEnabled == true ||
+            (publicAppStatus as? PublicAppStatusResult.PublicRemoteConfigActive)?.publicConfig?.maintenanceEnabled == true
 
     val authGateVm: AuthGateViewModel = viewModel(
         factory = object : ViewModelProvider.Factory {
@@ -382,9 +401,9 @@ fun SportsAthleticRootApp(
     }
 
     val isSignedIn = currentUser != null
-    // Only confirmed admin maintenance or explicit PERMISSION_DENIED blocks the root entry.
-    // DEFAULTS_ACTIVE/INITIALIZING and temporary NETWORK_UNAVAILABLE allow compatible public navigation.
-    val maintenanceEnabled = confirmedMaintenanceEnabled || publicStatusPermissionDenied
+    // Solo el mantenimiento confirmado (Firestore o Remote Config público) activa MaintenanceScreen.
+    // Los errores PERMISSION_DENIED, App Check o de red NUNCA se interpretan como mantenimiento administrativo.
+    val maintenanceEnabled = confirmedMaintenanceEnabled
     val rootScreen = remember(navState, isSignedIn, maintenanceEnabled, savedAccounts.size) {
         RootNavigationPolicy.resolveRootScreen(
             state = navState,
@@ -455,6 +474,11 @@ fun SportsAthleticRootApp(
                         savedAccountsCount = savedAccounts.size,
                         onOpenSavedAccounts = { authGateVm.openAccountSelector() },
                         pendingSetupMessage = statusNoticeMessage,
+                        onRetryStatus = if (publicStatusUnavailableInfo != null) {
+                            { publicStatusRetryNonce += 1 }
+                        } else {
+                            null
+                        },
                         onSignInClick = {
                             authError = null
                             authSuccessMessage = null
@@ -564,10 +588,15 @@ fun SportsAthleticRootApp(
                         onSignOut = performSignOut,
                         configuredWhatsAppNumber = when (val st = publicAppStatus) {
                             is PublicAppStatusResult.Available -> st.settings.whatsappNumber
-                            is PublicAppStatusResult.DefaultsActive -> ""
-                            else -> if (publicStatusNetworkUnavailable) "" else null
+                            is PublicAppStatusResult.PublicRemoteConfigActive -> st.publicConfig.whatsappNumber
+                            else -> ""
                         },
-                        pendingSetupMessage = statusNoticeMessage
+                        pendingSetupMessage = statusNoticeMessage,
+                        onRetryStatus = if (publicStatusUnavailableInfo != null) {
+                            { publicStatusRetryNonce += 1 }
+                        } else {
+                            null
+                        }
                     )
                 }
 
@@ -1170,8 +1199,12 @@ private fun AuthenticatedPortalShell(
 
     val liveAccountState by sessionVm.accountState.collectAsStateWithLifecycle()
     val liveAccount = (liveAccountState as? UiState.Success)?.data ?: account
+    val liveReadState by sessionVm.appSettingsReadState.collectAsStateWithLifecycle()
     val liveSettingsState by sessionVm.appSettingsState.collectAsStateWithLifecycle()
-    val liveSettings = (liveSettingsState as? UiState.Success)?.data ?: publicSettingsFallback
+    val verifiedLiveSettings = (liveReadState as? AppSettingsReadState.Verified)?.settings
+    val liveSettings = verifiedLiveSettings
+        ?: (liveReadState as? AppSettingsReadState.Unavailable)?.publicConfig?.toSafePublicAcademySettings()
+        ?: publicSettingsFallback
     val prefsState by sessionVm.preferencesState.collectAsStateWithLifecycle()
     val allowPush = (prefsState as? UiState.Success)?.data?.allowPush ?: false
 
@@ -1281,7 +1314,7 @@ private fun AuthenticatedPortalShell(
     }
 
     val effectiveParentEnabled = com.example.security.FeatureFlags.isParentPortalEffectivelyEnabled(
-        remoteSettingEnabled = liveSettings?.parentPortalEnabled == true
+        remoteSettingEnabled = verifiedLiveSettings?.parentPortalEnabled == true
     )
     val destination = AuthSecurityHelpers.resolveAuthorizedDestination(
         account = liveAccount,
@@ -1296,50 +1329,25 @@ private fun AuthenticatedPortalShell(
 
     val effectiveIsAdmin = destination == PortalDestination.SUPER_ADMIN_DASHBOARD ||
         destination == PortalDestination.ADMIN_DASHBOARD
-    val liveSettingsError = liveSettingsState is UiState.Error
-    val liveSettingsMissing = liveSettingsState is UiState.Success && (liveSettingsState as UiState.Success).data == null
-    val effectiveLiveSettings = liveSettings ?: (publicSettingsFallback ?: com.example.model.AcademySettings())
-    val liveErrorMessage = (liveSettingsState as? UiState.Error)?.message.orEmpty()
-    val liveErrorIsPermissionDenied = liveSettingsError &&
-        (liveErrorMessage.contains("PERMISSION_DENIED", ignoreCase = true) ||
-            liveErrorMessage.contains("permiso", ignoreCase = true) ||
-            publicStatusUnavailableInfo?.state == PublicAppStatusState.PERMISSION_DENIED)
-    val liveStatusUnavailable = !effectiveIsAdmin &&
-        liveSettings == null &&
-        (liveSettingsError || (publicStatusUnavailableInfo?.state == PublicAppStatusState.PERMISSION_DENIED && !liveSettingsMissing))
-    val effectiveUnavailableInfo = when {
-        publicStatusUnavailableInfo != null && publicStatusUnavailableInfo.state == PublicAppStatusState.PERMISSION_DENIED ->
-            publicStatusUnavailableInfo
-        liveErrorIsPermissionDenied -> PublicAppStatusResult.Unavailable(
-            failureKind = com.example.data.PublicAppStatusFailureKind.PERMISSION_DENIED,
-            errorCode = "PERMISSION_DENIED",
-            isPermissionDenied = true,
-            databaseId = appContext.getString(R.string.firestore_database_id),
-            hasAuthenticatedUser = true,
-            technicalMessage = liveErrorMessage.take(200)
-        )
-        liveSettingsError -> PublicAppStatusResult.Unavailable(
-            failureKind = com.example.data.PublicAppStatusFailureKind.UNKNOWN,
-            errorCode = "SETTINGS_READ_ERROR",
-            databaseId = appContext.getString(R.string.firestore_database_id),
-            hasAuthenticatedUser = true,
-            technicalMessage = liveErrorMessage.take(200)
-        )
-        publicStatusUnavailableInfo != null -> publicStatusUnavailableInfo
-        else -> null
-    }
-    val maintenanceBlocked = !effectiveIsAdmin && (
-        MaintenancePolicy.shouldShowMaintenance(
-            maintenanceEnabled = effectiveLiveSettings.maintenanceEnabled,
-            role = liveAccount.parsedRole
-        ) || liveStatusUnavailable
-        )
+    val unavailableReadState = liveReadState as? AppSettingsReadState.Unavailable
+    val confirmedLiveMaintenance = verifiedLiveSettings?.maintenanceEnabled == true ||
+        unavailableReadState?.publicConfig?.maintenanceEnabled == true
+    val effectiveLiveSettings = liveSettings ?: com.example.model.AcademySettings(
+        izipayEnabled = false,
+        parentPortalEnabled = false,
+        pushConfigured = false,
+        emailConfigured = false
+    )
+    val maintenanceBlocked = !effectiveIsAdmin && MaintenancePolicy.shouldShowMaintenance(
+        maintenanceEnabled = confirmedLiveMaintenance,
+        role = liveAccount.parsedRole
+    )
     if (maintenanceBlocked) {
         MaintenanceScreen(
             settings = effectiveLiveSettings,
             isSignedInNonAdmin = true,
-            statusUnavailable = liveStatusUnavailable && liveSettings?.maintenanceEnabled != true,
-            unavailableInfo = if (liveSettings?.maintenanceEnabled != true) effectiveUnavailableInfo else null,
+            statusUnavailable = false,
+            unavailableInfo = null,
             onRetryVerification = {
                 onRetryServiceStatus()
                 sessionVm.retryAppSettings()
@@ -1366,6 +1374,76 @@ private fun AuthenticatedPortalShell(
             onRetry = { connectivityRetryNonce += 1 },
             applyStatusBarsPadding = true
         )
+        if (unavailableReadState != null) {
+            val isSevereAuthOrAppCheck = unavailableReadState.kind == AppSettingsAccessFailureKind.APP_CHECK_REJECTED ||
+                unavailableReadState.kind == AppSettingsAccessFailureKind.SESSION_EXPIRED ||
+                unavailableReadState.kind == AppSettingsAccessFailureKind.PERMISSION_DENIED
+            Surface(
+                color = if (isSevereAuthOrAppCheck) {
+                    com.example.ui.theme.StatusCancelledBg
+                } else {
+                    com.example.ui.theme.StatusInProgressBg
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isSevereAuthOrAppCheck) {
+                        com.example.ui.theme.StatusCancelledFg.copy(alpha = 0.45f)
+                    } else {
+                        com.example.ui.theme.StatusInProgressFg.copy(alpha = 0.45f)
+                    }
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("portal_app_settings_unavailable_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (unavailableReadState.remoteConfigAvailable) {
+                                "Configuración institucional privada no verificable (modo público seguro activo)"
+                            } else {
+                                "Configuración institucional no verificable"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSevereAuthOrAppCheck) {
+                                com.example.ui.theme.StatusCancelledFg
+                            } else {
+                                com.example.ui.theme.StatusInProgressFg
+                            }
+                        )
+                        Text(
+                            text = unavailableReadState.userMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSevereAuthOrAppCheck) {
+                                com.example.ui.theme.StatusCancelledFg
+                            } else {
+                                com.example.ui.theme.StatusInProgressFg
+                            }
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            onRetryServiceStatus()
+                            sessionVm.retryAppSettings()
+                        },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("portal_app_settings_retry_button")
+                    ) {
+                        Text("Reintentar", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             // Automatic role-based redirection from server-authoritative sources
             when (destination) {

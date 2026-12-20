@@ -112,6 +112,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.AppSettingsReadState
 import com.example.model.AcademySettings
 import com.example.model.ChangeRequestStatus
 import com.example.model.ClassSession
@@ -280,6 +281,7 @@ fun AdminShell(
     val stateHolder = rememberSaveableStateHolder()
 
     val feedback by vm.feedbackBanner.collectAsStateWithLifecycle()
+    val appSettingsReadState by vm.appSettingsReadState.collectAsStateWithLifecycle()
     val appSettingsState by vm.appSettingsState.collectAsStateWithLifecycle()
     val enrollmentsState by vm.enrollmentsState.collectAsStateWithLifecycle()
     val changeRequestsState by vm.changeRequestsState.collectAsStateWithLifecycle()
@@ -288,7 +290,12 @@ fun AdminShell(
     val studentRequestsState by vm.expansion.studentRequestsState.collectAsStateWithLifecycle()
     val userNotificationsState by vm.expansion.userNotificationsState.collectAsStateWithLifecycle()
 
-    val settings = (appSettingsState as? UiState.Success)?.data ?: AcademySettings()
+    val isSettingsVerified = appSettingsReadState is AppSettingsReadState.Verified
+    val isSettingsUnavailable = appSettingsReadState is AppSettingsReadState.Unavailable || appSettingsState is UiState.Error
+    val settings = (appSettingsReadState as? AppSettingsReadState.Verified)?.settings
+        ?: (appSettingsReadState as? AppSettingsReadState.Unavailable)?.publicConfig?.toSafePublicAcademySettings()
+        ?: (appSettingsState as? UiState.Success)?.data
+        ?: AcademySettings()
     val enrollments = (enrollmentsState as? UiState.Success)?.data ?: emptyList()
     val changeRequests = (changeRequestsState as? UiState.Success)?.data ?: emptyList()
     val deliveries = (deliveriesState as? UiState.Success)?.data ?: emptyList()
@@ -307,6 +314,8 @@ fun AdminShell(
     val whatsappStatus = remember(settings) { MaintenancePolicy.evaluateWhatsAppConfig(settings) }
 
     val alerts = remember(
+        isSettingsVerified,
+        isSettingsUnavailable,
         settings.maintenanceEnabled,
         whatsappStatus.isConfigured,
         newEnrollmentsCount,
@@ -316,6 +325,16 @@ fun AdminShell(
         pendingStudentRequestsCount
     ) {
         buildList {
+            if (isSettingsUnavailable) {
+                add(
+                    AdminAlertItem(
+                        title = "Configuración institucional no verificable",
+                        subtitle = "appSettings/main no pudo leerse; los ajustes privados están protegidos. Reintenta en Estado de la App.",
+                        isWarning = true,
+                        targetSection = AdminSection.APP_STATUS
+                    )
+                )
+            }
             if (settings.maintenanceEnabled) {
                 add(
                     AdminAlertItem(
@@ -326,7 +345,7 @@ fun AdminShell(
                     )
                 )
             }
-            if (!whatsappStatus.isConfigured) {
+            if (!isSettingsUnavailable && isSettingsVerified && !whatsappStatus.isConfigured) {
                 add(
                     AdminAlertItem(
                         title = "WhatsApp oficial sin configurar",

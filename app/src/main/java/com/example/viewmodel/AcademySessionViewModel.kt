@@ -7,6 +7,8 @@ import com.example.data.AcademyExpansionRepos
 import com.example.data.AcademyOperationsRepository
 import com.example.data.AdminAccessCodeConfigResult
 import com.example.data.AiAssistantRepository
+import com.example.data.AppSettingsAccessException
+import com.example.data.AppSettingsReadState
 import com.example.data.AuthProfileRepository
 import com.example.data.CreatedInviteResult
 import com.example.data.FinanceRepository
@@ -209,9 +211,39 @@ class AcademySessionViewModel(
     private val appSettingsRetryNonce = MutableStateFlow(0)
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val appSettingsState: StateFlow<UiState<AcademySettings?>> = appSettingsRetryNonce
-        .flatMapLatest { opsRepo.observeAppSettings() }
-        .toSafeState("configuración")
+    val appSettingsReadState: StateFlow<AppSettingsReadState> = appSettingsRetryNonce
+        .flatMapLatest {
+            opsRepo.observeAppSettingsReadState(
+                expectedProfileUid = uid,
+                expectedProfileActive = currentUser.parsedStatus == AccountStatus.ACTIVE,
+                requireVerifiedEmail = true
+            )
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = AppSettingsReadState.Loading
+        )
+
+    val appSettingsState: StateFlow<UiState<AcademySettings?>> = appSettingsReadState
+        .map { st ->
+            when (st) {
+                AppSettingsReadState.Loading -> UiState.Loading
+                is AppSettingsReadState.Verified -> UiState.Success(st.settings)
+                is AppSettingsReadState.DocumentMissing -> UiState.Success(null)
+                is AppSettingsReadState.Unavailable -> UiState.Error(
+                    SalErrorClassifier.toFriendlyMessage(
+                        AppSettingsAccessException(st.kind, "${st.errorCode}: ${st.userMessage}", st.errorCode),
+                        subject = "configuración institucional"
+                    )
+                )
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000L),
+            initialValue = UiState.Loading
+        )
 
     fun retryAppSettings() {
         appSettingsRetryNonce.value += 1
@@ -615,10 +647,18 @@ class AcademySessionViewModel(
 
     init {
         viewModelScope.launch {
-            appSettingsState.collect { st ->
-                val persisted = (st as? UiState.Success)?.data ?: return@collect
-                guardian.setPortalEnabled(persisted.parentPortalEnabled)
-                _appStatusDraft.update { it.syncFromServer(persisted) }
+            appSettingsReadState.collect { st ->
+                when (st) {
+                    is AppSettingsReadState.Verified -> {
+                        guardian.setPortalEnabled(st.settings.parentPortalEnabled)
+                        _appStatusDraft.update { it.syncFromServer(st.settings) }
+                    }
+                    is AppSettingsReadState.DocumentMissing,
+                    is AppSettingsReadState.Unavailable -> {
+                        guardian.setPortalEnabled(false)
+                    }
+                    AppSettingsReadState.Loading -> Unit
+                }
             }
         }
         viewModelScope.launch {
@@ -648,6 +688,10 @@ class AcademySessionViewModel(
     }
 
     fun saveAppStatusDraft() {
+        if (appSettingsReadState.value is AppSettingsReadState.Unavailable) {
+            _feedbackBanner.value = "No se puede guardar porque la configuración institucional actual no pudo verificarse. Reintenta la lectura primero."
+            return
+        }
         val base = (appSettingsState.value as? UiState.Success)?.data ?: AcademySettings()
         val draft = _appStatusDraft.value
         val candidate = draft.toAcademySettings(base)
@@ -1379,8 +1423,11 @@ class AcademySessionViewModel(
     }
 
     fun saveAppSettings(settings: AcademySettings) {
-        if (!isAdmin) {
-            _feedbackBanner.value = "Solo los administradores autorizados pueden modificar el estado de la aplicación."
+        if (!requireAuthorized(SessionAction.MANAGE_PAYMENTS_SETTINGS)) {
+            return
+        }
+        if (appSettingsReadState.value is AppSettingsReadState.Unavailable) {
+            _feedbackBanner.value = "No se puede sobrescribir appSettings/main mientras su lectura siga sin verificarse."
             return
         }
         viewModelScope.launch {

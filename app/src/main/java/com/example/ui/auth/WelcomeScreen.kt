@@ -124,7 +124,8 @@ fun WelcomeScreen(
     animationsEnabled: Boolean = true,
     savedAccountsCount: Int = 0,
     onOpenSavedAccounts: () -> Unit = {},
-    pendingSetupMessage: String? = null
+    pendingSetupMessage: String? = null,
+    onRetryStatus: (() -> Unit)? = null
 ) {
     val reducedMotion = rememberPrefersReducedMotion()
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
@@ -513,8 +514,24 @@ fun WelcomeScreen(
                                         Text(
                                             text = pendingSetupMessage,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White.copy(alpha = 0.85f)
+                                            color = Color.White.copy(alpha = 0.85f),
+                                            modifier = Modifier.weight(1f)
                                         )
+                                        if (onRetryStatus != null) {
+                                            TextButton(
+                                                onClick = onRetryStatus,
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("welcome_retry_status_button")
+                                            ) {
+                                                Text(
+                                                    "Reintentar",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = GoldAccent
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

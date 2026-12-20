@@ -183,7 +183,9 @@ object SalErrorClassifier {
                 "no autorizado",
                 "unauthorized",
                 "forbidden",
-                "acceso denegado"
+                "acceso denegado",
+                "profile_inactive",
+                "uid_mismatch"
             )
         ) {
             return FriendlyErrorInfo(

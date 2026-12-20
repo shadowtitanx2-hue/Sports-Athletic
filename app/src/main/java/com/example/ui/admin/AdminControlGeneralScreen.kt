@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.AppSettingsReadState
 import com.example.data.FinanceCalculators
 import com.example.model.AcademySettings
 import com.example.model.AccountStatus
@@ -128,6 +129,7 @@ fun AdminControlGeneralScreen(
 ) {
     val reducedMotion = rememberPrefersReducedMotion()
 
+    val appSettingsReadState by vm.appSettingsReadState.collectAsStateWithLifecycle()
     val appSettingsState by vm.appSettingsState.collectAsStateWithLifecycle()
     val usersState by vm.allUsersState.collectAsStateWithLifecycle()
     val studentsState by vm.studentsState.collectAsStateWithLifecycle()
@@ -149,7 +151,13 @@ fun AdminControlGeneralScreen(
     val sportsTv = (vm.engagement.sportsTvState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
     val userNotifs = (vm.expansion.userNotificationsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
 
-    val settings = (appSettingsState as? UiState.Success)?.data ?: AcademySettings()
+    val isSettingsUnavailable = appSettingsReadState is AppSettingsReadState.Unavailable || appSettingsState is UiState.Error
+    val unavailableBannerDetail = (appSettingsReadState as? AppSettingsReadState.Unavailable)?.userMessage
+        ?: (appSettingsState as? UiState.Error)?.message
+    val settings = (appSettingsReadState as? AppSettingsReadState.Verified)?.settings
+        ?: (appSettingsReadState as? AppSettingsReadState.Unavailable)?.publicConfig?.toSafePublicAcademySettings()
+        ?: (appSettingsState as? UiState.Success)?.data
+        ?: AcademySettings()
     val users = (usersState as? UiState.Success)?.data ?: emptyList()
     val students = (studentsState as? UiState.Success)?.data ?: emptyList()
     val teachers = (teachersState as? UiState.Success)?.data ?: emptyList()
@@ -297,6 +305,9 @@ fun AdminControlGeneralScreen(
             AppStatusControlCard(
                 settings = settings,
                 whatsappConfigured = whatsappStatus.isConfigured,
+                isSettingsUnavailable = isSettingsUnavailable,
+                unavailableMessage = unavailableBannerDetail,
+                onRetrySettings = { vm.retryAppSettings() },
                 onManageStatus = { onNavigateSection(AdminSection.APP_STATUS) }
             )
         }
@@ -880,13 +891,23 @@ fun AdminControlGeneralScreen(
 private fun AppStatusControlCard(
     settings: AcademySettings,
     whatsappConfigured: Boolean,
+    isSettingsUnavailable: Boolean = false,
+    unavailableMessage: String? = null,
+    onRetrySettings: () -> Unit = {},
     onManageStatus: () -> Unit
 ) {
-    val active = settings.maintenanceEnabled
+    val active = !isSettingsUnavailable && settings.maintenanceEnabled
     Surface(
-        color = if (active) SportCharcoal else NavyDeep,
+        color = if (active || isSettingsUnavailable) SportCharcoal else NavyDeep,
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.5.dp, if (active) SportRed else GoldAccent.copy(alpha = 0.55f)),
+        border = BorderStroke(
+            1.5.dp,
+            when {
+                isSettingsUnavailable -> GoldAccent.copy(alpha = 0.75f)
+                active -> SportRed
+                else -> GoldAccent.copy(alpha = 0.55f)
+            }
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -897,23 +918,34 @@ private fun AppStatusControlCard(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
                     Icon(
-                        imageVector = if (active) Icons.Default.Warning else Icons.Default.CheckCircle,
+                        imageVector = if (active || isSettingsUnavailable) Icons.Default.Warning else Icons.Default.CheckCircle,
                         contentDescription = null,
-                        tint = if (active) SportRed else Color(0xFF22C55E),
+                        tint = when {
+                            isSettingsUnavailable -> GoldAccent
+                            active -> SportRed
+                            else -> Color(0xFF22C55E)
+                        },
                         modifier = Modifier.size(26.dp)
                     )
                     Column {
                         Text(
-                            text = if (active) "MODO MANTENIMIENTO ACTIVO" else "APLICACIÓN EN LÍNEA (OPERATIVA)",
+                            text = when {
+                                isSettingsUnavailable -> "CONFIGURACIÓN NO VERIFICABLE"
+                                active -> "MODO MANTENIMIENTO ACTIVO"
+                                else -> "APLICACIÓN EN LÍNEA (OPERATIVA)"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
                             color = Color.White
                         )
                         Text(
-                            text = if (active) {
-                                "Visitantes y alumnos ven la pantalla de mantenimiento; inscripciones en línea bloqueadas."
-                            } else {
-                                "Portal público, alumnos, profesores e inscripciones operando normalmente."
+                            text = when {
+                                isSettingsUnavailable -> unavailableMessage
+                                    ?: "No se pudo confirmar appSettings/main desde Firestore. Los ajustes privados permanecen protegidos."
+                                active ->
+                                    "Visitantes y alumnos ven la pantalla de mantenimiento; inscripciones en línea bloqueadas."
+                                else ->
+                                    "Portal público, alumnos, profesores e inscripciones operando normalmente."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.8f)
@@ -922,11 +954,19 @@ private fun AppStatusControlCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 Surface(
-                    color = if (active) SportRed else Color(0xFF16A34A),
+                    color = when {
+                        isSettingsUnavailable -> Color(0xFFD97706)
+                        active -> SportRed
+                        else -> Color(0xFF16A34A)
+                    },
                     shape = RoundedCornerShape(50)
                 ) {
                     Text(
-                        text = if (active) "MANTENIMIENTO" else "ACTIVA",
+                        text = when {
+                            isSettingsUnavailable -> "NO VERIFICABLE"
+                            active -> "MANTENIMIENTO"
+                            else -> "ACTIVA"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
@@ -935,7 +975,7 @@ private fun AppStatusControlCard(
                 }
             }
 
-            if (active && !whatsappConfigured) {
+            if (!isSettingsUnavailable && active && !whatsappConfigured) {
                 Surface(
                     color = StatusErrorBg,
                     shape = RoundedCornerShape(10.dp),
@@ -953,19 +993,28 @@ private fun AppStatusControlCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (settings.maintenanceUpdatedAt != null) {
-                        "Último cambio: ${LimaTime.formatTimestampPe(settings.maintenanceUpdatedAt)} · ${settings.maintenanceUpdatedByName.ifBlank { "Admin" }}"
-                    } else {
-                        "Sin historial previo de cambios de mantenimiento"
+                    text = when {
+                        isSettingsUnavailable -> "No se simula configuración ni se habilitan funciones protegidas."
+                        settings.maintenanceUpdatedAt != null ->
+                            "Último cambio: ${LimaTime.formatTimestampPe(settings.maintenanceUpdatedAt)} · ${settings.maintenanceUpdatedByName.ifBlank { "Admin" }}"
+                        else -> "Sin historial previo de cambios de mantenimiento"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White.copy(alpha = 0.65f),
                     modifier = Modifier.weight(1f)
                 )
+                if (isSettingsUnavailable) {
+                    OutlinedButton(
+                        onClick = onRetrySettings,
+                        modifier = Modifier.height(48.dp).testTag("control_retry_app_status_button")
+                    ) {
+                        Text("Reintentar", color = GoldAccent, fontWeight = FontWeight.Bold)
+                    }
+                }
                 Button(
                     onClick = onManageStatus,
                     colors = ButtonDefaults.buttonColors(
@@ -974,7 +1023,14 @@ private fun AppStatusControlCard(
                     ),
                     modifier = Modifier.height(48.dp).testTag("control_manage_app_status_button")
                 ) {
-                    Text(if (active) "Gestionar / Desactivar" else "Configurar Estado", fontWeight = FontWeight.Bold)
+                    Text(
+                        when {
+                            isSettingsUnavailable -> "Ver Diagnóstico"
+                            active -> "Gestionar / Desactivar"
+                            else -> "Configurar Estado"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }

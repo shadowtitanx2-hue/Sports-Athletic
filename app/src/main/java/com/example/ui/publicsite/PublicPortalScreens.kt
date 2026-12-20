@@ -120,7 +120,8 @@ fun PublicPortalScreen(
     onOpenEnrollmentInPortal: () -> Unit,
     onSignOut: () -> Unit = {},
     configuredWhatsAppNumber: String? = null,
-    pendingSetupMessage: String? = null
+    pendingSetupMessage: String? = null,
+    onRetryStatus: (() -> Unit)? = null
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(PublicTab.HOME.index) }
     var publicOverlay by rememberSaveable { mutableStateOf<String?>(null) }
@@ -273,12 +274,35 @@ fun PublicPortalScreen(
                             .padding(horizontal = 16.dp, vertical = 6.dp)
                             .testTag("public_portal_defaults_banner")
                     ) {
-                        Text(
-                            text = pendingSetupMessage,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.88f),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = pendingSetupMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.88f),
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (onRetryStatus != null) {
+                                androidx.compose.material3.TextButton(
+                                    onClick = onRetryStatus,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("public_portal_retry_status_button")
+                                ) {
+                                    Text(
+                                        "Reintentar",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = GoldAccent
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 Box(

@@ -51,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.AppSettingsReadState
 import com.example.model.AcademySettings
 import com.example.model.AuditLogEntry
 import com.example.model.UiState
@@ -77,12 +78,17 @@ import com.example.viewmodel.AcademySessionViewModel
 @Composable
 fun AdminAppStatusScreen(vm: AcademySessionViewModel) {
     val settingsState by vm.appSettingsState.collectAsStateWithLifecycle()
+    val readState by vm.appSettingsReadState.collectAsStateWithLifecycle()
     val auditLogsState by vm.auditLogsState.collectAsStateWithLifecycle()
     val draft by vm.appStatusDraft.collectAsStateWithLifecycle()
 
     val settingsErrorMessage = (settingsState as? UiState.Error)?.message
-    val settingsDocMissing = settingsState is UiState.Success && (settingsState as UiState.Success).data == null
-    val persisted = (settingsState as? UiState.Success)?.data ?: AcademySettings()
+        ?: (readState as? AppSettingsReadState.Unavailable)?.userMessage
+    val settingsDocMissing = (settingsState is UiState.Success && (settingsState as UiState.Success).data == null) ||
+        readState is AppSettingsReadState.DocumentMissing
+    val persisted = (readState as? AppSettingsReadState.Verified)?.settings
+        ?: (settingsState as? UiState.Success)?.data
+        ?: AcademySettings()
     val logs = (auditLogsState as? UiState.Success)?.data ?: emptyList()
     val statusLogs = remember(logs) {
         logs.filter { it.entityType == "appSettings" }
@@ -96,6 +102,7 @@ fun AdminAppStatusScreen(vm: AcademySessionViewModel) {
         isSuperAdmin = vm.isSuperAdmin,
         settingsErrorMessage = settingsErrorMessage,
         settingsDocMissing = settingsDocMissing,
+        readState = readState,
         onRetryLoadSettings = { vm.retryAppSettings() },
         onInitializeSafeDefaults = { vm.initializeAppSettingsIfMissing() },
         onDraftChange = { transform -> vm.updateAppStatusDraft(transform) },
@@ -113,6 +120,7 @@ fun AdminAppStatusContent(
     isSuperAdmin: Boolean = false,
     settingsErrorMessage: String? = null,
     settingsDocMissing: Boolean = false,
+    readState: AppSettingsReadState? = null,
     onRetryLoadSettings: () -> Unit = {},
     onInitializeSafeDefaults: () -> Unit = {},
     onDraftChange: ((AppStatusDraft) -> AppStatusDraft) -> Unit,
@@ -123,6 +131,8 @@ fun AdminAppStatusContent(
     val reducedMotion = rememberPrefersReducedMotion()
     var showConfirmModal by remember { mutableStateOf(false) }
 
+    val unavailableState = readState as? AppSettingsReadState.Unavailable
+    val isSensitiveUnverified = !settingsErrorMessage.isNullOrBlank() || unavailableState != null
     val draftSettings = remember(persisted, draft) { draft.toAcademySettings(persisted) }
     val whatsappValidation = remember(draft.whatsappNumber) {
         MaintenancePolicy.validateWhatsAppInput(draft.whatsappNumber)
@@ -141,15 +151,26 @@ fun AdminAppStatusContent(
                 eyebrow = "Control de disponibilidad y mantenimiento",
                 title = "Estado de la aplicación",
                 subtitle = "Solo administradores autorizados pueden activar el modo mantenimiento. El panel administrativo permanece siempre accesible.",
-                badgeLabel = if (persisted.maintenanceEnabled) "MANTENIMIENTO ACTIVO" else "EN LÍNEA",
-                badgeColor = if (persisted.maintenanceEnabled) SportRed else Color(0xFF22C55E),
+                badgeLabel = when {
+                    isSensitiveUnverified -> "NO VERIFICABLE"
+                    persisted.maintenanceEnabled -> "MANTENIMIENTO ACTIVO"
+                    else -> "EN LÍNEA"
+                },
+                badgeColor = when {
+                    isSensitiveUnverified -> Color(0xFFD97706)
+                    persisted.maintenanceEnabled -> SportRed
+                    else -> Color(0xFF22C55E)
+                },
                 footerContent = {
                     val lastAudit = statusLogs.firstOrNull()
                     Text(
-                        text = if (persisted.maintenanceUpdatedAt != null) {
-                            "Última actualización: ${LimaTime.formatTimestampPe(persisted.maintenanceUpdatedAt)} · ${persisted.maintenanceUpdatedByName.ifBlank { lastAudit?.actorEmail ?: "Administrador" }}"
-                        } else {
-                            "Aún no se ha guardado configuración de mantenimiento."
+                        text = when {
+                            isSensitiveUnverified ->
+                                "Configuración privada (Categoría B) no verificable; no se muestran datos inventados ni se permiten cambios hasta restablecer la lectura."
+                            persisted.maintenanceUpdatedAt != null ->
+                                "Última actualización: ${LimaTime.formatTimestampPe(persisted.maintenanceUpdatedAt)} · ${persisted.maintenanceUpdatedByName.ifBlank { lastAudit?.actorEmail ?: "Administrador" }}"
+                            else ->
+                                "Aún no se ha guardado configuración de mantenimiento."
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.72f)
@@ -158,7 +179,7 @@ fun AdminAppStatusContent(
             )
         }
 
-        if (!settingsErrorMessage.isNullOrBlank()) {
+        if (isSensitiveUnverified) {
             item {
                 Surface(
                     color = StatusCancelledBg,
@@ -168,16 +189,39 @@ fun AdminAppStatusContent(
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "No se pudo leer appSettings/main desde Firestore",
+                            "Configuración institucional no verificable en appSettings/main",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = StatusCancelledFg
                         )
                         Text(
-                            settingsErrorMessage,
+                            settingsErrorMessage ?: unavailableState?.userMessage
+                                ?: "No se pudo verificar la configuración institucional desde Firestore.",
                             style = MaterialTheme.typography.bodySmall,
                             color = StatusCancelledFg
                         )
+                        if (unavailableState != null) {
+                            Text(
+                                "Diagnóstico: código=${unavailableState.errorCode}, appCheck=${unavailableState.appCheckStatus}, authVerificado=${unavailableState.authVerified}, uidCoincide=${unavailableState.uidMatched}.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusCancelledFg.copy(alpha = 0.85f)
+                            )
+                            val publicCfg = unavailableState.publicConfig
+                            if (unavailableState.remoteConfigAvailable && publicCfg != null) {
+                                Surface(
+                                    color = StatusInProgressBg,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("admin_remote_config_public_card")
+                                ) {
+                                    Text(
+                                        "Categoría A (Remote Config público activo): mantenimiento=${if (publicCfg.maintenanceEnabled) "ACTIVO" else "INACTIVO"}, WhatsApp público=${publicCfg.whatsappNumber.ifBlank { "sin definir" }}. Los ajustes privados (Categoría B) siguen bloqueados.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StatusInProgressFg,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
                         OutlinedButton(
                             onClick = onRetryLoadSettings,
                             modifier = Modifier.testTag("admin_app_status_retry_button")
@@ -245,16 +289,17 @@ fun AdminAppStatusContent(
                         )
                         val flagRows = listOf(
                             "PARENT_PORTAL_ENABLED (build)" to com.example.security.FeatureFlags.PARENT_PORTAL_ENABLED,
-                            "parentPortalEnabled (remoto)" to persisted.parentPortalEnabled,
+                            "parentPortalEnabled (remoto)" to (!isSensitiveUnverified && persisted.parentPortalEnabled),
                             "IZIPAY_LIVE_ENABLED (build)" to com.example.security.FeatureFlags.IZIPAY_LIVE_ENABLED,
                             "AI_VIDEO_ANALYSIS_ENABLED (build)" to com.example.security.FeatureFlags.AI_VIDEO_ANALYSIS_ENABLED,
                             "ANDROID_RECORDING_WIDGET_ENABLED (build)" to com.example.security.FeatureFlags.ANDROID_RECORDING_WIDGET_ENABLED,
                             "ADVANCED_RANKINGS_ENABLED (build)" to com.example.security.FeatureFlags.ADVANCED_RANKINGS_ENABLED,
                             "ENABLE_BACKEND_CALLABLES (build)" to com.example.security.CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES,
-                            "SPORTS TOPS visible alumnos" to persisted.sportsTopsVisibleToStudents,
-                            "Modo mantenimiento activo" to persisted.maintenanceEnabled
+                            "SPORTS TOPS visible alumnos" to (!isSensitiveUnverified && persisted.sportsTopsVisibleToStudents),
+                            "Modo mantenimiento activo" to (!isSensitiveUnverified && persisted.maintenanceEnabled)
                         )
                         flagRows.forEach { (label, enabled) ->
+                            val unverifiedRemoteRow = isSensitiveUnverified && !label.contains("(build)")
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -262,9 +307,13 @@ fun AdminAppStatusContent(
                             ) {
                                 Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                                 StatusBadge(
-                                    if (enabled) "ACTIVO" else "DESACTIVADO",
-                                    if (enabled) StatusInProgressBg else StatusModifiedBg,
-                                    if (enabled) StatusInProgressFg else StatusModifiedFg
+                                    when {
+                                        unverifiedRemoteRow -> "NO VERIFICABLE"
+                                        enabled -> "ACTIVO"
+                                        else -> "DESACTIVADO"
+                                    },
+                                    if (enabled && !unverifiedRemoteRow) StatusInProgressBg else StatusModifiedBg,
+                                    if (enabled && !unverifiedRemoteRow) StatusInProgressFg else StatusModifiedFg
                                 )
                             }
                         }
@@ -310,7 +359,7 @@ fun AdminAppStatusContent(
         }
 
         // Administrative warning when no official WhatsApp phone is configured
-        if (!whatsappStatus.isConfigured) {
+        if (!isSensitiveUnverified && !whatsappStatus.isConfigured) {
             item {
                 Surface(
                     color = StatusModifiedBg,
@@ -372,6 +421,7 @@ fun AdminAppStatusContent(
                         }
                         Switch(
                             checked = draft.maintenanceEnabled,
+                            enabled = !isSensitiveUnverified,
                             onCheckedChange = { enabled ->
                                 onDraftChange { it.applyUserEdit(maintenanceEnabled = enabled) }
                             },
@@ -489,6 +539,7 @@ fun AdminAppStatusContent(
         // Save Action Button
         item {
             Button(
+                enabled = !isSensitiveUnverified,
                 onClick = {
                     if (hasInvalidNonBlankWhatsapp) {
                         onValidationError(
@@ -512,6 +563,7 @@ fun AdminAppStatusContent(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = when {
+                        isSensitiveUnverified -> "Lectura requerida antes de guardar cambios"
                         !persisted.maintenanceEnabled && draft.maintenanceEnabled -> "Activar Modo Mantenimiento y Guardar"
                         persisted.maintenanceEnabled && !draft.maintenanceEnabled -> "Desactivar Mantenimiento y Restaurar App"
                         else -> "Guardar Configuración de Estado"

@@ -43,6 +43,7 @@ import java.util.UUID
 
 enum class PublicAppStatusState {
     AVAILABLE,
+    PUBLIC_REMOTE_CONFIG,
     INITIALIZING,
     DEFAULTS_ACTIVE,
     MAINTENANCE,
@@ -84,6 +85,9 @@ sealed interface PublicAppStatusResult {
     val isConfirmedMaintenance: Boolean
         get() = false
 
+    val isSensitiveConfigVerified: Boolean
+        get() = false
+
     data object Loading : PublicAppStatusResult
 
     data class Available(
@@ -100,6 +104,40 @@ sealed interface PublicAppStatusResult {
 
         override val isConfirmedMaintenance: Boolean
             get() = settings.maintenanceEnabled
+
+        override val isSensitiveConfigVerified: Boolean
+            get() = true
+    }
+
+    /**
+     * Modo degradado seguro cuando `appSettings/main` no pudo leerse en Firestore (p. ej. PERMISSION_DENIED
+     * o reglas previas al despliegue), pero la configuración PÚBLICA se obtuvo desde Firebase Remote Config.
+     * La configuración institucional/sensible permanece estrictamente bloqueada y NO verificable.
+     */
+    data class PublicRemoteConfigActive(
+        val publicConfig: PublicAcademyConfig,
+        val settings: AcademySettings = publicConfig.toSafePublicAcademySettings(),
+        val firestoreDiagnostic: Unavailable? = null,
+        val bannerMessage: String = "Configuración pública obtenida vía Remote Config; ajustes institucionales privados no verificables."
+    ) : PublicAppStatusResult {
+        override val state: PublicAppStatusState
+            get() = if (publicConfig.maintenanceEnabled) {
+                PublicAppStatusState.MAINTENANCE
+            } else {
+                PublicAppStatusState.PUBLIC_REMOTE_CONFIG
+            }
+
+        override val currentSettings: AcademySettings
+            get() = settings
+
+        override val isAvailable: Boolean
+            get() = !publicConfig.maintenanceEnabled
+
+        override val isConfirmedMaintenance: Boolean
+            get() = publicConfig.maintenanceEnabled
+
+        override val isSensitiveConfigVerified: Boolean
+            get() = false
     }
 
     data class DefaultsActive(
@@ -276,10 +314,36 @@ sealed interface PublicAppStatusResult {
     }
 }
 
+data class AppSettingsRemoteSnapshot(
+    val exists: Boolean,
+    val settings: AcademySettings? = null
+)
+
+fun interface AppSettingsDocumentSource {
+    fun observeAppSettingsDocument(): Flow<AppSettingsRemoteSnapshot>
+}
+
+class AppSettingsAccessException(
+    val kind: AppSettingsAccessFailureKind,
+    override val message: String,
+    val errorCode: String,
+    cause: Throwable? = null
+) : Exception(message, cause)
+
+data class AuthReadSnapshot(
+    val uid: String,
+    val isEmailVerified: Boolean
+)
+
 class AcademyOperationsRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
-    private val databaseId: String = ""
+    private val databaseId: String = "",
+    private val remoteConfigDataSource: PublicRemoteConfigDataSource = FirebasePublicRemoteConfigDataSource(),
+    private val appSettingsDocumentSource: AppSettingsDocumentSource? = null,
+    private val appCheckInspector: (suspend () -> String)? = null,
+    private val idTokenFreshnessChecker: (suspend () -> Result<Unit>)? = null,
+    private val authSnapshotProvider: (() -> AuthReadSnapshot?)? = null
 ) {
     constructor(context: Context) : this(
         db = FirebaseFirestore.getInstance(
@@ -288,6 +352,13 @@ class AcademyOperationsRepository(
         auth = Firebase.auth,
         databaseId = context.applicationContext.getString(R.string.firestore_database_id)
     )
+
+    private fun currentAuthSnapshot(): AuthReadSnapshot? =
+        if (authSnapshotProvider != null) {
+            authSnapshotProvider.invoke()
+        } else {
+            auth.currentUser?.let { AuthReadSnapshot(uid = it.uid, isEmailVerified = it.isEmailVerified) }
+        }
 
     private fun requireUid(): String =
         auth.currentUser?.uid ?: throw IllegalStateException("Sesión requerida.")
@@ -362,6 +433,7 @@ class AcademyOperationsRepository(
     }
 
     private suspend fun resolveAppCheckStatus(): String {
+        appCheckInspector?.let { return it.invoke() }
         return runCatching {
             val hasApp = runCatching { FirebaseApp.getInstance() }.isSuccess
             if (!hasApp) return "NO_FIREBASE_APP"
@@ -374,12 +446,46 @@ class AcademyOperationsRepository(
             }
         }.getOrElse { ex ->
             val simple = ex.javaClass.simpleName.ifBlank { "Exception" }
-            val clean = (ex.message ?: "error")
-                .replace(Regex("[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+"), "[REDACTED]")
-                .take(60)
+            val clean = AuthAuditTracer.sanitizeText(ex.message ?: "error", 60)
             "ERROR_${simple}_$clean"
         }
     }
+
+    private suspend fun verifyAuthTokenFreshness(user: com.google.firebase.auth.FirebaseUser?): Result<Unit> {
+        idTokenFreshnessChecker?.let { return it.invoke() }
+        if (user == null) {
+            return Result.failure(IllegalStateException("UNAUTHENTICATED"))
+        }
+        return runCatching {
+            val tokenRes = user.getIdToken(false).await()
+            if (tokenRes?.token.isNullOrBlank()) {
+                throw IllegalStateException("TOKEN_EXPIRED")
+            }
+        }
+    }
+
+    private fun observeRawAppSettingsDocument(): Flow<AppSettingsRemoteSnapshot> {
+        appSettingsDocumentSource?.let { return it.observeAppSettingsDocument() }
+        return db.collection("appSettings").document("main")
+            .snapshots()
+            .map { snap ->
+                if (!snap.exists()) {
+                    AppSettingsRemoteSnapshot(exists = false, settings = null)
+                } else {
+                    val settings = snap.toObject(
+                        AcademySettings::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ) ?: AcademySettings()
+                    AppSettingsRemoteSnapshot(exists = true, settings = settings)
+                }
+            }
+    }
+
+    private fun isAppCheckFailureStatus(acStatus: String): Boolean =
+        acStatus == "TOKEN_BLANK" ||
+            acStatus.startsWith("ERROR_") ||
+            acStatus.contains("APP_CHECK_REJECTED", ignoreCase = true) ||
+            acStatus.contains("TOKEN_FAILED", ignoreCase = true)
 
     fun observePublicAppStatusState(
         maxAutoRetries: Int = 3,
@@ -389,15 +495,27 @@ class AcademyOperationsRepository(
         while (true) {
             attempt += 1
             var retryNeeded = false
-            db.collection("appSettings").document("main")
-                .snapshots()
-                .map<DocumentSnapshot, PublicAppStatusResult> { snap ->
-                    val hasUser = auth.currentUser != null
-                    if (!snap.exists()) {
+            observeRawAppSettingsDocument()
+                .map<AppSettingsRemoteSnapshot, PublicAppStatusResult> { snap ->
+                    val authSnap = currentAuthSnapshot()
+                    val hasUser = authSnap != null
+                    if (!snap.exists) {
                         val projectId: String = runCatching { FirebaseApp.getInstance().options.projectId }.getOrNull().orEmpty()
                         val buildVariant = if (BuildConfig.DEBUG) "debug" else "release"
-                        val emailVerified = auth.currentUser?.isEmailVerified == true
+                        val emailVerified = authSnap?.isEmailVerified == true
                         val acStatus = resolveAppCheckStatus()
+                        val rcResult = remoteConfigDataSource.fetchPublicConfig()
+                        val safePublicDefaults = when (rcResult) {
+                            is PublicRemoteConfigFetchResult.Success -> rcResult.config.toSafePublicAcademySettings()
+                            is PublicRemoteConfigFetchResult.Failure -> AcademySettings(
+                                maintenanceEnabled = false,
+                                parentPortalEnabled = false,
+                                izipayEnabled = false,
+                                whatsappNumber = "",
+                                pushConfigured = false,
+                                emailConfigured = false
+                            )
+                        }
                         val msg = "Documento appSettings/main no existe en Firestore. Activando valores seguros locales (DEFAULTS_ACTIVE)."
                         logAppStatusDiagnostic(
                             level = "W",
@@ -414,25 +532,18 @@ class AcademyOperationsRepository(
                             technicalMessage = msg
                         )
                         PublicAppStatusResult.DefaultsActive(
-                            settings = AcademySettings(
-                                maintenanceEnabled = false,
-                                parentPortalEnabled = false,
-                                izipayEnabled = false,
-                                whatsappNumber = "",
-                                pushConfigured = false,
-                                emailConfigured = false
-                            ),
+                            settings = safePublicDefaults,
                             isInitializing = false,
                             databaseId = databaseId,
                             projectId = projectId,
-                            bannerMessage = "Aviso institucional: Configuración en modo seguro local (inicialización remota pendiente)."
+                            bannerMessage = if (rcResult is PublicRemoteConfigFetchResult.Success) {
+                                "Aviso institucional: Configuración pública vía Remote Config (inicialización remota en Firestore pendiente)."
+                            } else {
+                                "Aviso institucional: Configuración en modo seguro local (inicialización remota pendiente)."
+                            }
                         )
                     } else {
-                        val settings = snap.toObject(
-                            AcademySettings::class.java,
-                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                        ) ?: AcademySettings()
-                        PublicAppStatusResult.Available(settings)
+                        PublicAppStatusResult.Available(snap.settings ?: AcademySettings())
                     }
                 }
                 .catch { error ->
@@ -440,21 +551,18 @@ class AcademyOperationsRepository(
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (fsErr == null && error is CancellationException) throw error
-                    val user = auth.currentUser
+                    val authSnap = currentAuthSnapshot()
                     val projectId: String = runCatching { FirebaseApp.getInstance().options.projectId }.getOrNull().orEmpty()
                     val buildVariant = if (BuildConfig.DEBUG) "debug" else "release"
-                    val emailVerified = user?.isEmailVerified == true
+                    val emailVerified = authSnap?.isEmailVerified == true
                     val acStatus = resolveAppCheckStatus()
                     val rawMsg = fsErr?.message ?: error.message.orEmpty()
-                    val sanitizedMsg = rawMsg
-                        .replace(Regex("[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+"), "[REDACTED_EMAIL]")
-                        .replace(Regex("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-)[0-9a-fA-F]{12}"), "$1[REDACTED]")
-                        .take(200)
+                    val sanitizedMsg = AuthAuditTracer.sanitizeText(rawMsg, 200)
 
-                    val mapped = PublicAppStatusResult.fromError(
+                    val mappedRaw = PublicAppStatusResult.fromError(
                         error = fsErr ?: error,
                         databaseId = databaseId,
-                        hasAuthenticatedUser = user != null,
+                        hasAuthenticatedUser = authSnap != null,
                         attempt = attempt,
                         projectId = projectId,
                         buildVariant = buildVariant,
@@ -462,6 +570,18 @@ class AcademyOperationsRepository(
                         appCheckStatus = acStatus,
                         technicalMessage = sanitizedMsg
                     )
+                    val mapped = if (
+                        mappedRaw.failureKind == PublicAppStatusFailureKind.PERMISSION_DENIED &&
+                        isAppCheckFailureStatus(acStatus)
+                    ) {
+                        mappedRaw.copy(
+                            failureKind = PublicAppStatusFailureKind.APP_CHECK_REJECTED,
+                            errorCode = "APP_CHECK_REJECTED"
+                        )
+                    } else {
+                        mappedRaw
+                    }
+
                     val shouldRetry = mapped.canAutoRetry && attempt <= maxAutoRetries
                     logAppStatusDiagnostic(
                         level = if (shouldRetry) "W" else "E",
@@ -469,7 +589,7 @@ class AcademyOperationsRepository(
                         errorCode = mapped.errorCode,
                         attempt = attempt,
                         willRetry = shouldRetry,
-                        hasUser = user != null,
+                        hasUser = authSnap != null,
                         emailVerified = emailVerified,
                         projectId = projectId,
                         databaseId = databaseId,
@@ -477,9 +597,26 @@ class AcademyOperationsRepository(
                         appCheckStatus = acStatus,
                         technicalMessage = sanitizedMsg
                     )
-                    emit(mapped.copy(isRetrying = shouldRetry))
-                    if (shouldRetry) {
-                        retryNeeded = true
+
+                    if (mapped.isPermissionDenied) {
+                        when (val rcResult = remoteConfigDataSource.fetchPublicConfig()) {
+                            is PublicRemoteConfigFetchResult.Success -> {
+                                emit(
+                                    PublicAppStatusResult.PublicRemoteConfigActive(
+                                        publicConfig = rcResult.config,
+                                        firestoreDiagnostic = mapped.copy(isRetrying = false)
+                                    )
+                                )
+                            }
+                            is PublicRemoteConfigFetchResult.Failure -> {
+                                emit(mapped.copy(isRetrying = false))
+                            }
+                        }
+                    } else {
+                        emit(mapped.copy(isRetrying = shouldRetry))
+                        if (shouldRetry) {
+                            retryNeeded = true
+                        }
                     }
                 }
                 .collect { state -> emit(state) }
@@ -536,21 +673,324 @@ class AcademyOperationsRepository(
             state.currentSettings
         }
 
-    fun observeAppSettings(): Flow<AcademySettings?> = flow {
-        val uid = requireUid()
+    /**
+     * Consulta autenticada y verificada de `appSettings/main`:
+     * 1. Verifica sesión activa en Firebase Auth.
+     * 2. Verifica coincidencia exacta entre Auth UID y [expectedProfileUid].
+     * 3. Verifica correo verificado y cuenta institucional activa.
+     * 4. Verifica vigencia del token de sesión (`getIdToken(false)`).
+     * 5. Inspecciona el estado real de Firebase App Check.
+     * 6. Ante denegación o indisponibilidad, NUNCA fabrica ajustes sensibles y consulta Remote Config
+     *    únicamente para datos públicos no sensibles.
+     */
+    fun observeAppSettingsReadState(
+        expectedProfileUid: String = "",
+        expectedProfileActive: Boolean = true,
+        requireVerifiedEmail: Boolean = true
+    ): Flow<AppSettingsReadState> = flow {
+        val currentUser = auth.currentUser
+        val authSnap = currentAuthSnapshot()
+        val projectId = runCatching { FirebaseApp.getInstance().options.projectId }.getOrNull().orEmpty()
+        val buildVariant = if (BuildConfig.DEBUG) "debug" else "release"
+
+        suspend fun fetchPublicOnlyConfig(): Pair<PublicAcademyConfig?, Boolean> =
+            when (val rc = remoteConfigDataSource.fetchPublicConfig()) {
+                is PublicRemoteConfigFetchResult.Success -> rc.config to true
+                is PublicRemoteConfigFetchResult.Failure -> null to false
+            }
+
+        if (authSnap == null) {
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            AuthAuditTracer.logStructuredFirestoreFailure(
+                operation = "GET",
+                collection = "appSettings",
+                path = "appSettings/main",
+                repository = "AcademyOperationsRepository",
+                function = "observeAppSettingsReadState",
+                role = "UNAUTHENTICATED",
+                authState = "SIGNED_OUT",
+                emailVerified = false,
+                projectId = projectId,
+                databaseId = databaseId,
+                buildVariant = buildVariant,
+                firestoreCode = "UNAUTHENTICATED",
+                uid = null,
+                sanitizedMessage = "Intento de lectura de configuración institucional sin sesión autenticada."
+            )
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = AppSettingsAccessFailureKind.UNAUTHENTICATED,
+                    userMessage = "No hay una sesión activa en Firebase Authentication para consultar la configuración institucional.",
+                    errorCode = "UNAUTHENTICATED",
+                    authVerified = false,
+                    uidMatched = false,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk
+                )
+            )
+            return@flow
+        }
+
+        val authUid = authSnap.uid
+        if (expectedProfileUid.isNotBlank() && authUid != expectedProfileUid.trim()) {
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            AuthAuditTracer.logStructuredFirestoreFailure(
+                operation = "GET",
+                collection = "appSettings",
+                path = "appSettings/main",
+                repository = "AcademyOperationsRepository",
+                function = "observeAppSettingsReadState",
+                authState = "UID_MISMATCH",
+                emailVerified = authSnap.isEmailVerified,
+                projectId = projectId,
+                databaseId = databaseId,
+                buildVariant = buildVariant,
+                firestoreCode = "UID_MISMATCH",
+                uid = authUid,
+                sanitizedMessage = "Diferencia entre UID autenticado y perfil institucional esperado."
+            )
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = AppSettingsAccessFailureKind.UID_MISMATCH,
+                    userMessage = "La sesión activa no coincide con el perfil institucional cargado.",
+                    errorCode = "UID_MISMATCH",
+                    authVerified = false,
+                    uidMatched = false,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk
+                )
+            )
+            return@flow
+        }
+
+        val verifiedEmail = !requireVerifiedEmail || authSnap.isEmailVerified
+        if (!verifiedEmail) {
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = AppSettingsAccessFailureKind.EMAIL_UNVERIFIED,
+                    userMessage = "Debes verificar tu correo electrónico antes de consultar la configuración institucional.",
+                    errorCode = "EMAIL_NOT_VERIFIED",
+                    authVerified = false,
+                    uidMatched = true,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk
+                )
+            )
+            return@flow
+        }
+
+        if (!expectedProfileActive) {
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = AppSettingsAccessFailureKind.PROFILE_INACTIVE,
+                    userMessage = "Tu cuenta institucional no se encuentra activa para consultar esta configuración.",
+                    errorCode = "PROFILE_INACTIVE",
+                    authVerified = false,
+                    uidMatched = true,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk
+                )
+            )
+            return@flow
+        }
+
+        val tokenCheck = verifyAuthTokenFreshness(currentUser)
+        if (tokenCheck.isFailure) {
+            val tokenErr = tokenCheck.exceptionOrNull()
+            val tokenMsg = AuthAuditTracer.sanitizeText(tokenErr?.message ?: "SESSION_EXPIRED", 160)
+            val isNet = tokenErr is java.io.IOException ||
+                tokenMsg.contains("network", ignoreCase = true) ||
+                tokenMsg.contains("unavailable", ignoreCase = true)
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            val kind = if (isNet) AppSettingsAccessFailureKind.NETWORK_UNAVAILABLE else AppSettingsAccessFailureKind.SESSION_EXPIRED
+            val code = if (isNet) "UNAVAILABLE" else "SESSION_EXPIRED"
+            AuthAuditTracer.logStructuredFirestoreFailure(
+                operation = "GET",
+                collection = "appSettings",
+                path = "appSettings/main",
+                repository = "AcademyOperationsRepository",
+                function = "observeAppSettingsReadState",
+                authState = if (isNet) "AUTHENTICATED" else "SESSION_EXPIRED",
+                emailVerified = verifiedEmail,
+                projectId = projectId,
+                databaseId = databaseId,
+                buildVariant = buildVariant,
+                firestoreCode = code,
+                uid = authUid,
+                sanitizedMessage = tokenMsg
+            )
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = kind,
+                    userMessage = if (isNet) {
+                        "No pudimos comprobar la sesión por falta de conexión de red."
+                    } else {
+                        "Tu sesión institucional expiró o fue revocada. Vuelve a iniciar sesión."
+                    },
+                    errorCode = code,
+                    authVerified = isNet,
+                    uidMatched = true,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk,
+                    technicalDetail = tokenMsg
+                )
+            )
+            return@flow
+        }
+
+        val acStatus = resolveAppCheckStatus()
+        AuthAuditTracer.updateAppCheckState(acStatus)
+        if (isAppCheckFailureStatus(acStatus)) {
+            val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+            AuthAuditTracer.logStructuredFirestoreFailure(
+                operation = "GET",
+                collection = "appSettings",
+                path = "appSettings/main",
+                repository = "AcademyOperationsRepository",
+                function = "observeAppSettingsReadState",
+                authState = "AUTHENTICATED",
+                emailVerified = verifiedEmail,
+                projectId = projectId,
+                databaseId = databaseId,
+                buildVariant = buildVariant,
+                appCheckState = acStatus,
+                firestoreCode = "APP_CHECK_REJECTED",
+                uid = authUid,
+                sanitizedMessage = "Fallo al validar token de Firebase App Check antes de consultar appSettings/main."
+            )
+            emit(
+                AppSettingsReadState.Unavailable(
+                    kind = AppSettingsAccessFailureKind.APP_CHECK_REJECTED,
+                    userMessage = "Firebase App Check no pudo validar la integridad de esta compilación.",
+                    errorCode = "APP_CHECK_REJECTED",
+                    appCheckStatus = acStatus,
+                    authVerified = true,
+                    uidMatched = true,
+                    publicConfig = pubCfg,
+                    remoteConfigAvailable = rcOk,
+                    technicalDetail = acStatus
+                )
+            )
+            return@flow
+        }
+
         emitAll(
-            db.collection("appSettings").document("main")
-                .snapshots()
-                .map { it.toObject(AcademySettings::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fsErr = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fsErr == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fsErr ?: error, OperationType.GET, "appSettings/main")
+            observeRawAppSettingsDocument()
+                .map<AppSettingsRemoteSnapshot, AppSettingsReadState> { snap ->
+                    if (snap.exists) {
+                        val settings = snap.settings ?: AcademySettings()
+                        AppSettingsReadState.Verified(
+                            settings = settings,
+                            publicConfig = PublicAcademyConfig.fromAcademySettings(settings, "FIRESTORE")
+                        )
+                    } else {
+                        val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+                        AppSettingsReadState.DocumentMissing(
+                            publicConfig = pubCfg,
+                            remoteConfigAvailable = rcOk
+                        )
                     }
-                    throw error
+                }
+                .catch { error ->
+                    val fsErr = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsErr == null && error is CancellationException) throw error
+                    val latestAcStatus = resolveAppCheckStatus()
+                    if (currentAuthSnapshot()?.uid == authUid) {
+                        handleFirestoreError(
+                            exception = fsErr ?: error,
+                            operationType = OperationType.GET,
+                            path = "appSettings/main",
+                            repository = "AcademyOperationsRepository",
+                            function = "observeAppSettingsReadState",
+                            appCheckState = latestAcStatus
+                        )
+                    }
+                    val rawMsg = fsErr?.message ?: error.message.orEmpty()
+                    val safeMsg = AuthAuditTracer.sanitizeText(rawMsg, 200)
+                    val code = fsErr?.code
+                    val explicitAppCheck = AuthAuditTracer.isExplicitAppCheckRejection(rawMsg) ||
+                        isAppCheckFailureStatus(latestAcStatus)
+                    val kind = when {
+                        explicitAppCheck && (
+                            code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                                code == FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+                                code == null
+                            ) -> AppSettingsAccessFailureKind.APP_CHECK_REJECTED
+                        code == FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                            AppSettingsAccessFailureKind.SESSION_EXPIRED
+                        code == FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                            AppSettingsAccessFailureKind.PERMISSION_DENIED
+                        code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                            code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
+                            code == FirebaseFirestoreException.Code.ABORTED ||
+                            error is java.io.IOException ->
+                            AppSettingsAccessFailureKind.NETWORK_UNAVAILABLE
+                        code == FirebaseFirestoreException.Code.FAILED_PRECONDITION ||
+                            code == FirebaseFirestoreException.Code.INVALID_ARGUMENT ->
+                            AppSettingsAccessFailureKind.CONFIGURATION_ERROR
+                        else -> AppSettingsAccessFailureKind.UNKNOWN
+                    }
+                    val codeLabel = when (kind) {
+                        AppSettingsAccessFailureKind.APP_CHECK_REJECTED -> "APP_CHECK_REJECTED"
+                        AppSettingsAccessFailureKind.SESSION_EXPIRED -> "SESSION_EXPIRED"
+                        AppSettingsAccessFailureKind.PERMISSION_DENIED -> "PERMISSION_DENIED"
+                        else -> code?.name ?: error::class.java.simpleName.ifBlank { "UNKNOWN" }
+                    }
+                    val userMessage = when (kind) {
+                        AppSettingsAccessFailureKind.APP_CHECK_REJECTED ->
+                            "Firebase rechazó la validación de integridad App Check al consultar appSettings/main."
+                        AppSettingsAccessFailureKind.SESSION_EXPIRED ->
+                            "Tu sesión expiró o necesita renovarse para consultar la configuración institucional."
+                        AppSettingsAccessFailureKind.PERMISSION_DENIED ->
+                            "Permiso denegado en Firestore al consultar la configuración institucional (appSettings/main)."
+                        AppSettingsAccessFailureKind.NETWORK_UNAVAILABLE ->
+                            "No se pudo verificar la configuración institucional por falta de conexión."
+                        AppSettingsAccessFailureKind.CONFIGURATION_ERROR ->
+                            "Error de configuración al consultar la base de datos de ajustes."
+                        else ->
+                            "No se pudo verificar la configuración institucional en este momento."
+                    }
+                    val (pubCfg, rcOk) = fetchPublicOnlyConfig()
+                    emit(
+                        AppSettingsReadState.Unavailable(
+                            kind = kind,
+                            userMessage = userMessage,
+                            errorCode = codeLabel,
+                            appCheckStatus = latestAcStatus,
+                            authVerified = kind != AppSettingsAccessFailureKind.SESSION_EXPIRED,
+                            uidMatched = true,
+                            publicConfig = pubCfg,
+                            remoteConfigAvailable = rcOk,
+                            technicalDetail = safeMsg
+                        )
+                    )
                 }
         )
+    }
+
+    fun observeAppSettings(
+        expectedProfileUid: String = "",
+        expectedProfileActive: Boolean = true,
+        requireVerifiedEmail: Boolean = true
+    ): Flow<AcademySettings?> = observeAppSettingsReadState(
+        expectedProfileUid = expectedProfileUid,
+        expectedProfileActive = expectedProfileActive,
+        requireVerifiedEmail = requireVerifiedEmail
+    ).map { state ->
+        when (state) {
+            is AppSettingsReadState.Verified -> state.settings
+            is AppSettingsReadState.DocumentMissing -> null
+            is AppSettingsReadState.Unavailable -> throw AppSettingsAccessException(
+                kind = state.kind,
+                message = "${state.errorCode}: ${state.userMessage}",
+                errorCode = state.errorCode
+            )
+            AppSettingsReadState.Loading -> null
+        }
     }
 
     suspend fun saveStudentProfile(
