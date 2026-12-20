@@ -1072,9 +1072,11 @@ class AcademySessionViewModel(
                     _feedbackBanner.value = "Invitación creada para ${created.email} (${created.role.spanishLabel})."
                 },
                 onFailure = {
+                    val acState = com.example.security.AuthAuditTracer.currentSessionContext().appCheckState
                     _feedbackBanner.value = SalErrorClassifier.toFriendlyMessage(
-                        it,
-                        subject = "invitación de usuario"
+                        throwable = it,
+                        subject = "invitación de usuario",
+                        appCheckState = acState
                     )
                 }
             )

@@ -26,24 +26,61 @@ data class FriendlyErrorInfo(
 )
 
 /**
+ * Represents a client-side RBAC or quota-policy denial (distinct from Firestore server
+ * PERMISSION_DENIED and App Check rejections) so its exact policy reason is preserved.
+ */
+class LocalAuthorizationException(
+    message: String,
+    val policyCode: String = "LOCAL_ROLE_POLICY"
+) : SecurityException(message)
+
+/**
  * Translates raw Firebase, network, and platform errors into clear, actionable Spanish guidance
  * without hiding real failures or leaking internal SDK codes, stack traces, or tokens.
  */
 object SalErrorClassifier {
 
+    fun isAppCheckStateDegraded(appCheckState: String?): Boolean {
+        val clean = appCheckState?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        if (clean.isEmpty()) return false
+        return clean.startsWith("INIT_FAILED") ||
+            clean.startsWith("TOKEN_FAILED") ||
+            clean == "TOKEN_EMPTY" ||
+            clean == "TOKEN_BLANK" ||
+            clean.contains("APP_CHECK_REJECTED")
+    }
+
     fun classify(
         throwable: Throwable?,
         isOnline: Boolean = true,
-        subject: String = "la información"
+        subject: String = "la información",
+        appCheckState: String = ""
     ): FriendlyErrorInfo {
+        if (throwable is LocalAuthorizationException) {
+            val cleanMsg = throwable.message?.trim().orEmpty()
+                .ifBlank { "La acción no está permitida para el rol o política actual." }
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.PERMISSION_DENIED,
+                title = "Acción bloqueada por política de rol",
+                message = cleanMsg,
+                actionHint = "Verifica que el rol de destino esté habilitado para tu cuenta institucional.",
+                canRetry = false
+            )
+        }
         val raw = buildCauseText(throwable)
-        return classify(rawMessage = raw, isOnline = isOnline, subject = subject)
+        return classify(
+            rawMessage = raw,
+            isOnline = isOnline,
+            subject = subject,
+            appCheckState = appCheckState
+        )
     }
 
     fun classify(
         rawMessage: String?,
         isOnline: Boolean = true,
-        subject: String = "la información"
+        subject: String = "la información",
+        appCheckState: String = ""
     ): FriendlyErrorInfo {
         val normalized = rawMessage.orEmpty().trim().lowercase(Locale.ROOT)
         val safeSubject = subject.trim().ifEmpty { "la información" }
@@ -188,6 +225,15 @@ object SalErrorClassifier {
                 "uid_mismatch"
             )
         ) {
+            if (isAppCheckStateDegraded(appCheckState)) {
+                return FriendlyErrorInfo(
+                    kind = SalErrorKind.APP_CHECK_FAILED,
+                    title = "Verificación de integridad pendiente (App Check)",
+                    message = "La verificación App Check falló o no está validada al acceder a $safeSubject.",
+                    actionHint = "Verifica que el token Debug de App Check esté registrado en Firebase Console o que la app esté firmada correctamente.",
+                    canRetry = true
+                )
+            }
             return FriendlyErrorInfo(
                 kind = SalErrorKind.PERMISSION_DENIED,
                 title = "Acceso no autorizado",
@@ -304,18 +350,30 @@ object SalErrorClassifier {
     fun toFriendlyMessage(
         throwable: Throwable?,
         subject: String = "los datos",
-        isOnline: Boolean = true
+        isOnline: Boolean = true,
+        appCheckState: String = ""
     ): String {
-        val info = classify(throwable = throwable, isOnline = isOnline, subject = subject)
+        val info = classify(
+            throwable = throwable,
+            isOnline = isOnline,
+            subject = subject,
+            appCheckState = appCheckState
+        )
         return "${info.title}: ${info.message}"
     }
 
     fun toFriendlyMessage(
         rawMessage: String?,
         subject: String = "los datos",
-        isOnline: Boolean = true
+        isOnline: Boolean = true,
+        appCheckState: String = ""
     ): String {
-        val info = classify(rawMessage = rawMessage, isOnline = isOnline, subject = subject)
+        val info = classify(
+            rawMessage = rawMessage,
+            isOnline = isOnline,
+            subject = subject,
+            appCheckState = appCheckState
+        )
         return "${info.title}: ${info.message}"
     }
 

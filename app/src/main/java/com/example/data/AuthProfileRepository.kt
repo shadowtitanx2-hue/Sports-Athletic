@@ -16,6 +16,7 @@ import com.example.security.FeatureFlags
 import com.example.security.OperationType
 import com.example.security.UserCreationQuotaPolicy
 import com.example.security.handleFirestoreError
+import com.example.util.LocalAuthorizationException
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -167,6 +168,68 @@ class AuthProfileRepository(
     private suspend fun loadTargetAccount(targetUid: String): UserAccount? {
         val snap = db.collection("users").document(targetUid).get().await()
         return snap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    }
+
+    /**
+     * Resolves the caller's effective role for invite creation in a single read of users/{uid}.
+     * Unlike isCurrentCallerSuperAdmin()/isCurrentCallerAdmin(), this NEVER swallows Firestore
+     * or network errors from users/{uid} into `false`, preventing a real SUPER_ADMIN from being
+     * silently downgraded when the profile read fails (e.g., App Check 403 or PERMISSION_DENIED).
+     */
+    private suspend fun resolveInviteCallerRoleStrict(user: FirebaseUser): UserRole {
+        if (!user.isEmailVerified) {
+            throw LocalAuthorizationException(
+                "Debes verificar tu correo electrónico antes de crear invitaciones.",
+                "EMAIL_NOT_VERIFIED"
+            )
+        }
+        val account = loadTargetAccount(user.uid)
+        if (account != null) {
+            if (account.parsedStatus != AccountStatus.ACTIVE) {
+                throw LocalAuthorizationException(
+                    "Tu cuenta no está activa para crear usuarios.",
+                    "PROFILE_INACTIVE"
+                )
+            }
+            if (account.parsedRole == UserRole.SUPER_ADMIN) {
+                return UserRole.SUPER_ADMIN
+            }
+            if (account.role.isNotBlank()) {
+                return account.parsedRole
+            }
+        }
+        val email = user.email?.trim()?.lowercase().orEmpty()
+        if (email == SUPER_ADMIN_EMAIL) return UserRole.SUPER_ADMIN
+        val claims = try {
+            user.getIdToken(false).await().claims
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyMap()
+        }
+        if (claims["role"] == UserRole.SUPER_ADMIN.name) return UserRole.SUPER_ADMIN
+        val isSuperMarker = try {
+            db.collection("superAdmins").document(user.uid).get().await().exists()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (isSuperMarker) return UserRole.SUPER_ADMIN
+        if (email == BOOTSTRAPPED_ADMIN_EMAIL) return UserRole.ADMIN
+        if (claims["role"] == UserRole.ADMIN.name) return UserRole.ADMIN
+        val isAdminMarker = try {
+            db.collection("admins").document(user.uid).get().await().exists()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        if (isAdminMarker) return UserRole.ADMIN
+        throw LocalAuthorizationException(
+            "Tu perfil institucional no tiene un rol activo habilitado para crear invitaciones.",
+            "ROLE_MISSING"
+        )
     }
 
     private suspend fun isProtectedSuperAdmin(targetUid: String, existing: UserAccount?): Boolean {
@@ -718,73 +781,122 @@ class AuthProfileRepository(
             return Result.failure(IllegalArgumentException("La cuenta $SUPER_ADMIN_EMAIL activa directamente su rol SUPER_ADMIN al iniciar sesión con Google verificado."))
         }
 
-        return try {
-            val creatorUid = requireUid()
-            val callerEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
-            val callerSuperAdmin = isCurrentCallerSuperAdmin()
-            val callerIsAdmin = isCurrentCallerAdmin()
+        val user = auth.currentUser
+            ?: return Result.failure(IllegalStateException("Debes iniciar sesión para continuar."))
+        val creatorUid = user.uid
+        val callerEmail = user.email?.trim()?.lowercase().orEmpty()
 
-            if (role == UserRole.ADMIN && !callerSuperAdmin) {
-                return Result.failure(SecurityException("Solo el Administrador principal (SUPER_ADMIN) puede crear administradores adicionales."))
-            }
+        // Stage 1: Strict single-read caller role resolution (never swallows users/{uid} errors).
+        val callerRole = try {
+            resolveInviteCallerRoleStrict(user)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LocalAuthorizationException) {
+            return Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(
+                e,
+                OperationType.GET,
+                "users/$creatorUid",
+                repository = "AuthProfileRepository",
+                function = "createMemberInvite"
+            )
+            return Result.failure(e)
+        }
 
-            // Duplicate check: prevent duplicate PENDING invite from the same creator to the same email
-            val duplicatePending = db.collection("invites")
+        if (role == UserRole.ADMIN && callerRole != UserRole.SUPER_ADMIN) {
+            return Result.failure(
+                LocalAuthorizationException(
+                    "Solo el Administrador principal (SUPER_ADMIN) puede crear administradores adicionales.",
+                    "ADMIN_REQUIRES_SUPER_ADMIN"
+                )
+            )
+        }
+
+        // Stage 2: Duplicate check (LIST invites) attributed explicitly to invites LIST.
+        val duplicatePending = try {
+            db.collection("invites")
                 .whereEqualTo("createdByUid", creatorUid)
                 .whereEqualTo("email", normalizedEmail)
                 .get()
                 .await()
                 .toObjects(MemberInvite::class.java)
                 .any { it.status == "PENDING" }
-            if (duplicatePending) {
-                return Result.failure(IllegalStateException("Ya tienes una invitación pendiente para $normalizedEmail."))
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(
+                e,
+                OperationType.LIST,
+                "invites",
+                repository = "AuthProfileRepository",
+                function = "createMemberInvite"
+            )
+            return Result.failure(e)
+        }
+        if (duplicatePending) {
+            return Result.failure(IllegalStateException("Ya tienes una invitación pendiente para $normalizedEmail."))
+        }
 
-            val remoteParentEnabled = parentPortalEnabled ?: try {
-                val settingsSnap = db.collection("appSettings").document("main").get().await()
-                settingsSnap.exists() && settingsSnap.getBoolean("parentPortalEnabled") == true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val code = generateSequence(e as Throwable) { it.cause }
-                    .filterIsInstance<com.google.firebase.firestore.FirebaseFirestoreException>()
-                    .firstOrNull()?.code?.name ?: e::class.java.simpleName
-                runCatching { android.util.Log.w("AppStatus", "createInvite parentPortalEnabled fallback=false code=$code") }
-                false
-            }
-            val effectiveParentPortalEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
+        val remoteParentEnabled = parentPortalEnabled ?: try {
+            val settingsSnap = db.collection("appSettings").document("main").get().await()
+            settingsSnap.exists() && settingsSnap.getBoolean("parentPortalEnabled") == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val code = generateSequence(e as Throwable) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()?.code?.name ?: e::class.java.simpleName
+            runCatching { android.util.Log.w("AppStatus", "createInvite parentPortalEnabled fallback=false code=$code") }
+            false
+        }
+        val effectiveParentPortalEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
 
-            val inviteId = newId("inv")
-            val rawCode = CryptoAccessGenerator.generateSecureCode(22)
-            val codeHash = CryptoAccessGenerator.sha256Hex(rawCode)
-            val expiresAt = Timestamp(Date(System.currentTimeMillis() + 7L * 24L * 3600L * 1000L))
+        val inviteId = newId("inv")
+        val rawCode = CryptoAccessGenerator.generateSecureCode(22)
+        val codeHash = CryptoAccessGenerator.sha256Hex(rawCode)
+        val expiresAt = Timestamp(Date(System.currentTimeMillis() + 7L * 24L * 3600L * 1000L))
 
-            val userRef = db.collection("users").document(creatorUid)
-            val quotaRef = db.collection("userCreationQuotas").document(creatorUid)
-            val inviteRef = db.collection("invites").document(inviteId)
-            val auditRef = db.collection("auditLogs").document(newId("log"))
+        val userRef = db.collection("users").document(creatorUid)
+        val quotaRef = db.collection("userCreationQuotas").document(creatorUid)
+        val inviteRef = db.collection("invites").document(inviteId)
+        val auditRef = db.collection("auditLogs").document(newId("log"))
 
+        // Stage 3: Atomic transaction for invite (+ quota reservation for limited creators, required by rules).
+        try {
             db.runTransaction { tx ->
                 val userSnap = tx.get(userRef)
-                val userRole = when {
-                    callerSuperAdmin -> UserRole.SUPER_ADMIN
-                    callerIsAdmin -> UserRole.ADMIN
-                    else -> {
-                        val acct = userSnap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        if (acct == null || acct.parsedStatus != AccountStatus.ACTIVE) {
-                            throw SecurityException("Tu cuenta no está activa para crear usuarios.")
-                        }
-                        acct.parsedRole
+                val acct = userSnap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                val userRole = if (acct != null) {
+                    if (acct.parsedStatus != AccountStatus.ACTIVE) {
+                        throw LocalAuthorizationException(
+                            "Tu cuenta no está activa para crear usuarios.",
+                            "PROFILE_INACTIVE"
+                        )
                     }
+                    if (acct.role.isNotBlank()) acct.parsedRole else callerRole
+                } else {
+                    callerRole
+                }
+
+                if (role == UserRole.ADMIN && userRole != UserRole.SUPER_ADMIN) {
+                    throw LocalAuthorizationException(
+                        "Solo el Administrador principal (SUPER_ADMIN) puede crear administradores adicionales.",
+                        "ADMIN_REQUIRES_SUPER_ADMIN"
+                    )
                 }
 
                 if (!UserCreationQuotaPolicy.canCreateRole(userRole, role, effectiveParentPortalEnabled)) {
-                    val msg = if ((role == UserRole.PARENT || userRole == UserRole.PARENT) && !effectiveParentPortalEnabled) {
+                    val parentBlocked = (role == UserRole.PARENT || userRole == UserRole.PARENT) && !effectiveParentPortalEnabled
+                    val msg = if (parentBlocked) {
                         "El portal de padres/apoderados está deshabilitado actualmente por administración."
                     } else {
                         "No tienes permisos para crear usuarios con el rol ${role.spanishLabel}."
                     }
-                    throw SecurityException(msg)
+                    throw LocalAuthorizationException(
+                        msg,
+                        if (parentBlocked) "PARENT_PORTAL_DISABLED" else "LOCAL_ROLE_POLICY"
+                    )
                 }
 
                 if (UserCreationQuotaPolicy.isLimitedCreator(userRole)) {
@@ -836,37 +948,63 @@ class AuthProfileRepository(
                 if (categoryId.isNotBlank()) payload["categoryId"] = categoryId
 
                 tx.set(inviteRef, payload)
-                tx.set(
-                    auditRef,
-                    mapOf(
-                        "actorUid" to creatorUid,
-                        "actorEmail" to callerEmail,
-                        "action" to "CREATE_INVITE",
-                        "entityType" to "invites",
-                        "entityId" to inviteId,
-                        "newSummary" to "Invitación ${role.name} para $normalizedEmail",
-                        "outcome" to "SUCCESS",
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                )
             }.await()
-
-            Result.success(
-                CreatedInviteResult(
-                    inviteId = inviteId,
-                    oneTimeAccessCode = rawCode,
-                    email = normalizedEmail,
-                    nombres = cleanNombres,
-                    apellidos = cleanApellidos,
-                    role = role
-                )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LocalAuthorizationException) {
+            return Result.failure(e)
+        } catch (e: IllegalStateException) {
+            return Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(
+                e,
+                OperationType.CREATE,
+                "invites",
+                repository = "AuthProfileRepository",
+                function = "createMemberInvite"
             )
+            return Result.failure(e)
+        }
+
+        // Stage 4: Decoupled audit log write so an auditLogs failure never misreports invites CREATE.
+        try {
+            auditRef.set(
+                mapOf(
+                    "actorUid" to creatorUid,
+                    "actorEmail" to callerEmail,
+                    "action" to "CREATE_INVITE",
+                    "entityType" to "invites",
+                    "entityId" to inviteId,
+                    "newSummary" to "Invitación ${role.name} para $normalizedEmail",
+                    "outcome" to "SUCCESS",
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "invites")
-            Result.failure(e)
+            handleFirestoreError(
+                e,
+                OperationType.CREATE,
+                "auditLogs",
+                repository = "AuthProfileRepository",
+                function = "createMemberInvite"
+            )
+            runCatching {
+                android.util.Log.w("AppStatus", "createMemberInvite auditLogs write failed for inviteId=$inviteId")
+            }
         }
+
+        return Result.success(
+            CreatedInviteResult(
+                inviteId = inviteId,
+                oneTimeAccessCode = rawCode,
+                email = normalizedEmail,
+                nombres = cleanNombres,
+                apellidos = cleanApellidos,
+                role = role
+            )
+        )
     }
 
     suspend fun validateInviteBeforeRegistration(rawCode: String, email: String): Result<MemberInvite> {
