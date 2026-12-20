@@ -31,6 +31,12 @@ service cloud.firestore {
              request.auth.token.email_verified == true;
     }
 
+    function tokenEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
     function authEmailLower() {
       return request.auth.token.email.lower();
     }
@@ -45,8 +51,10 @@ service cloud.firestore {
       let hasU = exists(p);
       let u = hasU ? get(p).data : {};
       let role = hasU ? u.get('role', '') : '';
+      let email = tokenEmailLower();
       return (!hasU || u.get('status', '') == 'ACTIVE') && (
-        request.auth.token.email.lower() == 'eltails9000@gmail.com' ||
+        (hasU && role == 'SUPER_ADMIN') ||
+        (email == 'eltails9000@gmail.com' && (!hasU || role == 'SUPER_ADMIN')) ||
         ((!hasU || role == 'SUPER_ADMIN') &&
          (request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
           exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid))))
@@ -62,7 +70,7 @@ service cloud.firestore {
       let hasU = exists(p);
       let u = hasU ? get(p).data : {};
       return hasVerifiedEmail() &&
-             request.auth.token.email.lower() == 'shadowtitanx2@gmail.com' &&
+             tokenEmailLower() == 'shadowtitanx2@gmail.com' &&
              (!hasU || (u.get('status', '') == 'ACTIVE' && u.get('role', '') in ['ADMIN', 'SUPER_ADMIN']));
     }
 
@@ -71,9 +79,10 @@ service cloud.firestore {
       let hasU = exists(p);
       let u = hasU ? get(p).data : {};
       let role = hasU ? u.get('role', '') : '';
+      let email = tokenEmailLower();
       return (!hasU || (u.get('status', '') == 'ACTIVE' && role in ['ADMIN', 'SUPER_ADMIN'])) && (
         role == 'ADMIN' ||
-        request.auth.token.email.lower() == 'shadowtitanx2@gmail.com' ||
+        email == 'shadowtitanx2@gmail.com' ||
         request.auth.token.get('role', '') == 'ADMIN' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
@@ -88,10 +97,10 @@ service cloud.firestore {
       let hasU = exists(p);
       let u = hasU ? get(p).data : {};
       let role = hasU ? u.get('role', '') : '';
-      let email = request.auth.token.email.lower();
+      let email = tokenEmailLower();
       return (!hasU || u.get('status', '') == 'ACTIVE') && (
-        email == 'eltails9000@gmail.com' ||
-        role == 'ADMIN' ||
+        (hasU && role in ['ADMIN', 'SUPER_ADMIN']) ||
+        (email == 'eltails9000@gmail.com' && (!hasU || role == 'SUPER_ADMIN')) ||
         ((!hasU || role == 'SUPER_ADMIN') &&
          (request.auth.token.get('role', '') == 'SUPER_ADMIN' ||
           exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid)))) ||
@@ -524,7 +533,7 @@ service cloud.firestore {
                (
                  d.recordedByUid == uid &&
                  active &&
-                 (!(role in ['TEACHER', 'STUDENT', 'PARENT', 'GUEST']) || request.auth.token.email.lower() == 'eltails9000@gmail.com') &&
+                 !(role in ['TEACHER', 'STUDENT', 'PARENT', 'GUEST']) &&
                  isAdminVerified()
                )
              ) &&
@@ -1044,7 +1053,7 @@ service cloud.firestore {
              d.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'previousSummary', 'newSummary', 'outcome', 'createdAt']) &&
              active && (
                (
-                 (!(role in ['TEACHER', 'STUDENT', 'PARENT', 'GUEST']) || request.auth.token.email.lower() == 'eltails9000@gmail.com') &&
+                 !(role in ['TEACHER', 'STUDENT', 'PARENT', 'GUEST']) &&
                  isAdminVerified()
                ) ||
                (
@@ -1270,7 +1279,9 @@ service cloud.firestore {
                        isValidUserAccount(incoming()) && (
                          (
                            isSuperAdmin() &&
-                           (incoming().role != 'SUPER_ADMIN' || incoming().email.lower() == 'eltails9000@gmail.com')
+                           (incoming().role != 'SUPER_ADMIN' ||
+                            incoming().email.lower() == 'eltails9000@gmail.com' ||
+                            (request.auth.uid == uid && request.auth.token.get('role', '') == 'SUPER_ADMIN'))
                          ) ||
                          (
                            isAdmin() &&
@@ -1284,7 +1295,8 @@ service cloud.firestore {
                            incoming().email.lower() == authEmailLower() &&
                            incoming().status == 'ACTIVE' &&
                            (
-                             (isSuperAdmin() && incoming().role == 'SUPER_ADMIN' && incoming().email.lower() == 'eltails9000@gmail.com') ||
+                             (isSuperAdmin() && incoming().role == 'SUPER_ADMIN' &&
+                              (incoming().email.lower() == 'eltails9000@gmail.com' || request.auth.token.get('role', '') == 'SUPER_ADMIN')) ||
                              (isBootstrappedAdmin() && incoming().role == 'ADMIN') ||
                              (incoming().role == 'GUEST' && !('inviteId' in incoming())) ||
                              (

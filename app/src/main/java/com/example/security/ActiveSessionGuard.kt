@@ -186,7 +186,7 @@ object ActiveSessionGuard {
         val activeEmail = snapshot.authEmail?.trim()?.lowercase()
             ?.takeIf { it.isNotBlank() }
             ?: loaded.email.trim().lowercase()
-        val verifiedPrincipalSuperAdmin = isAuthorizedSuperAdminSession(
+        val isVerifiedSuperAdmin = isAuthorizedSuperAdminSession(
             isSignedIn = true,
             email = activeEmail,
             emailVerified = snapshot.emailVerified,
@@ -195,7 +195,7 @@ object ActiveSessionGuard {
         )
 
         val isAllowedForRole = when (action) {
-            SessionAction.MANAGE_SUPER_ADMIN_ONLY -> verifiedPrincipalSuperAdmin
+            SessionAction.MANAGE_SUPER_ADMIN_ONLY -> isVerifiedSuperAdmin
 
             SessionAction.CREATE_INVITE,
             SessionAction.MANAGE_USERS,
@@ -207,18 +207,18 @@ object ActiveSessionGuard {
             SessionAction.ACCESS_ADMIN_TOOLS,
             SessionAction.MANAGE_ADMIN_CODES,
             SessionAction.VIEW_AUDIT_LOGS ->
-                activeRole == UserRole.ADMIN || verifiedPrincipalSuperAdmin
+                activeRole == UserRole.ADMIN || isVerifiedSuperAdmin
 
             SessionAction.TEACHER_VIEW_ASSIGNED_GROUPS,
             SessionAction.TEACHER_RECORD_ATTENDANCE,
             SessionAction.TEACHER_MANAGE_TRAINING_PLANS,
             SessionAction.TEACHER_PUBLISH_GROUP_NOTICE ->
-                activeRole == UserRole.TEACHER || activeRole == UserRole.ADMIN || verifiedPrincipalSuperAdmin
+                activeRole == UserRole.TEACHER || activeRole == UserRole.ADMIN || isVerifiedSuperAdmin
 
             SessionAction.STUDENT_VIEW_OWN_PROFILE,
             SessionAction.STUDENT_VIEW_OWN_ATTENDANCE,
             SessionAction.STUDENT_VIEW_OWN_FEES ->
-                activeRole == UserRole.STUDENT || activeRole == UserRole.ADMIN || verifiedPrincipalSuperAdmin
+                activeRole == UserRole.STUDENT || activeRole == UserRole.ADMIN || isVerifiedSuperAdmin
 
             SessionAction.UPDATE_OWN_PROFILE -> true
         }

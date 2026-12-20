@@ -76,10 +76,19 @@ class MasterRepairVerificationTest {
                 role = UserRole.SUPER_ADMIN
             )
         )
+        assertTrue(
+            isAuthorizedSuperAdminSession(
+                isSignedIn = true,
+                email = "director.institucional@sal.pe",
+                emailVerified = true,
+                status = AccountStatus.ACTIVE,
+                role = UserRole.SUPER_ADMIN
+            )
+        )
         assertFalse(
             isAuthorizedSuperAdminSession(
                 isSignedIn = true,
-                email = "shadowtitanx2@gmail.com",
+                email = "   ",
                 emailVerified = true,
                 status = AccountStatus.ACTIVE,
                 role = UserRole.SUPER_ADMIN

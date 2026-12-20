@@ -93,7 +93,7 @@ fun AdminAppStatusScreen(vm: AcademySessionViewModel) {
         persisted = persisted,
         draft = draft,
         statusLogs = statusLogs,
-        isSuperAdmin = vm.currentUser.isSuperAdminAccount,
+        isSuperAdmin = vm.isSuperAdmin,
         settingsErrorMessage = settingsErrorMessage,
         settingsDocMissing = settingsDocMissing,
         onRetryLoadSettings = { vm.retryAppSettings() },

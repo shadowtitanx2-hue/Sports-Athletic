@@ -12,7 +12,7 @@ const val MAX_SUPER_ADMIN_SAVED_ACCOUNTS = 200
 const val AUTHORIZED_SUPER_ADMIN_EMAIL = "eltails9000@gmail.com"
 
 /**
- * Single authoritative authorization check for the SUPER_ADMIN remembered-account exception.
+ * Single authoritative authorization check for an active institutional SUPER_ADMIN session.
  * DataStore entries NEVER grant privileges; all five live institutional signals are required.
  */
 fun isAuthorizedSuperAdminSession(
@@ -23,7 +23,7 @@ fun isAuthorizedSuperAdminSession(
     role: UserRole?
 ): Boolean = isSignedIn &&
     emailVerified &&
-    email?.trim()?.lowercase() == AUTHORIZED_SUPER_ADMIN_EMAIL &&
+    !email.isNullOrBlank() &&
     status == AccountStatus.ACTIVE &&
     role == UserRole.SUPER_ADMIN
 

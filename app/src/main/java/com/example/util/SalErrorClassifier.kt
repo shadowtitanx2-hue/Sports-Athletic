@@ -5,6 +5,7 @@ import java.util.Locale
 enum class SalErrorKind {
     OFFLINE,
     SLOW_CONNECTION,
+    APP_CHECK_FAILED,
     AUTH_ERROR,
     EMAIL_NOT_VERIFIED,
     PERMISSION_DENIED,
@@ -87,6 +88,27 @@ object SalErrorClassifier {
                 title = "La conexión está tardando demasiado",
                 message = "El servidor tardó más de lo esperado en responder al cargar $safeSubject.",
                 actionHint = "Espera unos segundos o muévete a una zona con mejor señal y reintenta.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "app check",
+                "appcheck",
+                "app_check",
+                "attestation",
+                "play integrity",
+                "playintegrity",
+                "recaptcha",
+                "check permission denied"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.APP_CHECK_FAILED,
+                title = "Verificación de integridad pendiente (App Check)",
+                message = "Firebase rechazó temporalmente la verificación de la aplicación al acceder a $safeSubject.",
+                actionHint = "Verifica que la app esté firmada correctamente y con conexión estable, o registra el token Debug de App Check.",
                 canRetry = true
             )
         }

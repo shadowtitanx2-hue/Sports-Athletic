@@ -5837,6 +5837,193 @@ test("Phase 8.19: appSettings/main public get (missing & existing), non-admin wr
   assert.equal(maintSnap.data().whatsappNumber, "934349867");
 });
 
+test("Comprehensive 22-Scenario Suite: Institutional SUPER_ADMIN, RBAC Matrix, and Zero-Trust Enforcement", async () => {
+  const INST_SA_UID = "inst_super_admin_uid";
+  const INST_SA_EMAIL = "director.lambayeque@sal.pe";
+  const PRINCIPAL_UID = "principal_sa_uid";
+  const CLAIM_SA_UID = "claim_sa_uid";
+  const ADMIN_2_UID = "normal_admin_uid";
+  const COACH_UID = "coach_rb_uid";
+  const STU_UID = "student_rb_uid";
+  const PAR_UID = "parent_rb_uid";
+  const GUEST_UID = "guest_rb_uid";
+  const SUSP_SA_UID = "suspended_sa_uid";
+  const INACT_SA_UID = "inactive_sa_uid";
+  const DOWN_SA_UID = "downgraded_principal_uid";
+  const ts = pastDate(5000);
+  const futureExp = new Date(Date.now() + 7 * 24 * 3600 * 1000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    // 1. Institutional SUPER_ADMIN in users/{uid} WITHOUT custom claim and WITHOUT superAdmins/{uid} doc
+    await db.collection("users").doc(INST_SA_UID).set({
+      userId: INST_SA_UID, email: INST_SA_EMAIL, nombres: "Director", apellidos: "General",
+      role: "SUPER_ADMIN", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(ADMIN_2_UID).set({
+      userId: ADMIN_2_UID, email: "admin2@sal.pe", nombres: "Admin", apellidos: "Operativo",
+      role: "ADMIN", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(COACH_UID).set({
+      userId: COACH_UID, email: "coach@sal.pe", nombres: "Coach", apellidos: "Uno",
+      role: "TEACHER", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(STU_UID).set({
+      userId: STU_UID, email: "stu@sal.pe", nombres: "Alumno", apellidos: "Uno",
+      role: "STUDENT", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(PAR_UID).set({
+      userId: PAR_UID, email: "par@sal.pe", nombres: "Padre", apellidos: "Uno",
+      role: "PARENT", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(GUEST_UID).set({
+      userId: GUEST_UID, email: "guest@sal.pe", nombres: "Invitado", apellidos: "Uno",
+      role: "GUEST", status: "ACTIVE", activationStatus: "ACTIVATED", createdAt: ts, updatedAt: ts,
+    });
+    // Suspended & Inactive SUPER_ADMIN accounts
+    await db.collection("users").doc(SUSP_SA_UID).set({
+      userId: SUSP_SA_UID, email: "susp.sa@sal.pe", nombres: "Susp", apellidos: "SA",
+      role: "SUPER_ADMIN", status: "SUSPENDED", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("users").doc(INACT_SA_UID).set({
+      userId: INACT_SA_UID, email: "inact.sa@sal.pe", nombres: "Inact", apellidos: "SA",
+      role: "SUPER_ADMIN", status: "INACTIVE", createdAt: ts, updatedAt: ts,
+    });
+    // Downgraded principal email explicitly assigned STUDENT role
+    await db.collection("users").doc(DOWN_SA_UID).set({
+      userId: DOWN_SA_UID, email: "eltails9000@gmail.com", nombres: "Degradado", apellidos: "Cuenta",
+      role: "STUDENT", status: "ACTIVE", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("groups").doc("grp_rb_1").set({
+      name: "Sub-15", disciplineId: "disc_1", categoryId: "cat_1",
+      coachUid: COACH_UID, coachName: "Coach Uno", facilityId: "fac_1", facilityName: "Coliseo",
+      capacity: 20, studentUids: [STU_UID], status: "ACTIVE", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("studentFees").doc("fee_rb_1").set({
+      studentUid: STU_UID, studentName: "Alumno Uno", groupId: "grp_rb_1", groupName: "Sub-15",
+      month: 5, year: 2026, originalAmountPen: 70, finalAmountPen: 70, dueDate: "2026-05-10",
+      status: "PENDIENTE", createdAt: ts, updatedAt: ts,
+    });
+  });
+
+  const instSaDb = testEnv.authenticatedContext(INST_SA_UID, { email: INST_SA_EMAIL, email_verified: true }).firestore();
+  const unverifiedSaDb = testEnv.authenticatedContext(INST_SA_UID, { email: INST_SA_EMAIL, email_verified: false }).firestore();
+  const suspSaDb = testEnv.authenticatedContext(SUSP_SA_UID, { email: "susp.sa@sal.pe", email_verified: true }).firestore();
+  const inactSaDb = testEnv.authenticatedContext(INACT_SA_UID, { email: "inact.sa@sal.pe", email_verified: true }).firestore();
+  const downPrincipalDb = testEnv.authenticatedContext(DOWN_SA_UID, { email: "eltails9000@gmail.com", email_verified: true }).firestore();
+  const claimSaDb = testEnv.authenticatedContext(CLAIM_SA_UID, { email: "claim.sa@sal.pe", email_verified: true, role: "SUPER_ADMIN" }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_2_UID, { email: "admin2@sal.pe", email_verified: true }).firestore();
+  const coachDb = testEnv.authenticatedContext(COACH_UID, { email: "coach@sal.pe", email_verified: true }).firestore();
+  const stuDb = testEnv.authenticatedContext(STU_UID, { email: "stu@sal.pe", email_verified: true }).firestore();
+  const guestDb = testEnv.authenticatedContext(GUEST_UID, { email: "guest@sal.pe", email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // S1-S3: Institutional SUPER_ADMIN reads/writes admin collections, invites (including ADMIN), adminAccessCodes, auditLogs, appSettings
+  await assertSucceeds(instSaDb.collection("users").get());
+  await assertSucceeds(instSaDb.collection("invites").get());
+  await assertSucceeds(instSaDb.collection("adminAccessCodes").get());
+  await assertSucceeds(instSaDb.collection("auditLogs").get());
+  await assertSucceeds(instSaDb.collection("studentFees").get());
+  await assertSucceeds(instSaDb.collection("invites").doc("inv_inst_admin").set({
+    email: "nuevo.admin@sal.pe", nombres: "Nuevo", apellidos: "Admin", role: "ADMIN",
+    codeHash: "a".repeat(64), status: "PENDING", createdByUid: INST_SA_UID, expiresAt: futureExp, createdAt: ts, updatedAt: ts,
+  }));
+  await assertSucceeds(instSaDb.collection("invites").doc("inv_inst_teacher").set({
+    email: "nuevo.profe@sal.pe", nombres: "Nuevo", apellidos: "Profe", role: "TEACHER",
+    codeHash: "b".repeat(64), status: "PENDING", createdByUid: INST_SA_UID, expiresAt: futureExp, createdAt: ts, updatedAt: ts,
+  }));
+  await assertSucceeds(instSaDb.collection("invites").doc("inv_inst_teacher").update({
+    status: "REVOKED", updatedAt: pastDate(100),
+  }));
+  await assertSucceeds(instSaDb.collection("adminAccessCodes").doc("code_inst_1").set({
+    email: INST_SA_EMAIL, codeHash: "c".repeat(64), requireOnLogin: true, lockedBySuperAdmin: true,
+    updatedByUid: INST_SA_UID, createdAt: ts, updatedAt: ts,
+  }));
+  await assertSucceeds(instSaDb.collection("auditLogs").doc("log_inst_1").set({
+    actorUid: INST_SA_UID, actorEmail: INST_SA_EMAIL, action: "CREATE_INVITE",
+    entityType: "invites", entityId: "inv_inst_admin", outcome: "SUCCESS", createdAt: ts,
+  }));
+  await assertSucceeds(instSaDb.collection("appSettings").doc("main").set({
+    timezone: "America/Lima", academyName: "Sports Athletic Lambayeque",
+    pushConfigured: false, emailConfigured: false, updatedByUid: INST_SA_UID, updatedAt: ts,
+  }));
+
+  // S4: Custom-claim SUPER_ADMIN can create initial own SUPER_ADMIN profile and read users
+  await assertSucceeds(claimSaDb.collection("users").doc(CLAIM_SA_UID).set({
+    userId: CLAIM_SA_UID, email: "claim.sa@sal.pe", nombres: "Claim", apellidos: "SA",
+    role: "SUPER_ADMIN", status: "ACTIVE", createdAt: ts, updatedAt: ts,
+  }));
+
+  // S5-S8: Unverified, Suspended, Inactive, and Downgraded SUPER_ADMIN rejected
+  await assertFails(unverifiedSaDb.collection("invites").get());
+  await assertFails(unverifiedSaDb.collection("users").get());
+  await assertFails(suspSaDb.collection("invites").get());
+  await assertFails(suspSaDb.collection("users").get());
+  await assertFails(inactSaDb.collection("invites").get());
+  await assertFails(inactSaDb.collection("users").get());
+  await assertFails(downPrincipalDb.collection("users").get());
+  await assertFails(downPrincipalDb.collection("invites").get());
+
+  // S9-S10: Normal ADMIN works on operational reads/writes, but blocked from ADMIN invite, tampering SUPER_ADMIN, or locked code
+  await assertSucceeds(adminDb.collection("invites").get());
+  await assertFails(adminDb.collection("invites").doc("inv_esc_adm").set({
+    email: "otra.admin@sal.pe", nombres: "No", apellidos: "Permitido", role: "ADMIN",
+    codeHash: "d".repeat(64), status: "PENDING", createdByUid: ADMIN_2_UID, expiresAt: futureExp, createdAt: ts, updatedAt: ts,
+  }));
+  await assertFails(adminDb.collection("users").doc(INST_SA_UID).update({
+    role: "STUDENT", updatedAt: pastDate(50),
+  }));
+  await assertFails(adminDb.collection("adminAccessCodes").doc("code_inst_1").update({
+    codeHash: "e".repeat(64), requireOnLogin: false, lockedBySuperAdmin: false, updatedByUid: ADMIN_2_UID, updatedAt: pastDate(50),
+  }));
+
+  // S11-S12: Unauthenticated and TEACHER/STUDENT/GUEST boundaries
+  await assertFails(unauthDb.collection("invites").get());
+  await assertFails(coachDb.collection("studentFees").get());
+  await assertFails(coachDb.collection("users").get());
+  await assertSucceeds(stuDb.collection("studentFees").doc("fee_rb_1").get());
+  await assertFails(stuDb.collection("studentFees").doc("fee_rb_1").update({ status: "PAGADO", updatedAt: pastDate(50) }));
+  await assertFails(guestDb.collection("invites").get());
+
+  // S13-S15: Self role escalation denied, coach group attendance allowed, cross-group/student attendance denied
+  await assertFails(stuDb.collection("users").doc(STU_UID).update({ role: "SUPER_ADMIN", updatedAt: pastDate(40) }));
+  await assertFails(coachDb.collection("users").doc(COACH_UID).update({ role: "ADMIN", updatedAt: pastDate(40) }));
+  await assertSucceeds(coachDb.collection("attendance").doc("att_rb_1").set({
+    sessionId: "sess_rb_1", sessionDate: "2026-05-05", groupId: "grp_rb_1",
+    studentUid: STU_UID, studentName: "Alumno Uno", coachUid: COACH_UID,
+    status: "PRESENT", recordedByUid: COACH_UID, createdAt: pastDate(100), updatedAt: pastDate(100),
+  }));
+  await assertFails(stuDb.collection("attendance").doc("att_rb_2").set({
+    sessionId: "sess_rb_1", sessionDate: "2026-05-05", groupId: "grp_rb_1",
+    studentUid: STU_UID, studentName: "Alumno Uno", coachUid: COACH_UID,
+    status: "PRESENT", recordedByUid: STU_UID, createdAt: pastDate(100), updatedAt: pastDate(100),
+  }));
+
+  // S16-S18: appSettings public read & SUPER_ADMIN update, non-admin denied; invites delete by SUPER_ADMIN vs ADMIN
+  await assertSucceeds(unauthDb.collection("appSettings").doc("main").get());
+  await assertFails(coachDb.collection("appSettings").doc("main").update({ whatsappNumber: "999999999", updatedByUid: COACH_UID, updatedAt: pastDate(30) }));
+  await assertSucceeds(instSaDb.collection("appSettings").doc("main").update({ whatsappNumber: "934349867", updatedByUid: INST_SA_UID, updatedAt: pastDate(20) }));
+  await assertFails(adminDb.collection("invites").doc("inv_inst_admin").delete());
+  await assertSucceeds(instSaDb.collection("invites").doc("inv_inst_admin").delete());
+
+  // S19-S21: Parent portal disabled flag enforced, quota doc protection, impersonated auditLog denied
+  const parDb = testEnv.authenticatedContext(PAR_UID, { email: "par@sal.pe", email_verified: true }).firestore();
+  await assertFails(parDb.collection("guardianLinks").doc("gl_1").set({
+    parentUid: PAR_UID, studentUid: STU_UID, relationship: "PADRE", status: "ACTIVE", createdAt: pastDate(50), updatedAt: pastDate(50),
+  }));
+  await assertFails(stuDb.collection("userCreationQuotas").doc(COACH_UID).get());
+  await assertFails(stuDb.collection("userCreationQuotas").doc(STU_UID).delete());
+  await assertFails(coachDb.collection("auditLogs").doc("log_impersonate").set({
+    actorUid: INST_SA_UID, actorEmail: INST_SA_EMAIL, action: "FAKE", entityType: "users", entityId: STU_UID, outcome: "SUCCESS", createdAt: pastDate(10),
+  }));
+
+  // S22: Audit log immutability and izipayServerSecrets total client lock even for SUPER_ADMIN
+  await assertFails(instSaDb.collection("auditLogs").doc("log_inst_1").update({ outcome: "TAMPERED" }));
+  await assertFails(instSaDb.collection("auditLogs").doc("log_inst_1").delete());
+  await assertFails(instSaDb.collection("izipayServerSecrets").get());
+});
+
+
 
 
 

@@ -122,11 +122,14 @@ object AuthSecurityHelpers {
         }
 
         val cleanEmail = account.email.trim().lowercase()
+        val cleanClaim = tokenRoleClaim?.trim()?.uppercase().orEmpty()
         val effectiveRole = when {
             account.parsedRole == UserRole.SUPER_ADMIN -> UserRole.SUPER_ADMIN
-            cleanEmail == "eltails9000@gmail.com" && account.role.isBlank() -> UserRole.SUPER_ADMIN
-            account.parsedRole == UserRole.ADMIN ||
-                (cleanEmail == "shadowtitanx2@gmail.com" && account.role.isBlank()) -> UserRole.ADMIN
+            account.role.isBlank() && cleanClaim == UserRole.SUPER_ADMIN.name -> UserRole.SUPER_ADMIN
+            account.role.isBlank() && cleanEmail == "eltails9000@gmail.com" -> UserRole.SUPER_ADMIN
+            account.parsedRole == UserRole.ADMIN -> UserRole.ADMIN
+            account.role.isBlank() && cleanClaim == UserRole.ADMIN.name -> UserRole.ADMIN
+            account.role.isBlank() && cleanEmail == "shadowtitanx2@gmail.com" -> UserRole.ADMIN
             account.parsedRole != UserRole.GUEST -> account.parsedRole
             else -> UserRole.GUEST
         }

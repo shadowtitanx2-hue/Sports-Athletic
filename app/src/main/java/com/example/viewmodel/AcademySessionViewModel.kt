@@ -49,7 +49,6 @@ import com.example.model.UserAccount
 import com.example.model.UserCreationQuota
 import com.example.model.UserRole
 import com.example.model.WebsiteContent
-import com.example.security.AUTHORIZED_SUPER_ADMIN_EMAIL
 import com.example.security.ActiveSessionGuard
 import com.example.security.ActiveSessionSnapshot
 import com.example.security.FeatureFlags
@@ -109,8 +108,7 @@ class AcademySessionViewModel(
     private val isAdmin: Boolean = role.isAdminAccess
     val isSuperAdmin: Boolean =
         currentUser.parsedRole == UserRole.SUPER_ADMIN &&
-            currentUser.parsedStatus == AccountStatus.ACTIVE &&
-            currentUser.email.trim().lowercase() == AUTHORIZED_SUPER_ADMIN_EMAIL
+            currentUser.parsedStatus == AccountStatus.ACTIVE
 
     private fun currentActiveSessionSnapshot(): ActiveSessionSnapshot {
         val provided = activeSessionProvider?.invoke()
@@ -1113,7 +1111,8 @@ class AcademySessionViewModel(
             if (!requireAuthorized(SessionAction.CREATE_INVITE)) return@launch
             authRepo.revokeInvite(inviteId).fold(
                 onSuccess = {
-                    _feedbackBanner.value = if (UserCreationQuotaPolicy.isLimitedCreator(role)) {
+                    val liveRole = (accountState.value as? UiState.Success)?.data?.parsedRole ?: role
+                    _feedbackBanner.value = if (UserCreationQuotaPolicy.isLimitedCreator(liveRole)) {
                         "Invitación revocada. Se liberó 1 plaza global de tu cuota."
                     } else {
                         "Invitación revocada."

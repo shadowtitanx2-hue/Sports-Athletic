@@ -410,7 +410,7 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                     vm.isSuperAdmin -> true
                     callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.isSuperAdminAccount ->
                         existingAdminCode?.lockedBySuperAdmin != true
-                    else -> user.userId == vm.currentUser.userId
+                    else -> callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.userId == vm.currentUser.userId
                 }
                 UserAccountManagementCard(
                     user = user,

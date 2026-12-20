@@ -104,7 +104,12 @@ object AuthAuditTracer {
         val lower = message?.lowercase().orEmpty()
         return lower.contains("app check") ||
             lower.contains("appcheck") ||
-            lower.contains("attestation")
+            lower.contains("app_check") ||
+            lower.contains("attestation") ||
+            lower.contains("play integrity") ||
+            lower.contains("playintegrity") ||
+            lower.contains("recaptcha") ||
+            lower.contains("check permission denied")
     }
 
     fun classifyFirestoreErrorCode(error: Throwable): String {

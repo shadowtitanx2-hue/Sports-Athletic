@@ -29,8 +29,19 @@ enum class UserRole {
 
     companion object {
         fun fromRaw(raw: String?): UserRole {
-            val clean = raw?.trim()?.uppercase().orEmpty()
-            return entries.firstOrNull { it.name == clean } ?: GUEST
+            val clean = raw?.trim()?.uppercase()
+                ?.replace('-', '_')
+                ?.replace(Regex("\\s+"), "_")
+                .orEmpty()
+            return when (clean) {
+                "SUPER_ADMIN", "SUPERADMIN" -> SUPER_ADMIN
+                "ADMIN", "ADMINISTRADOR" -> ADMIN
+                "TEACHER", "PROFESOR" -> TEACHER
+                "STUDENT", "ALUMNO" -> STUDENT
+                "PARENT", "APODERADO", "TUTOR" -> PARENT
+                "GUEST", "INVITADO", "" -> GUEST
+                else -> entries.firstOrNull { it.name == clean } ?: GUEST
+            }
         }
     }
 }
@@ -46,6 +57,21 @@ enum class AccountStatus {
             SUSPENDED -> "SUSPENDIDO"
             INACTIVE -> "INACTIVO"
         }
+
+    companion object {
+        fun fromRaw(raw: String?): AccountStatus {
+            val clean = raw?.trim()?.uppercase()
+                ?.replace('-', '_')
+                ?.replace(Regex("\\s+"), "_")
+                .orEmpty()
+            return when (clean) {
+                "ACTIVE", "ACTIVO" -> ACTIVE
+                "SUSPENDED", "SUSPENDIDO" -> SUSPENDED
+                "INACTIVE", "INACTIVO" -> INACTIVE
+                else -> INACTIVE
+            }
+        }
+    }
 }
 
 enum class SessionStatus(val spanishLabel: String) {
@@ -63,8 +89,10 @@ enum class EnrollmentStatus { NEW, IN_REVIEW, APPROVED, REJECTED, WAITLIST }
 enum class ChangeRequestStatus { PENDING, APPROVED, REJECTED }
 enum class EventStatus { DRAFT, PUBLISHED, CANCELLED, COMPLETED }
 
-inline fun <reified T : Enum<T>> safeEnum(raw: String?, default: T): T =
-    enumValues<T>().firstOrNull { it.name == raw } ?: default
+inline fun <reified T : Enum<T>> safeEnum(raw: String?, default: T): T {
+    val clean = raw?.trim()?.uppercase().orEmpty()
+    return enumValues<T>().firstOrNull { it.name == clean } ?: default
+}
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -97,10 +125,13 @@ data class UserAccount(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
-    val parsedRole: UserRole get() = safeEnum(role, UserRole.GUEST)
-    val parsedStatus: AccountStatus get() = safeEnum(status, AccountStatus.ACTIVE)
+    val parsedRole: UserRole get() = UserRole.fromRaw(role)
+    val parsedStatus: AccountStatus get() = AccountStatus.fromRaw(status)
     val isSuperAdminAccount: Boolean
         get() = parsedRole == UserRole.SUPER_ADMIN || email.trim().lowercase() == "eltails9000@gmail.com"
+    val isActiveSuperAdmin: Boolean
+        get() = parsedStatus == AccountStatus.ACTIVE &&
+            (parsedRole == UserRole.SUPER_ADMIN || (role.isBlank() && email.trim().lowercase() == "eltails9000@gmail.com"))
     val isPendingActivation: Boolean
         get() = activationStatus == "PENDING_ACTIVATION" || mustResetAccessCode
     val fullName: String

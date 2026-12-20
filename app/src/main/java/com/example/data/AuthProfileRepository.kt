@@ -115,9 +115,12 @@ class AuthProfileRepository(
         } catch (_: Exception) {
             return false
         }
-        if (account != null && account.parsedStatus != AccountStatus.ACTIVE) return false
+        if (account != null) {
+            if (account.parsedStatus != AccountStatus.ACTIVE) return false
+            if (account.parsedRole == UserRole.SUPER_ADMIN) return true
+            if (account.role.isNotBlank() && account.parsedRole != UserRole.SUPER_ADMIN) return false
+        }
         if (email == SUPER_ADMIN_EMAIL) return true
-        if (account != null && account.parsedRole != UserRole.SUPER_ADMIN) return false
         val hasClaim = try {
             user.getIdToken(false).await().claims["role"] == UserRole.SUPER_ADMIN.name
         } catch (_: Exception) {
@@ -246,10 +249,12 @@ class AuthProfileRepository(
                                     ).await()
                                 }
                             }
+                            val updatedNombres = if (isExactPrincipalEmail || existing.nombres.isBlank()) SUPER_ADMIN_NOMBRES else existing.nombres
+                            val updatedApellidos = if (isExactPrincipalEmail || (existing.nombres.isBlank() && existing.apellidos.isBlank())) SUPER_ADMIN_APELLIDOS else existing.apellidos
                             userRef.update(
                                 mapOf(
-                                    "nombres" to SUPER_ADMIN_NOMBRES,
-                                    "apellidos" to SUPER_ADMIN_APELLIDOS,
+                                    "nombres" to updatedNombres,
+                                    "apellidos" to updatedApellidos,
                                     "role" to UserRole.SUPER_ADMIN.name,
                                     "activationStatus" to "ACTIVATED",
                                     "mustResetAccessCode" to false,
@@ -259,8 +264,8 @@ class AuthProfileRepository(
                             ).await()
                             return Result.success(
                                 existing.copy(
-                                    nombres = SUPER_ADMIN_NOMBRES,
-                                    apellidos = SUPER_ADMIN_APELLIDOS,
+                                    nombres = updatedNombres,
+                                    apellidos = updatedApellidos,
                                     role = UserRole.SUPER_ADMIN.name,
                                     activationStatus = "ACTIVATED",
                                     mustResetAccessCode = false
@@ -319,7 +324,7 @@ class AuthProfileRepository(
 
             val isExactPrincipalEmail = email == SUPER_ADMIN_EMAIL
             val assignedRole = when {
-                isExactPrincipalEmail -> UserRole.SUPER_ADMIN.name
+                isExactPrincipalEmail || hasSuperAdminClaim -> UserRole.SUPER_ADMIN.name
                 isBootstrappedAdmin -> UserRole.ADMIN.name
                 matchedInvite != null -> matchedInvite.role
                 else -> UserRole.GUEST.name

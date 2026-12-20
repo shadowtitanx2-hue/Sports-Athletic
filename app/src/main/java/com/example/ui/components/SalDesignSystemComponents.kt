@@ -365,6 +365,7 @@ fun SalSectionTitleRow(
 private fun iconForErrorKind(kind: SalErrorKind): ImageVector = when (kind) {
     SalErrorKind.OFFLINE -> Icons.Default.CloudOff
     SalErrorKind.SLOW_CONNECTION -> Icons.Default.SignalCellularConnectedNoInternet0Bar
+    SalErrorKind.APP_CHECK_FAILED -> Icons.Default.WarningAmber
     SalErrorKind.AUTH_ERROR -> Icons.Default.VpnKeyOff
     SalErrorKind.EMAIL_NOT_VERIFIED -> Icons.Default.MarkEmailUnread
     SalErrorKind.PERMISSION_DENIED -> Icons.Default.Lock
@@ -378,7 +379,8 @@ private fun iconForErrorKind(kind: SalErrorKind): ImageVector = when (kind) {
 
 private fun statusForErrorKind(kind: SalErrorKind): SalSemanticStatus = when (kind) {
     SalErrorKind.OFFLINE, SalErrorKind.SLOW_CONNECTION, SalErrorKind.PENDING_SYNC,
-    SalErrorKind.UPLOAD_INTERRUPTED, SalErrorKind.EMAIL_NOT_VERIFIED, SalErrorKind.MISSING_INDEX ->
+    SalErrorKind.UPLOAD_INTERRUPTED, SalErrorKind.EMAIL_NOT_VERIFIED, SalErrorKind.MISSING_INDEX,
+    SalErrorKind.APP_CHECK_FAILED ->
         SalSemanticStatus.WARNING
     SalErrorKind.PERMISSION_DENIED -> SalSemanticStatus.LOCKED
     SalErrorKind.NOT_FOUND -> SalSemanticStatus.INFO
