@@ -1814,19 +1814,27 @@ class AcademyOperationsRepository(
     /**
      * Strictly idempotent initialization of `appSettings/main` for authorized ADMIN/SUPER_ADMIN.
      * NEVER overwrites an existing document or clears previously configured settings.
+     * Differentiates write operations and failure reporting between `appSettings/main` and `auditLogs`,
+     * avoiding misattributing audit log permission issues to `appSettings/main`.
      * Returns `Result.success(true)` when created, or `Result.success(false)` when it already existed.
      */
     suspend fun initializeAppSettingsIfMissing(actorName: String = ""): Result<Boolean> {
-        return try {
-            val adminUid = requireUid()
-            val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
-            val resolvedActorName = actorName.trim().ifBlank {
-                auth.currentUser?.displayName?.trim().orEmpty().ifBlank { "Administración" }
-            }
-            val settingsRef = db.collection("appSettings").document("main")
-            val auditRef = db.collection("auditLogs").document(newId("log"))
+        val adminUid = try {
+            requireUid()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val actorEmail = auth.currentUser?.email.orEmpty().trim().lowercase()
+        val resolvedActorName = actorName.trim().ifBlank {
+            auth.currentUser?.displayName?.trim().orEmpty().ifBlank { "Administración" }
+        }
+        val settingsRef = db.collection("appSettings").document("main")
+        val auditRef = db.collection("auditLogs").document(newId("log"))
 
-            val created = db.runTransaction { transaction ->
+        val created = try {
+            db.runTransaction { transaction ->
                 val existingSnap = transaction.get(settingsRef)
                 if (existingSnap.exists()) {
                     return@runTransaction false
@@ -1838,8 +1846,18 @@ class AcademyOperationsRepository(
                 payload["maintenanceUpdatedAt"] = FieldValue.serverTimestamp()
                 payload["updatedAt"] = FieldValue.serverTimestamp()
                 transaction.set(settingsRef, payload)
-                transaction.set(
-                    auditRef,
+                true
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "appSettings/main")
+            return Result.failure(e)
+        }
+
+        if (created) {
+            try {
+                auditRef.set(
                     mapOf(
                         "actorUid" to adminUid,
                         "actorEmail" to actorEmail,
@@ -1851,16 +1869,16 @@ class AcademyOperationsRepository(
                         "outcome" to "SUCCESS",
                         "createdAt" to FieldValue.serverTimestamp()
                     )
-                )
-                true
-            }.await()
-            Result.success(created)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "appSettings/main")
-            Result.failure(e)
+                ).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.CREATE, "auditLogs")
+                Log.w("AcademyOpsRepo", "appSettings/main inicializado pero falló registro en auditLogs: ${e.message}")
+            }
         }
+
+        return Result.success(created)
     }
 
     companion object {

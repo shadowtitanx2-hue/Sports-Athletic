@@ -330,31 +330,9 @@ fun SportsAthleticRootApp(
             )
         }
     }
-    // Fail-closed: only trigger institutional defaults creation once Firebase Auth email is verified
-    // AND the live institutional profile explicitly confirms ACTIVE + admin role.
-    val isVerifiedAdminSession = remember(currentUser?.isEmailVerified, loadedUserAccount) {
-        currentUser?.isEmailVerified == true &&
-            loadedUserAccount?.parsedStatus == com.example.model.AccountStatus.ACTIVE &&
-            loadedUserAccount.parsedRole.isAdminAccess
-    }
-    var autoInitAttemptedUid by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(currentUser?.uid, isVerifiedAdminSession, publicAppStatus) {
-        val uid = currentUser?.uid
-        if (uid != null &&
-            isVerifiedAdminSession &&
-            publicAppStatus is PublicAppStatusResult.DefaultsActive &&
-            autoInitAttemptedUid != uid
-        ) {
-            autoInitAttemptedUid = uid
-            opsRepo.initializeAppSettingsIfMissing(
-                actorName = currentUser?.displayName?.ifBlank { "Administración" } ?: "Administración"
-            ).onSuccess { created ->
-                if (created) {
-                    publicStatusRetryNonce += 1
-                }
-            }
-        }
-    }
+    // Read-only initialization: appSettings/main is not automatically created on cold start or session hydration.
+    // Safe public defaults remain active locally, and creation is reserved strictly for explicit administrative action in AdminAppStatusScreen.
+
 
     // Silent Credential Manager restoration only when no remembered accounts exist on this device,
     // ensuring users with remembered accounts always see the explicit account selector when signed out.
