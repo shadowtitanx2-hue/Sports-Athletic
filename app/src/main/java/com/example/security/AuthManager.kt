@@ -63,7 +63,8 @@ fun attemptAutoSignIn(
         return
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId != 0) context.getString(resId) else throw IllegalStateException("default_web_client_id missing")
     } catch (_: Exception) {
         onUnauthenticated()
         return
@@ -402,7 +403,8 @@ fun reauthenticateWithGoogle(
         return
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId != 0) context.getString(resId) else throw IllegalStateException("default_web_client_id missing")
     } catch (_: Exception) {
         onError("Falta configuración de Google Sign-In en este proyecto.")
         return
