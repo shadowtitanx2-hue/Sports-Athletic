@@ -11,6 +11,8 @@ import kotlinx.coroutines.tasks.await
 
 private const val TAG = "AppCheckInit"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+private val installLock = Any()
+private val installedApps = java.util.WeakHashMap<FirebaseApp, Boolean>()
 
 data class AppCheckReadiness(
     val isDebugBuild: Boolean,
@@ -73,15 +75,57 @@ suspend fun fetchAppCheckTokenDiagnostic(forceRefresh: Boolean = false): Result<
 
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        val appContext = context.applicationContext ?: context
+        val firebaseApp = if (FirebaseApp.getApps(appContext).isEmpty()) {
+            FirebaseApp.initializeApp(appContext)
+        } else {
+            FirebaseApp.getInstance()
         }
-        installVariantAppCheckProvider(context, intent)
-        val mode = if (BuildConfig.DEBUG) "PROVIDER_INSTALLED_DEBUG" else "PROVIDER_INSTALLED_RELEASE"
-        AuthAuditTracer.updateAppCheckState(mode)
+        if (firebaseApp == null) {
+            AuthAuditTracer.updateAppCheckState("INIT_FAILED(NO_FIREBASE_APP)")
+            Log.e(TAG, "FirebaseApp could not be initialized before App Check setup.")
+            return
+        }
+        val shouldInstall = synchronized(installLock) {
+            if (installedApps[firebaseApp] == true) {
+                false
+            } else {
+                true
+            }
+        }
+        if (!shouldInstall) {
+            if (BuildConfig.DEBUG && !intent?.getStringExtra("FIREBASE_APPCHECK_DEBUG_TOKEN").isNullOrBlank()) {
+                Log.w(
+                    TAG,
+                    "App Check provider is already installed for this process; ignoring late debug token extra (value omitted). Restart process to apply a new debug secret."
+                )
+            }
+            return
+        }
+        val installed = installVariantAppCheckProvider(appContext, intent)
+        if (installed) {
+            synchronized(installLock) {
+                installedApps[firebaseApp] = true
+            }
+            val mode = if (BuildConfig.DEBUG) "PROVIDER_INSTALLED_DEBUG" else "PROVIDER_INSTALLED_RELEASE"
+            AuthAuditTracer.updateAppCheckState(mode)
+        } else {
+            AuthAuditTracer.updateAppCheckState("INIT_FAILED(PROVIDER_NOT_INSTALLED)")
+        }
     } catch (e: Exception) {
         val reason = e::class.java.simpleName.ifBlank { "ERROR" }
         AuthAuditTracer.updateAppCheckState("INIT_FAILED($reason)")
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    }
+}
+
+@androidx.annotation.VisibleForTesting
+internal fun isAppCheckInstalledFor(firebaseApp: FirebaseApp): Boolean =
+    synchronized(installLock) { installedApps[firebaseApp] == true }
+
+@androidx.annotation.VisibleForTesting
+internal fun resetAppCheckInstallGuardForTests() {
+    synchronized(installLock) {
+        installedApps.clear()
     }
 }
