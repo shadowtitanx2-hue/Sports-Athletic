@@ -293,9 +293,6 @@ class AuthProfileRepository(
                 val existing = snap.toObject(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 if (existing != null) {
                     if (isPrincipalSuperAdmin) {
-                        if (existing.parsedStatus != AccountStatus.ACTIVE) {
-                            return Result.success(existing)
-                        }
                         val isExactPrincipalEmail = email == SUPER_ADMIN_EMAIL
                         val eligibleSuperAdmin = isExactPrincipalEmail || existing.parsedRole == UserRole.SUPER_ADMIN
                         if (eligibleSuperAdmin) {
@@ -319,6 +316,7 @@ class AuthProfileRepository(
                                     "nombres" to updatedNombres,
                                     "apellidos" to updatedApellidos,
                                     "role" to UserRole.SUPER_ADMIN.name,
+                                    "status" to AccountStatus.ACTIVE.name,
                                     "activationStatus" to "ACTIVATED",
                                     "mustResetAccessCode" to false,
                                     "lastLoginAt" to FieldValue.serverTimestamp(),
@@ -330,6 +328,7 @@ class AuthProfileRepository(
                                     nombres = updatedNombres,
                                     apellidos = updatedApellidos,
                                     role = UserRole.SUPER_ADMIN.name,
+                                    status = AccountStatus.ACTIVE.name,
                                     activationStatus = "ACTIVATED",
                                     mustResetAccessCode = false
                                 )
