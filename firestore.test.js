@@ -6023,6 +6023,130 @@ test("Comprehensive 22-Scenario Suite: Institutional SUPER_ADMIN, RBAC Matrix, a
   await assertFails(instSaDb.collection("izipayServerSecrets").get());
 });
 
+test("Phase 2 Matrix: All 6 roles (SUPER_ADMIN, ADMIN, TEACHER, STUDENT, PARENT, GUEST) against critical Phase 1/2 collections", async () => {
+  const ts = pastDate(5000);
+  const SA_UID = "p2_sa_uid";
+  const ADM_UID = "p2_admin_uid";
+  const TCH_UID = "p2_teacher_uid";
+  const STU_UID = "p2_student_uid";
+  const PAR_UID = "p2_parent_uid";
+  const GST_UID = "p2_guest_uid";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("superAdmins").doc(SA_UID).set({ email: "eltails9000@gmail.com", createdAt: ts });
+    await db.collection("admins").doc(ADM_UID).set({ email: "admin.p2@sal.pe", createdAt: ts });
+    await db.collection("users").doc(SA_UID).set({ userId: SA_UID, email: "eltails9000@gmail.com", nombres: "Super", apellidos: "Admin", role: "SUPER_ADMIN", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+    await db.collection("users").doc(ADM_UID).set({ userId: ADM_UID, email: "admin.p2@sal.pe", nombres: "Admin", apellidos: "Ops", role: "ADMIN", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+    await db.collection("users").doc(TCH_UID).set({ userId: TCH_UID, email: "tch.p2@sal.pe", nombres: "Coach", apellidos: "Uno", role: "TEACHER", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+    await db.collection("users").doc(STU_UID).set({ userId: STU_UID, email: "stu.p2@sal.pe", nombres: "Alumno", apellidos: "Uno", role: "STUDENT", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+    await db.collection("users").doc(PAR_UID).set({ userId: PAR_UID, email: "par.p2@sal.pe", nombres: "Padre", apellidos: "Uno", role: "PARENT", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+    await db.collection("users").doc(GST_UID).set({ userId: GST_UID, email: "gst.p2@sal.pe", nombres: "Visita", apellidos: "Uno", role: "GUEST", status: "ACTIVE", createdAt: ts, updatedAt: ts });
+
+    await db.collection("appSettings").doc("main").set({
+      timezone: "America/Lima", academyName: "Sports Athletic Lambayeque",
+      pushConfigured: false, emailConfigured: false, parentPortalEnabled: true,
+      updatedByUid: SA_UID, updatedAt: ts,
+    });
+    await db.collection("guardianLinks").doc(`gl_${PAR_UID}_${STU_UID}`).set({
+      guardianUid: PAR_UID, guardianName: "Padre Uno", guardianEmail: "par.p2@sal.pe",
+      studentUid: STU_UID, studentName: "Alumno Uno", relationship: "PADRE",
+      status: "ACTIVE", verifiedByUid: SA_UID, verifiedByName: "Super Admin",
+      createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("studentFees").doc("fee_p2_1").set({
+      studentUid: STU_UID, studentName: "Alumno Uno", month: 12, year: 2026,
+      originalAmountPen: 120, finalAmountPen: 120, dueDate: "2026-12-28",
+      status: "PENDIENTE", createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("studentRequests").doc("req_p2_1").set({
+      studentUid: STU_UID, studentName: "Alumno Uno", requestType: "JUSTIFICACION",
+      subject: "Viaje", details: "Competencia escolar", status: "PENDING",
+      createdAt: ts, updatedAt: ts,
+    });
+    await db.collection("userNotifications").doc("notif_p2_1").set({
+      recipientUid: STU_UID, senderUid: SA_UID, title: "Cuota", message: "Detalle",
+      category: "GENERAL", isRead: false, createdAt: ts,
+    });
+    await db.collection("notificationDispatchLogs").doc("dlog_p2_1").set({
+      targetUid: STU_UID, status: "SENT", createdAt: ts,
+    });
+    await db.collection("tournaments").doc("trn_p2_open").set({
+      name: "Copa Verano", disciplineId: "disc_1", disciplineName: "Basquet",
+      categoryId: "cat_1", categoryName: "U14", seasonLabel: "2026",
+      format: "ROUND_ROBIN", status: "OPEN", startDate: "2026-12-20", endDate: "2026-12-30",
+      venue: "Coliseo", description: "Torneo oficial", groupCount: 2,
+      pointsWin: 3, pointsDraw: 1, pointsLoss: 0, publicVisible: true,
+      createdByUid: SA_UID, createdAt: ts, updatedAt: ts,
+    });
+  });
+
+  const saDb = testEnv.authenticatedContext(SA_UID, { email: "eltails9000@gmail.com", email_verified: true }).firestore();
+  const admDb = testEnv.authenticatedContext(ADM_UID, { email: "admin.p2@sal.pe", email_verified: true }).firestore();
+  const tchDb = testEnv.authenticatedContext(TCH_UID, { email: "tch.p2@sal.pe", email_verified: true }).firestore();
+  const stuDb = testEnv.authenticatedContext(STU_UID, { email: "stu.p2@sal.pe", email_verified: true }).firestore();
+  const parDb = testEnv.authenticatedContext(PAR_UID, { email: "par.p2@sal.pe", email_verified: true }).firestore();
+  const gstDb = testEnv.authenticatedContext(GST_UID, { email: "gst.p2@sal.pe", email_verified: true }).firestore();
+  const unverifiedDb = testEnv.authenticatedContext(SA_UID, { email: "eltails9000@gmail.com", email_verified: false }).firestore();
+
+  // Unverified email (AUTHENTICATION_FAILED gate in rules) is denied even for SUPER_ADMIN
+  await assertFails(unverifiedDb.collection("studentFees").get());
+  await assertFails(unverifiedDb.collection("users").doc(SA_UID).collection("fcmTokens").doc("a".repeat(32)).set({
+    userId: SA_UID, token: "fcm_token_placeholder_0123456789", platform: "ANDROID", activeUid: SA_UID, updatedAt: pastDate(50),
+  }));
+
+  // SUPER_ADMIN & ADMIN read all administrative/operational collections cleanly
+  for (const privilegedDb of [saDb, admDb]) {
+    for (const col of [
+      "studentFees", "studentRequests", "userNotifications", "sportsTopsEntries",
+      "playerRankings", "teamCallUps", "tournaments", "studentAchievements",
+      "sportsTvItems", "notificationDispatchLogs", "announcements", "notificationDeliveries"
+    ]) {
+      await assertSucceeds(privilegedDb.collection(col).get());
+    }
+  }
+
+  // Own FCM token 5-field schema succeeds for active verified user, extra fields fail
+  await assertSucceeds(
+    saDb.collection("users").doc(SA_UID).collection("fcmTokens").doc("a".repeat(32)).set({
+      userId: SA_UID, token: "fcm_token_valid_value_1234567890", platform: "ANDROID", activeUid: SA_UID, updatedAt: pastDate(50),
+    })
+  );
+  await assertFails(
+    saDb.collection("users").doc(SA_UID).collection("fcmTokens").doc("b".repeat(32)).set({
+      userId: SA_UID, token: "fcm_token_valid_value_1234567890", platform: "ANDROID", activeUid: SA_UID, updatedAt: pastDate(50), extraField: true,
+    })
+  );
+
+  // TEACHER: zero financial/dispatchLog/request access; allowed scoped sportsTopsEntries & tournaments whereIn
+  await assertFails(tchDb.collection("studentFees").get());
+  await assertFails(tchDb.collection("studentRequests").get());
+  await assertFails(tchDb.collection("notificationDispatchLogs").get());
+  await assertSucceeds(tchDb.collection("sportsTopsEntries").where("visibleToTeachers", "==", true).get());
+  await assertSucceeds(tchDb.collection("tournaments").where("status", "in", ["OPEN", "IN_PROGRESS", "COMPLETED", "CANCELLED"]).get());
+
+  // STUDENT: scoped fees/requests/notifications/callUps/rankings; unscoped list denied
+  await assertFails(stuDb.collection("studentFees").get());
+  await assertSucceeds(stuDb.collection("studentFees").where("studentUid", "==", STU_UID).get());
+  await assertSucceeds(stuDb.collection("studentRequests").where("studentUid", "==", STU_UID).get());
+  await assertSucceeds(stuDb.collection("userNotifications").where("recipientUid", "==", STU_UID).get());
+  await assertSucceeds(stuDb.collection("teamCallUps").where("status", "in", ["PUBLISHED", "CONFIRMED", "COMPLETED"]).where("participantUids", "array-contains", STU_UID).get());
+  await assertSucceeds(stuDb.collection("playerRankings").where("status", "==", "APPROVED_PUBLISHED").where("participantUids", "array-contains", STU_UID).get());
+
+  // PARENT: allowed linked child's fees when guardianLink ACTIVE & parentPortalEnabled; denied other students or dispatchLogs
+  await assertSucceeds(parDb.collection("studentFees").where("studentUid", "==", STU_UID).get());
+  await assertFails(parDb.collection("studentFees").where("studentUid", "==", "other_student").get());
+  await assertFails(parDb.collection("notificationDispatchLogs").get());
+
+  // GUEST: denied private collections; allowed public tournaments & public sportsTvItems queries
+  await assertFails(gstDb.collection("studentFees").get());
+  await assertFails(gstDb.collection("studentRequests").get());
+  await assertFails(gstDb.collection("notificationDispatchLogs").get());
+  await assertSucceeds(gstDb.collection("tournaments").where("publicVisible", "==", true).get());
+  await assertSucceeds(gstDb.collection("sportsTvItems").where("published", "==", true).where("visibility", "==", "PUBLIC").get());
+});
+
+
 
 
 

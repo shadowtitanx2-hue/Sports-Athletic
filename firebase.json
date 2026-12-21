@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-sportsat-d673b08d-fd25-4b84-8a9b-ab7d1d993854",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {
