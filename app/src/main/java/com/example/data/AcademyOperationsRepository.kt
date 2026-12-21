@@ -437,13 +437,9 @@ class AcademyOperationsRepository(
         return runCatching {
             val hasApp = runCatching { FirebaseApp.getInstance() }.isSuccess
             if (!hasApp) return "NO_FIREBASE_APP"
-            val tokenResult = FirebaseAppCheck.getInstance().getAppCheckToken(false).await()
-            val token = tokenResult.token
-            if (token.isNotBlank()) {
-                "TOKEN_EMITTED(len=${token.length})"
-            } else {
-                "TOKEN_BLANK"
-            }
+            // Routine Firestore operations rely on automatic Firestore SDK App Check attachment.
+            // Avoid manual getAppCheckToken() calls here to prevent rate limiting (Too many attempts).
+            "PROVIDER_INITIALIZED"
         }.getOrElse { ex ->
             val simple = ex.javaClass.simpleName.ifBlank { "Exception" }
             val clean = AuthAuditTracer.sanitizeText(ex.message ?: "error", 60)
@@ -644,28 +640,31 @@ class AcademyOperationsRepository(
         val msg = "DIAGNOSTIC: path=appSettings/main project=$projectId db=$databaseId variant=$buildVariant " +
             "kind=$failureKind code=$errorCode hasAuth=$hasUser emailVerified=$emailVerified " +
             "appCheck=$appCheckStatus attempt=$attempt willRetry=$willRetry msg=$safeMsg"
+        val effectiveLevel = if (!hasUser && failureKind == "PERMISSION_DENIED") "W" else level
         runCatching {
-            if (level == "W") Log.w("AppStatus", msg) else Log.e("AppStatus", msg)
+            if (effectiveLevel == "W") Log.w("AppStatus", msg) else Log.e("AppStatus", msg)
         }
-        AuthAuditTracer.logStructuredFirestoreFailure(
-            operation = "GET_SNAPSHOT",
-            collection = "appSettings",
-            path = "appSettings/main",
-            repository = "AcademyOperationsRepository",
-            function = "observePublicAppStatusState",
-            role = if (hasUser) "AUTHENTICATED" else "UNAUTHENTICATED",
-            authState = if (hasUser) "SIGNED_IN" else "SIGNED_OUT",
-            emailVerified = emailVerified,
-            projectId = projectId,
-            databaseId = databaseId,
-            buildVariant = buildVariant,
-            appCheckState = appCheckStatus,
-            firestoreCode = errorCode,
-            retryAttempt = attempt,
-            uid = auth.currentUser?.uid,
-            sanitizedMessage = safeMsg,
-            level = level
-        )
+        if (hasUser || failureKind != "PERMISSION_DENIED") {
+            AuthAuditTracer.logStructuredFirestoreFailure(
+                operation = "GET_SNAPSHOT",
+                collection = "appSettings",
+                path = "appSettings/main",
+                repository = "AcademyOperationsRepository",
+                function = "observePublicAppStatusState",
+                role = if (hasUser) "AUTHENTICATED" else "UNAUTHENTICATED",
+                authState = if (hasUser) "SIGNED_IN" else "SIGNED_OUT",
+                emailVerified = emailVerified,
+                projectId = projectId,
+                databaseId = databaseId,
+                buildVariant = buildVariant,
+                appCheckState = appCheckStatus,
+                firestoreCode = errorCode,
+                retryAttempt = attempt,
+                uid = auth.currentUser?.uid,
+                sanitizedMessage = safeMsg,
+                level = effectiveLevel
+            )
+        }
     }
 
     fun observePublicAppStatus(): Flow<AcademySettings?> =

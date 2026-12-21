@@ -2,7 +2,6 @@ package com.example.notifications
 
 import com.example.R
 import com.example.data.LocalPreferencesStore
-import com.example.security.configureAppCheck
 import com.example.util.LimaTime
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -27,7 +26,6 @@ class SportsMessagingService : FirebaseMessagingService() {
         val uid = currentUser.uid
         serviceScope.launch {
             runCatching {
-                configureAppCheck(applicationContext, null)
                 val db = FirebaseFirestore.getInstance(
                     applicationContext.getString(R.string.firestore_database_id)
                 )
