@@ -128,3 +128,144 @@ test('render.yaml free blueprint stays strictly free, persistent-safe, and keeps
   assert.ok(content.includes('SUPER_ADMIN_RECOVERY_ENABLED'));
   assert.ok(content.includes('APP_CHECK_MODE'));
 });
+
+test('buildPgSslConfig supports Neon sslmode=require/verify-full and strictly blocks insecure TLS in production', async () => {
+  const { buildPgSslConfig } = await import('../src/db/pool.js');
+  const neonUrl = 'postgres://user:pass@ep-cool-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require';
+  assert.deepEqual(buildPgSslConfig({ ssl: false, databaseUrl: neonUrl, nodeEnv: 'production' }), {
+    rejectUnauthorized: true,
+  });
+  assert.deepEqual(
+    buildPgSslConfig({
+      ssl: true,
+      databaseUrl: neonUrl.replace('sslmode=require', 'sslmode=verify-full'),
+      nodeEnv: 'production',
+    }),
+    { rejectUnauthorized: true }
+  );
+  assert.throws(
+    () =>
+      buildPgSslConfig({
+        ssl: false,
+        databaseUrl: neonUrl,
+        rejectUnauthorized: false,
+        nodeEnv: 'production',
+      }),
+    /cannot be false in production/
+  );
+  assert.throws(
+    () =>
+      buildPgSslConfig({
+        ssl: false,
+        databaseUrl: neonUrl.replace('sslmode=require', 'sslmode=no-verify'),
+        nodeEnv: 'production',
+      }),
+    /sslmode=no-verify/
+  );
+  assert.equal(
+    buildPgSslConfig({
+      ssl: false,
+      databaseUrl: 'postgres://local:pass@127.0.0.1:5432/sports_athletic',
+      nodeEnv: 'development',
+    }),
+    undefined
+  );
+});
+
+test('buildPgPoolConfig prevents pg from overwriting rejectUnauthorized or CA when DATABASE_URL includes sslmode params', async () => {
+  const pgMod = await import('pg');
+  const pg = pgMod.default;
+  const { buildPgPoolConfig } = await import('../src/db/pool.js');
+  const fakeCa = '-----BEGIN CERTIFICATE-----\nMIIFAKECERTDATA==\n-----END CERTIFICATE-----\n';
+
+  // Case 1: Neon sslmode=require + channel_binding=require with custom CA
+  const neonUrl =
+    'postgres://user:pass@ep-cool-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require';
+  const poolConfig1 = buildPgPoolConfig(neonUrl, {
+    ssl: true,
+    rejectUnauthorized: true,
+    ca: fakeCa,
+    nodeEnv: 'production',
+  });
+  const parsedUrl1 = new URL(poolConfig1.connectionString!);
+  assert.equal(parsedUrl1.searchParams.has('sslmode'), false);
+  assert.equal(parsedUrl1.searchParams.get('channel_binding'), 'require');
+  const client1 = new pg.Client(poolConfig1);
+  assert.deepEqual(client1.connectionParameters.ssl, {
+    rejectUnauthorized: true,
+    ca: fakeCa,
+  });
+
+  // Case 2: uselibpqcompat=true&sslmode=require must NOT downgrade rejectUnauthorized to false
+  const compatUrl =
+    'postgres://user:pass@ep-cool-pooler.us-east-1.aws.neon.tech/neondb?uselibpqcompat=true&sslmode=require';
+  const poolConfig2 = buildPgPoolConfig(compatUrl, {
+    ssl: false,
+    rejectUnauthorized: true,
+    ca: fakeCa,
+    nodeEnv: 'production',
+  });
+  const client2 = new pg.Client(poolConfig2);
+  assert.deepEqual(client2.connectionParameters.ssl, {
+    rejectUnauthorized: true,
+    ca: fakeCa,
+  });
+
+  // Case 3: sslmode=verify-full + sslrootcert in URL must not wipe custom CA or rejectUnauthorized
+  const rootCertUrl =
+    'postgres://user:pass@ep-cool-pooler.us-east-1.aws.neon.tech/neondb?sslmode=verify-full&sslrootcert=/nonexistent/ca.pem';
+  const poolConfig3 = buildPgPoolConfig(rootCertUrl, {
+    ssl: true,
+    rejectUnauthorized: true,
+    ca: fakeCa,
+    nodeEnv: 'production',
+  });
+  const client3 = new pg.Client(poolConfig3);
+  assert.deepEqual(client3.connectionParameters.ssl, {
+    rejectUnauthorized: true,
+    ca: fakeCa,
+  });
+
+  // Case 4: ssl=no-verify query param must be blocked in production
+  assert.throws(
+    () =>
+      buildPgPoolConfig(
+        'postgres://user:pass@ep-cool-pooler.us-east-1.aws.neon.tech/neondb?ssl=no-verify',
+        { ssl: false, nodeEnv: 'production' }
+      ),
+    /cannot be false in production/
+  );
+});
+
+test('runMigrationCli verifyOnly does not execute migrations or create tables when schema is missing', async () => {
+  const { executeMigrationRun, findMissingTables, REQUIRED_PARITY_TABLES } = await import(
+    '../src/migrators/runMigrationCli.js'
+  );
+  const db = createDbClient({ driver: 'pglite' });
+  const emptyBundle = { collections: {} };
+
+  try {
+    await assert.rejects(
+      () => executeMigrationRun(db, emptyBundle, true),
+      /VERIFY_ONLY_MISSING_TABLES:.*users/
+    );
+
+    // Ensure no tables (including schema_migrations) were created
+    const { rows } = await db.query<{ table_name: string }>(
+      `SELECT table_name
+       FROM information_schema.tables
+       WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`
+    );
+    assert.equal(rows.length, 0, 'verifyOnly must not create any tables');
+
+    // Now migrate in test setup and confirm verifyOnly works read-only
+    await runMigrations(db);
+    assert.deepEqual(await findMissingTables(db, REQUIRED_PARITY_TABLES), []);
+    const verifyResult = await executeMigrationRun(db, emptyBundle, true);
+    assert.equal(verifyResult.mode, 'verify-only');
+    assert.equal(verifyResult.report, undefined);
+    assert.equal(verifyResult.parity.ok, true);
+  } finally {
+    await db.close();
+  }
+});

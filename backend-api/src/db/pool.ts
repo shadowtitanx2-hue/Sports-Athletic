@@ -25,11 +25,69 @@ export interface PgSslOptions {
   rejectUnauthorized?: boolean;
   ca?: string;
   nodeEnv?: string;
+  databaseUrl?: string;
+}
+
+const CONFLICTING_SSL_QUERY_PARAMS = [
+  'ssl',
+  'sslmode',
+  'uselibpqcompat',
+  'sslcert',
+  'sslkey',
+  'sslrootcert',
+] as const;
+
+interface UrlSslParams {
+  sslMode: string;
+  sslParam: string;
+  sslNegotiation: string;
+}
+
+function parseUrlSslParams(databaseUrl?: string): UrlSslParams {
+  if (!databaseUrl) return { sslMode: '', sslParam: '', sslNegotiation: '' };
+  try {
+    const parsed = new URL(databaseUrl);
+    return {
+      sslMode: (parsed.searchParams.get('sslmode') || '').trim().toLowerCase(),
+      sslParam: (parsed.searchParams.get('ssl') || '').trim().toLowerCase(),
+      sslNegotiation: (parsed.searchParams.get('sslnegotiation') || '').trim().toLowerCase(),
+    };
+  } catch {
+    return { sslMode: '', sslParam: '', sslNegotiation: '' };
+  }
+}
+
+function stripConflictingSslParams(databaseUrl: string): string {
+  try {
+    const parsed = new URL(databaseUrl);
+    let changed = false;
+    for (const key of CONFLICTING_SSL_QUERY_PARAMS) {
+      if (parsed.searchParams.has(key)) {
+        parsed.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    return changed ? parsed.toString() : databaseUrl;
+  } catch {
+    return databaseUrl;
+  }
 }
 
 export function buildPgSslConfig(options: PgSslOptions): pg.PoolConfig['ssl'] {
-  if (!options.ssl) return undefined;
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const { sslMode, sslParam, sslNegotiation } = parseUrlSslParams(options.databaseUrl);
+  if (nodeEnv === 'production' && (sslMode === 'no-verify' || sslParam === 'no-verify')) {
+    throw new Error('PG_SSL_REJECT_UNAUTHORIZED cannot be false in production (sslmode=no-verify)');
+  }
+  const urlRequiresSsl =
+    sslMode === 'require' ||
+    sslMode === 'verify-ca' ||
+    sslMode === 'verify-full' ||
+    sslParam === 'true' ||
+    sslParam === '1' ||
+    sslNegotiation === 'direct';
+  if (!options.ssl && !urlRequiresSsl) return undefined;
+
   const rejectUnauthorized = options.rejectUnauthorized ?? true;
   if (nodeEnv === 'production' && !rejectUnauthorized) {
     throw new Error('PG_SSL_REJECT_UNAUTHORIZED cannot be false in production');
@@ -43,17 +101,30 @@ export function buildPgSslConfig(options: PgSslOptions): pg.PoolConfig['ssl'] {
   return sslConfig;
 }
 
+export function buildPgPoolConfig(
+  databaseUrl: string,
+  options: Omit<PgSslOptions, 'databaseUrl'>
+): pg.PoolConfig {
+  const sslConfig = buildPgSslConfig({ ...options, databaseUrl });
+  // pg runs Object.assign({}, config, parse(connectionString)), so leaving
+  // sslmode/ssl/sslrootcert/uselibpqcompat in the URL would overwrite sslConfig.
+  const connectionString =
+    sslConfig !== undefined ? stripConflictingSslParams(databaseUrl) : databaseUrl;
+  return {
+    connectionString,
+    ssl: sslConfig,
+    max: 20,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+  };
+}
+
 class PgPoolAdapter implements DbClient {
   readonly driverName = 'pg' as const;
   private readonly pool: pg.Pool;
 
-  constructor(databaseUrl: string, sslConfig: pg.PoolConfig['ssl']) {
-    this.pool = new pg.Pool({
-      connectionString: databaseUrl,
-      ssl: sslConfig,
-      max: 20,
-      idleTimeoutMillis: 30_000,
-    });
+  constructor(poolConfig: pg.PoolConfig) {
+    this.pool = new pg.Pool(poolConfig);
   }
 
   async query<T extends QueryResultRow = QueryResultRow>(
@@ -283,13 +354,13 @@ export function createDbClient(options: {
   if (options.driver === 'pglite' || !options.databaseUrl) {
     return new PGliteAdapter(options.pgliteDir);
   }
-  const sslConfig = buildPgSslConfig({
+  const poolConfig = buildPgPoolConfig(options.databaseUrl, {
     ssl: options.ssl,
     rejectUnauthorized: options.sslRejectUnauthorized,
     ca: options.sslCa,
     nodeEnv: options.nodeEnv,
   });
-  return new PgPoolAdapter(options.databaseUrl, sslConfig);
+  return new PgPoolAdapter(poolConfig);
 }
 
 export async function runRawSqlScript(db: DbClient, sql: string): Promise<void> {
