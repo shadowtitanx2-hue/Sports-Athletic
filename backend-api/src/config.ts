@@ -10,18 +10,67 @@ export type UserRole =
 
 export type UserStatus = 'ACTIVE' | 'SUSPENDED' | 'PENDING' | 'DISABLED';
 
+export type AppCheckMode = 'off' | 'monitor' | 'enforce';
+export type RateLimitStoreKind = 'memory' | 'redis';
+
 export interface EnvConfig {
   nodeEnv: string;
   port: number;
   databaseUrl: string;
   pgSsl: boolean;
+  pgSslRejectUnauthorized: boolean;
+  pgSslCa: string;
   pgTestDriver: 'pg' | 'pglite';
   firebaseProjectId: string;
+  appCheckMode: AppCheckMode;
   allowedOrigins: string[];
   qrSigningSecret: string;
   izipayLiveEnabled: boolean;
   rateLimitWindowMs: number;
   rateLimitMaxRequests: number;
+  authRateLimitMaxRequests: number;
+  rateLimitStore: RateLimitStoreKind;
+  rateLimitAllowMemoryInProd: boolean;
+  redisUrl: string;
+  redisKeyPrefix: string;
+  redisTimeoutMs: number;
+  redisTlsRejectUnauthorized: boolean;
+  trustProxy: boolean | number | string | string[];
+}
+
+function parseTrustProxy(raw: string | undefined): boolean | number | string | string[] {
+  const val = (raw || '').trim();
+  if (!val) return false;
+  const lower = val.toLowerCase();
+  if (lower === 'false' || lower === '0') return false;
+  if (lower === 'true') {
+    throw new Error(
+      'TRUST_PROXY=true is insecure because it trusts arbitrary forwarding headers; use false, 1..10, or explicit proxy subnets (e.g. loopback)'
+    );
+  }
+  const num = Number(val);
+  if (Number.isInteger(num) && num > 0 && num <= 10) return num;
+  if (lower === 'loopback' || lower === 'linklocal' || lower === 'uniquelocal') {
+    return lower;
+  }
+  const entries = val
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.toLowerCase() !== 'true');
+  if (entries.length > 0 && entries.every((s) => /^[0-9a-fA-F.:/]+$/.test(s))) {
+    return entries.length === 1 ? entries[0]! : entries;
+  }
+  throw new Error(`Invalid TRUST_PROXY configuration: ${val}`);
+}
+
+function parseAppCheckMode(raw: string | undefined): AppCheckMode {
+  const val = (raw || '').trim().toLowerCase();
+  if (val === 'enforce' || val === 'monitor' || val === 'off') return val;
+  return 'off';
+}
+
+function parseRateLimitStore(raw: string | undefined): RateLimitStoreKind {
+  return (raw || '').trim().toLowerCase() === 'redis' ? 'redis' : 'memory';
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
@@ -29,8 +78,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
   const port = Number(env.PORT || 8080);
   const databaseUrl = env.DATABASE_URL?.trim() || '';
   const pgSsl = env.PG_SSL === 'true';
+  const rawRejectUnauthorized = env.PG_SSL_REJECT_UNAUTHORIZED?.trim().toLowerCase();
+  const pgSslRejectUnauthorized = rawRejectUnauthorized !== 'false';
+  if (nodeEnv === 'production' && pgSsl && !pgSslRejectUnauthorized) {
+    throw new Error('PG_SSL_REJECT_UNAUTHORIZED cannot be false in production');
+  }
+  const pgSslCa = env.PG_SSL_CA ? env.PG_SSL_CA.replace(/\\n/g, '\n').trim() : '';
   const pgTestDriver = env.PG_TEST_DRIVER === 'pglite' || !databaseUrl ? 'pglite' : 'pg';
   const firebaseProjectId = env.FIREBASE_PROJECT_ID?.trim() || 'gen-lang-client-0793346512';
+  const appCheckMode = parseAppCheckMode(env.APP_CHECK_MODE);
   const rawOrigins = env.ALLOWED_ORIGINS?.trim() || 'http://localhost:3000';
   const allowedOrigins = rawOrigins
     .split(',')
@@ -47,17 +103,52 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
       ? configuredSecret
       : crypto.createHash('sha256').update(`dev-ephemeral-${process.pid}`).digest('hex');
 
+  const rateLimitWindowMs = Number(env.RATE_LIMIT_WINDOW_MS || 60_000);
+  const rateLimitMaxRequests = Number(env.RATE_LIMIT_MAX_REQUESTS || 120);
+  const authRateLimitMaxRequests = Number(env.AUTH_RATE_LIMIT_MAX_REQUESTS || 20);
+  const rateLimitStore = parseRateLimitStore(env.RATE_LIMIT_STORE);
+  const rateLimitAllowMemoryInProd = env.RATE_LIMIT_ALLOW_MEMORY_IN_PROD === 'true';
+  const redisUrl = env.REDIS_URL?.trim() || '';
+  const redisKeyPrefix = env.REDIS_KEY_PREFIX?.trim() || 'sal:rl:';
+  const redisTimeoutMs = Number(env.REDIS_TIMEOUT_MS || 2500);
+  const redisTlsRejectUnauthorized =
+    env.REDIS_TLS_REJECT_UNAUTHORIZED?.trim().toLowerCase() !== 'false';
+
+  if (rateLimitStore === 'redis' && !redisUrl) {
+    throw new Error('REDIS_URL is required when RATE_LIMIT_STORE=redis');
+  }
+  if (nodeEnv === 'production' && /^rediss:\/\//i.test(redisUrl) && !redisTlsRejectUnauthorized) {
+    throw new Error('REDIS_TLS_REJECT_UNAUTHORIZED cannot be false in production');
+  }
+  if (nodeEnv === 'production' && rateLimitStore === 'memory' && !rateLimitAllowMemoryInProd) {
+    throw new Error(
+      'RATE_LIMIT_STORE=redis is required in production (or explicitly set RATE_LIMIT_ALLOW_MEMORY_IN_PROD=true for single-instance deployments)'
+    );
+  }
+
   return {
     nodeEnv,
     port: Number.isFinite(port) && port > 0 ? port : 8080,
     databaseUrl,
     pgSsl,
+    pgSslRejectUnauthorized,
+    pgSslCa,
     pgTestDriver,
     firebaseProjectId,
+    appCheckMode,
     allowedOrigins,
     qrSigningSecret,
     izipayLiveEnabled: env.IZIPAY_LIVE_ENABLED === 'true',
-    rateLimitWindowMs: Number(env.RATE_LIMIT_WINDOW_MS || 60_000),
-    rateLimitMaxRequests: Number(env.RATE_LIMIT_MAX_REQUESTS || 120),
+    rateLimitWindowMs: Number.isFinite(rateLimitWindowMs) && rateLimitWindowMs > 0 ? rateLimitWindowMs : 60_000,
+    rateLimitMaxRequests: Number.isFinite(rateLimitMaxRequests) && rateLimitMaxRequests > 0 ? rateLimitMaxRequests : 120,
+    authRateLimitMaxRequests:
+      Number.isFinite(authRateLimitMaxRequests) && authRateLimitMaxRequests > 0 ? authRateLimitMaxRequests : 20,
+    rateLimitStore,
+    rateLimitAllowMemoryInProd,
+    redisUrl,
+    redisKeyPrefix,
+    redisTimeoutMs: Number.isFinite(redisTimeoutMs) && redisTimeoutMs > 0 ? redisTimeoutMs : 2500,
+    redisTlsRejectUnauthorized,
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
   };
 }

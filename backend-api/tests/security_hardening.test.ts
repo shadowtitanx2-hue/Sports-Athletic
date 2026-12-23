@@ -1,0 +1,1212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import net from 'node:net';
+import { buildPgSslConfig, createDbClient, type DbClient } from '../src/db/pool.js';
+import { runMigrations } from '../src/db/migrate.js';
+import { loadConfig } from '../src/config.js';
+import { createApp } from '../src/app.js';
+import { sanitizeAuditText } from '../src/audit/auditService.js';
+import { generateSecureAccessCode, sha256Hex, USER_QUOTA_LIMITS } from '../src/auth/ownership.js';
+import { InMemoryRateLimitStore } from '../src/middleware/authMiddleware.js';
+import { RedisRateLimitStore } from '../src/middleware/redisRateLimitStore.js';
+import type {
+  AppCheckVerifier,
+  AuthUserRecord,
+  TokenVerifier,
+  UserLookupService,
+  VerifiedAppCheck,
+  VerifiedIdentity,
+} from '../src/auth/firebaseAdmin.js';
+
+class MockIdentityProvider implements TokenVerifier, UserLookupService {
+  private readonly tokens = new Map<string, VerifiedIdentity>();
+  private readonly users = new Map<string, AuthUserRecord>();
+
+  registerToken(token: string, identity: VerifiedIdentity) {
+    this.tokens.set(token, identity);
+  }
+
+  registerUser(record: AuthUserRecord) {
+    this.users.set(record.uid, record);
+  }
+
+  async verifyIdToken(idToken: string): Promise<VerifiedIdentity> {
+    const found = this.tokens.get(idToken);
+    if (!found) throw new Error('Invalid token');
+    return found;
+  }
+
+  async getUserByUid(uid: string): Promise<AuthUserRecord | null> {
+    return this.users.get(uid) ?? null;
+  }
+}
+
+async function startServer(
+  db: DbClient,
+  verifier: MockIdentityProvider,
+  envOverrides: NodeJS.ProcessEnv = {},
+  appCheckVerifier?: AppCheckVerifier
+) {
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    ALLOWED_ORIGINS: 'https://allowed.example.invalid',
+    QR_SIGNING_SECRET: 'test-qr-secret-key-at-least-32-chars-long',
+    RATE_LIMIT_MAX_REQUESTS: '200',
+    AUTH_RATE_LIMIT_MAX_REQUESTS: '50',
+    ...envOverrides,
+  });
+  const app = createApp({
+    db,
+    config,
+    tokenVerifier: verifier,
+    userLookup: verifier,
+    appCheckVerifier,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function req(
+    method: string,
+    urlPath: string,
+    token?: string,
+    body?: unknown,
+    headers: Record<string, string> = {}
+  ) {
+    const finalHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...headers,
+    };
+    if (token) finalHeaders.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers: finalHeaders,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: res.status, headers: res.headers, body: json };
+  }
+
+  return {
+    req,
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('SSL confighelper: verifica TLS por defecto, rechaza rejectUnauthorized=false en producción y acepta CA', () => {
+  assert.equal(buildPgSslConfig({ ssl: false }), undefined);
+  assert.deepEqual(buildPgSslConfig({ ssl: true, nodeEnv: 'production' }), {
+    rejectUnauthorized: true,
+  });
+  assert.throws(
+    () => buildPgSslConfig({ ssl: true, rejectUnauthorized: false, nodeEnv: 'production' }),
+    /cannot be false in production/
+  );
+  assert.deepEqual(
+    buildPgSslConfig({ ssl: true, rejectUnauthorized: false, nodeEnv: 'development' }),
+    { rejectUnauthorized: false }
+  );
+  assert.deepEqual(
+    buildPgSslConfig({ ssl: true, ca: '-----BEGIN CERT-----', nodeEnv: 'production' }),
+    { rejectUnauthorized: true, ca: '-----BEGIN CERT-----' }
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        NODE_ENV: 'production',
+        QR_SIGNING_SECRET: 'a'.repeat(40),
+        PG_SSL: 'true',
+        PG_SSL_REJECT_UNAUTHORIZED: 'false',
+      }),
+    /PG_SSL_REJECT_UNAUTHORIZED/
+  );
+});
+
+test('Transacciones y SAVEPOINTs anidados en PGlite hacen rollback parcial y total correctamente', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  try {
+    await db.query('CREATE TABLE tx_probe (id TEXT PRIMARY KEY)');
+
+    await assert.rejects(
+      db.transaction(async (tx) => {
+        await tx.query("INSERT INTO tx_probe (id) VALUES ('outer_rollback')");
+        throw new Error('forced_outer_error');
+      }),
+      /forced_outer_error/
+    );
+    const afterOuter = await db.query('SELECT * FROM tx_probe');
+    assert.equal(afterOuter.rows.length, 0);
+
+    await db.transaction(async (tx) => {
+      await tx.query("INSERT INTO tx_probe (id) VALUES ('outer_keep')");
+      await assert.rejects(
+        tx.transaction(async (nestedTx) => {
+          await nestedTx.query("INSERT INTO tx_probe (id) VALUES ('inner_rollback')");
+          throw new Error('forced_inner_error');
+        }),
+        /forced_inner_error/
+      );
+      await tx.transaction(async (nestedOk) => {
+        await nestedOk.query("INSERT INTO tx_probe (id) VALUES ('inner_commit')");
+      });
+    });
+
+    const finalRows = await db.query<{ id: string }>('SELECT id FROM tx_probe ORDER BY id ASC');
+    assert.deepEqual(
+      finalRows.rows.map((r) => r.id),
+      ['inner_commit', 'outer_keep']
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+test('Migraciones atómicas: SQL fallido revierte tablas parciales y no registra versión', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sal-mig-atomic-'));
+  const db = createDbClient({ driver: 'pglite' });
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, '001_good.sql'),
+      'CREATE TABLE good_table (id TEXT PRIMARY KEY);'
+    );
+    await fs.writeFile(
+      path.join(tmpDir, '002_bad.sql'),
+      'CREATE TABLE should_rollback (id TEXT PRIMARY KEY); SELECT * FROM missing_table_xyz;'
+    );
+
+    await assert.rejects(() => runMigrations(db, tmpDir));
+
+    const migRows = await db.query<{ version: number }>(
+      'SELECT version FROM schema_migrations ORDER BY version ASC'
+    );
+    assert.deepEqual(
+      migRows.rows.map((r) => Number(r.version)),
+      [1]
+    );
+
+    const tables = await db.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name IN ('good_table', 'should_rollback')
+       ORDER BY table_name ASC`
+    );
+    assert.deepEqual(
+      tables.rows.map((t) => t.table_name),
+      ['good_table']
+    );
+  } finally {
+    await db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Auditoría: redacta secretos, tokens, passwords, JWTs, códigos y aborta transacción si falla', async () => {
+  const redacted = sanitizeAuditText(
+    'Bearer abc.def.ghi password=supersecret token:"tok123" accessCode=SAL-ABCD-EFGH eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig SAL-1234-5678'
+  );
+  assert.ok(!redacted.includes('supersecret'));
+  assert.ok(!redacted.includes('tok123'));
+  assert.ok(!redacted.includes('abc.def.ghi'));
+  assert.ok(!redacted.includes('SAL-ABCD-EFGH'));
+  assert.ok(!redacted.includes('SAL-1234-5678'));
+  assert.ok(!redacted.includes('eyJhbGciOiJIUzI1NiJ9'));
+  assert.ok(redacted.includes('[REDACTED]'));
+  assert.ok(redacted.includes('[REDACTED_JWT]'));
+  assert.ok(redacted.includes('[REDACTED_CODE]'));
+
+  const code = generateSecureAccessCode();
+  assert.match(code, /^SAL-[0-9A-F]{8}-[0-9A-F]{8}$/);
+
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('sa_aud', 'sa.aud@example.invalid', 'SA Audit', 'SUPER_ADMIN', 'ACTIVE', TRUE),
+            ('stu_aud', 'stu.aud@example.invalid', 'Stu Audit', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+  await db.query(
+    `INSERT INTO app_settings (id, academy_name, izipay_enabled, parent_portal_enabled)
+     VALUES ('main', 'Audit Test', FALSE, FALSE)
+     ON CONFLICT (id) DO NOTHING`
+  );
+  verifier.registerToken('tok_sa', {
+    uid: 'sa_aud',
+    email: 'sa.aud@example.invalid',
+    emailVerified: true,
+    displayName: 'SA Audit',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+
+  // Block audit_logs inserts via trigger to prove enclosing transaction rolls back
+  await db.exec!(
+    `CREATE OR REPLACE FUNCTION fail_audit_insert() RETURNS trigger AS $$
+     BEGIN RAISE EXCEPTION 'audit_storage_unavailable'; END;
+     $$ LANGUAGE plpgsql;
+     CREATE TRIGGER trg_fail_audit BEFORE INSERT ON audit_logs
+     FOR EACH ROW EXECUTE FUNCTION fail_audit_insert();`
+  );
+
+  const srv = await startServer(db, verifier);
+  try {
+    const res = await srv.req('PATCH', '/api/v1/users/stu_aud/status', 'tok_sa', {
+      status: 'SUSPENDED',
+    });
+    assert.equal(res.status, 500);
+    const checkUser = await db.query<{ status: string }>(
+      "SELECT status FROM users WHERE uid = 'stu_aud'"
+    );
+    assert.equal(checkUser.rows[0]?.status, 'ACTIVE');
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('POST /users valida identidad autoritativa en Firebase Admin y respeta emailVerified + cuotas', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('sa_u', 'sa.u@example.invalid', 'SA', 'SUPER_ADMIN', 'ACTIVE', TRUE)`
+  );
+  verifier.registerToken('tok_sa', {
+    uid: 'sa_u',
+    email: 'sa.u@example.invalid',
+    emailVerified: true,
+    displayName: 'SA',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerUser({
+    uid: 'fb_unverified',
+    email: 'unver@example.invalid',
+    emailVerified: false,
+    disabled: false,
+    displayName: 'Unverified',
+  });
+  verifier.registerUser({
+    uid: 'fb_disabled',
+    email: 'dis@example.invalid',
+    emailVerified: true,
+    disabled: true,
+    displayName: 'Disabled',
+  });
+
+  // Register enough verified ADMIN candidates to test concurrent quota cap
+  for (let i = 1; i <= USER_QUOTA_LIMITS.ADMIN + 2; i++) {
+    verifier.registerUser({
+      uid: `fb_adm_${i}`,
+      email: `adm${i}@example.invalid`,
+      emailVerified: true,
+      disabled: false,
+      displayName: `Admin ${i}`,
+    });
+  }
+
+  const srv = await startServer(db, verifier);
+  try {
+    // Missing in Firebase Auth -> 404
+    const forged = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'nonexistent_uid',
+      email: 'fake@example.invalid',
+      displayName: 'Fake User',
+      role: 'STUDENT',
+    });
+    assert.equal(forged.status, 404);
+
+    // Disabled in Firebase Auth -> 403
+    const disabled = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'fb_disabled',
+      email: 'dis@example.invalid',
+      displayName: 'Disabled User',
+      role: 'STUDENT',
+    });
+    assert.equal(disabled.status, 403);
+
+    // Email mismatch -> 409
+    const mismatch = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'fb_unverified',
+      email: 'other@example.invalid',
+      displayName: 'Mismatch User',
+      role: 'STUDENT',
+    });
+    assert.equal(mismatch.status, 409);
+
+    // Quota was NOT incremented by failed attempts
+    const qBefore = await db.query<{ students_created: number }>(
+      "SELECT students_created FROM user_creation_quotas WHERE scope = 'GLOBAL'"
+    );
+    assert.equal(Number(qBefore.rows[0]?.students_created ?? 0), 0);
+
+    // Unverified user stored with email_verified = false (NEVER hardcoded true)
+    const unverOk = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'fb_unverified',
+      email: 'unver@example.invalid',
+      displayName: 'Unverified User',
+      role: 'STUDENT',
+    });
+    assert.equal(unverOk.status, 201);
+    assert.equal(unverOk.body.emailVerified, false);
+    const dbUnver = await db.query<{ email_verified: boolean }>(
+      "SELECT email_verified FROM users WHERE uid = 'fb_unverified'"
+    );
+    assert.equal(dbUnver.rows[0]?.email_verified, false);
+
+    // Duplicate UID rejected before incrementing quota
+    const dup = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'fb_unverified',
+      email: 'unver@example.invalid',
+      displayName: 'Dup User',
+      role: 'STUDENT',
+    });
+    assert.equal(dup.status, 409);
+    const qAfterDup = await db.query<{ students_created: number }>(
+      "SELECT students_created FROM user_creation_quotas WHERE scope = 'GLOBAL'"
+    );
+    assert.equal(Number(qAfterDup.rows[0]?.students_created), 1);
+
+    // Concurrent ADMIN creations never exceed USER_QUOTA_LIMITS.ADMIN
+    const results = await Promise.all(
+      Array.from({ length: USER_QUOTA_LIMITS.ADMIN + 2 }, (_, idx) =>
+        srv.req('POST', '/api/v1/users', 'tok_sa', {
+          uid: `fb_adm_${idx + 1}`,
+          email: `adm${idx + 1}@example.invalid`,
+          displayName: `Admin ${idx + 1}`,
+          role: 'ADMIN',
+        })
+      )
+    );
+    const createdCount = results.filter((r) => r.status === 201).length;
+    const rejectedCount = results.filter((r) => r.status === 403 && (r.body.error as { code: string })?.code === 'QUOTA_EXCEEDED').length;
+    assert.equal(createdCount, USER_QUOTA_LIMITS.ADMIN);
+    assert.equal(rejectedCount, 2);
+
+    // SUPER_ADMIN escalation via POST /users blocked by strict enum validation
+    const esc = await srv.req('POST', '/api/v1/users', 'tok_sa', {
+      uid: 'fb_adm_1',
+      email: 'adm1@example.invalid',
+      displayName: 'Esc',
+      role: 'SUPER_ADMIN',
+    });
+    assert.equal(esc.status, 400);
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('POST /auth/invites/claim bloquea ADMIN, colisiones con usuarios existentes, reintentos y correo vacío', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('sa_i', 'sa.i@example.invalid', 'SA', 'SUPER_ADMIN', 'ACTIVE', TRUE),
+            ('susp_u', 'susp.u@example.invalid', 'Suspended', 'STUDENT', 'SUSPENDED', TRUE)`
+  );
+  verifier.registerToken('tok_sa', {
+    uid: 'sa_i',
+    email: 'sa.i@example.invalid',
+    emailVerified: true,
+    displayName: 'SA',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_adm_inv', {
+    uid: 'new_adm_inv',
+    email: 'adm.inv@example.invalid',
+    emailVerified: true,
+    displayName: 'Adm Inv',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_susp', {
+    uid: 'susp_u',
+    email: 'susp.u@example.invalid',
+    emailVerified: true,
+    displayName: 'Suspended',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_direct', {
+    uid: 'new_direct_u',
+    email: 'direct@example.invalid',
+    emailVerified: true,
+    displayName: 'Direct',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+
+  const srv = await startServer(db, verifier);
+  try {
+    // 1. ADMIN invite blocked on BOTH /validate and /claim
+    const admInv = await srv.req('POST', '/api/v1/auth/invites', 'tok_sa', {
+      email: 'adm.inv@example.invalid',
+      invitedName: 'Admin Candidate',
+      role: 'ADMIN',
+    });
+    assert.equal(admInv.status, 201);
+    const admCode = String(admInv.body.oneTimeAccessCode);
+
+    const valAdm = await srv.req('POST', '/api/v1/auth/invites/validate', 'tok_adm_inv', {
+      code: admCode,
+    });
+    assert.equal(valAdm.status, 403);
+    assert.equal((valAdm.body.error as { code: string }).code, 'ADMIN_INVITE_LOCKED');
+
+    const claimAdm = await srv.req('POST', '/api/v1/auth/invites/claim', 'tok_adm_inv', {
+      code: admCode,
+    });
+    assert.equal(claimAdm.status, 403);
+    assert.equal((claimAdm.body.error as { code: string }).code, 'ADMIN_INVITE_LOCKED');
+
+    // 2. Existing suspended user CANNOT overwrite role/status via invite claim
+    const suspInv = await srv.req('POST', '/api/v1/auth/invites', 'tok_sa', {
+      email: 'susp.u@example.invalid',
+      invitedName: 'Susp Bypass',
+      role: 'TEACHER',
+    });
+    assert.equal(suspInv.status, 201);
+    const claimSusp = await srv.req('POST', '/api/v1/auth/invites/claim', 'tok_susp', {
+      code: String(suspInv.body.oneTimeAccessCode),
+    });
+    assert.equal(claimSusp.status, 409);
+    assert.equal((claimSusp.body.error as { code: string }).code, 'USER_ALREADY_EXISTS');
+
+    const suspAfter = await db.query<{ role: string; status: string }>(
+      "SELECT role, status FROM users WHERE uid = 'susp_u'"
+    );
+    assert.equal(suspAfter.rows[0]?.role, 'STUDENT');
+    assert.equal(suspAfter.rows[0]?.status, 'SUSPENDED');
+
+    // 3. Invite with empty invited_email rejected even if token hash matches
+    const blankCode = generateSecureAccessCode();
+    await db.query(
+      `INSERT INTO invites (id, token_hash, code_preview, role, invited_email, invited_name, expires_at, created_by_uid)
+       VALUES ('inv_blank', $1, $2, 'STUDENT', '', 'No Email', NOW() + INTERVAL '2 days', 'sa_i')`,
+      [sha256Hex(blankCode), blankCode.slice(0, 8)]
+    );
+    const claimBlank = await srv.req('POST', '/api/v1/auth/invites/claim', 'tok_direct', {
+      code: blankCode,
+    });
+    assert.equal(claimBlank.status, 403);
+    assert.equal((claimBlank.body.error as { code: string }).code, 'INVITE_EMAIL_REQUIRED');
+
+    // 4. Direct /claim without prior /validate works once; concurrent replay rejected
+    const directInv = await srv.req('POST', '/api/v1/auth/invites', 'tok_sa', {
+      email: 'direct@example.invalid',
+      invitedName: 'Direct Student',
+      role: 'STUDENT',
+    });
+    assert.equal(directInv.status, 201);
+    const directCode = String(directInv.body.oneTimeAccessCode);
+
+    const [c1, c2] = await Promise.all([
+      srv.req('POST', '/api/v1/auth/invites/claim', 'tok_direct', { code: directCode }),
+      srv.req('POST', '/api/v1/auth/invites/claim', 'tok_direct', { code: directCode }),
+    ]);
+    const statuses = [c1.status, c2.status].sort((a, b) => a - b);
+    assert.equal(statuses[0], 200);
+    assert.ok(statuses[1] === 403 || statuses[1] === 409);
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('CORS devuelve 403, X-Correlation-Id se sanea y rate limiter estricto en auth devuelve 429 con Retry-After', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+
+  // Bounded InMemoryRateLimitStore evicts oldest entries cleanly
+  const bounded = new InMemoryRateLimitStore(100);
+  for (let i = 0; i < 150; i++) {
+    bounded.increment(`k_${i}`, 60_000, 1000);
+  }
+
+  const srv = await startServer(db, verifier, {
+    RATE_LIMIT_MAX_REQUESTS: '50',
+    AUTH_RATE_LIMIT_MAX_REQUESTS: '2',
+  });
+  try {
+    // Disallowed CORS origin -> 403 (not 500)
+    const corsDenied = await srv.req('GET', '/api/v1/public/app-status', undefined, undefined, {
+      Origin: 'https://evil.example.invalid',
+    });
+    assert.equal(corsDenied.status, 403);
+    assert.equal((corsDenied.body.error as { code: string }).code, 'CORS_ORIGIN_NOT_ALLOWED');
+
+    // Invalid X-Correlation-Id replaced with sanitized corr_...
+    const corrRes = await srv.req('GET', '/api/v1/public/app-status', undefined, undefined, {
+      'X-Correlation-Id': 'bad header <script>',
+    });
+    const returnedCorr = corrRes.headers.get('x-correlation-id') || '';
+    assert.match(returnedCorr, /^corr_[0-9a-f]{16}$/);
+
+    // Strict auth rate limiter caps /auth/session/ensure at 2 requests
+    const r1 = await srv.req('POST', '/api/v1/auth/session/ensure');
+    const r2 = await srv.req('POST', '/api/v1/auth/session/ensure');
+    const r3 = await srv.req('POST', '/api/v1/auth/session/ensure');
+    assert.equal(r1.status, 401);
+    assert.equal(r2.status, 401);
+    assert.equal(r3.status, 429);
+    assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('POST /auth/admin-access-codes/verify valida en servidor en tiempo constante, audita fallos y nunca expone code_hash', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('adm_v', 'adm.v@example.invalid', 'Admin Verify', 'ADMIN', 'ACTIVE', TRUE),
+            ('adm_other', 'other.adm@example.invalid', 'Other Admin', 'ADMIN', 'ACTIVE', TRUE),
+            ('susp_v', 'susp.v@example.invalid', 'Suspended', 'ADMIN', 'SUSPENDED', TRUE)`
+  );
+
+  const validCode = generateSecureAccessCode();
+  const expiredCode = generateSecureAccessCode();
+  await db.query(
+    `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+     VALUES ('ac_valid', $1, $2, 'ADMIN', 'adm.v@example.invalid', 'ACTIVE', 5, 0, NOW() + INTERVAL '7 days', 'adm_v'),
+            ('ac_expired', $3, $4, 'ADMIN', 'adm.v@example.invalid', 'ACTIVE', 5, 0, NOW() - INTERVAL '1 day', 'adm_v')`,
+    [sha256Hex(validCode), validCode.slice(0, 8), sha256Hex(expiredCode), expiredCode.slice(0, 8)]
+  );
+
+  verifier.registerToken('tok_adm_v', {
+    uid: 'adm_v',
+    email: 'adm.v@example.invalid',
+    emailVerified: true,
+    displayName: 'Admin Verify',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_adm_other', {
+    uid: 'adm_other',
+    email: 'other.adm@example.invalid',
+    emailVerified: true,
+    displayName: 'Other Admin',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_susp_v', {
+    uid: 'susp_v',
+    email: 'susp.v@example.invalid',
+    emailVerified: true,
+    displayName: 'Suspended',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+
+  const srv = await startServer(db, verifier);
+  try {
+    // Listing codes NEVER exposes code_hash
+    const listRes = await srv.req('GET', '/api/v1/auth/admin-access-codes', 'tok_adm_v');
+    assert.equal(listRes.status, 200);
+    const items = listRes.body.items as Array<Record<string, unknown>>;
+    assert.ok(items.length >= 1);
+    for (const item of items) {
+      assert.equal('code_hash' in item, false);
+      assert.equal('codeHash' in item, false);
+    }
+
+    // Valid code -> 200
+    const okRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_v', {
+      code: validCode,
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.body.verified, true);
+    assert.equal(okRes.body.codeId, 'ac_valid');
+    assert.equal('code_hash' in okRes.body, false);
+
+    // Wrong code -> 403 and persists FAILED_ADMIN_ACCESS_CODE audit log
+    const badRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_v', {
+      code: 'SAL-00000000-00000000',
+    });
+    assert.equal(badRes.status, 403);
+    assert.equal((badRes.body.error as { code: string }).code, 'INVALID_ACCESS_CODE');
+
+    // Expired code -> 403
+    const expRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_v', {
+      code: expiredCode,
+    });
+    assert.equal(expRes.status, 403);
+
+    // Another user's email cannot verify adm_v's code -> 403
+    const otherRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_other', {
+      code: validCode,
+    });
+    assert.equal(otherRes.status, 403);
+
+    // Inactive account session/ensure -> 403 + SESSION_DENIED_INACTIVE audit log
+    const suspEnsure = await srv.req('POST', '/api/v1/auth/session/ensure', 'tok_susp_v');
+    assert.equal(suspEnsure.status, 403);
+    assert.equal((suspEnsure.body.error as { code: string }).code, 'ACCOUNT_SUSPENDED');
+
+    const auditRows = await db.query<{ action: string; outcome: string; new_summary: string }>(
+      'SELECT action, outcome, new_summary FROM audit_logs ORDER BY created_at ASC'
+    );
+    const actions = auditRows.rows.map((r) => `${r.action}:${r.outcome}`);
+    assert.ok(actions.includes('VERIFY_ADMIN_ACCESS_CODE:SUCCESS'));
+    assert.ok(actions.includes('FAILED_ADMIN_ACCESS_CODE:DENIED'));
+    assert.ok(actions.includes('SESSION_DENIED_INACTIVE:DENIED'));
+    // Plain code never leaks into audit logs
+    for (const row of auditRows.rows) {
+      assert.ok(!row.new_summary.includes(validCode));
+      assert.ok(!row.new_summary.includes(expiredCode));
+    }
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('App Check middleware soporta monitor/enforce, protege rutas privadas y deja abiertas rutas públicas', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('stu_ac', 'stu.ac@example.invalid', 'Stu AC', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+  verifier.registerToken('tok_stu', {
+    uid: 'stu_ac',
+    email: 'stu.ac@example.invalid',
+    emailVerified: true,
+    displayName: 'Stu AC',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+
+  const mockAppCheck: AppCheckVerifier = {
+    async verifyToken(token: string): Promise<VerifiedAppCheck> {
+      if (token === 'valid_appcheck_token') {
+        return { appId: '1:123456:android:abcdef' };
+      }
+      if (token === 'outage_token') {
+        const err = new Error('network outage') as Error & { code: string };
+        err.code = 'app-check/internal-error';
+        throw err;
+      }
+      throw new Error('Invalid App Check token');
+    },
+  };
+
+  // MONITOR mode logs but does NOT block missing or invalid App Check token
+  const monitorSrv = await startServer(db, verifier, { APP_CHECK_MODE: 'monitor' }, mockAppCheck);
+  try {
+    const resNoHeader = await monitorSrv.req('GET', '/api/v1/auth/profile', 'tok_stu');
+    assert.equal(resNoHeader.status, 200);
+    const resBadHeader = await monitorSrv.req('GET', '/api/v1/auth/profile', 'tok_stu', undefined, {
+      'X-Firebase-AppCheck': 'bad_token',
+    });
+    assert.equal(resBadHeader.status, 200);
+  } finally {
+    await monitorSrv.close();
+  }
+
+  // ENFORCE mode rejects missing/invalid, returns 503 on outage, accepts valid, and skips public routes
+  const enforceSrv = await startServer(db, verifier, { APP_CHECK_MODE: 'enforce' }, mockAppCheck);
+  try {
+    const pubRes = await enforceSrv.req('GET', '/api/v1/public/app-status');
+    assert.equal(pubRes.status, 200);
+
+    const healthRes = await enforceSrv.req('GET', '/api/v1/health');
+    assert.equal(healthRes.status, 200);
+
+    const missingRes = await enforceSrv.req('GET', '/api/v1/auth/profile', 'tok_stu');
+    assert.equal(missingRes.status, 401);
+    assert.equal((missingRes.body.error as { code: string }).code, 'APP_CHECK_REQUIRED');
+
+    const invalidRes = await enforceSrv.req('GET', '/api/v1/auth/profile', 'tok_stu', undefined, {
+      'X-Firebase-AppCheck': 'forged_token',
+    });
+    assert.equal(invalidRes.status, 401);
+    assert.equal((invalidRes.body.error as { code: string }).code, 'APP_CHECK_INVALID');
+
+    const outageRes = await enforceSrv.req('GET', '/api/v1/auth/profile', 'tok_stu', undefined, {
+      'X-Firebase-AppCheck': 'outage_token',
+    });
+    assert.equal(outageRes.status, 503);
+    assert.equal((outageRes.body.error as { code: string }).code, 'APP_CHECK_UNAVAILABLE');
+
+    const okRes = await enforceSrv.req('GET', '/api/v1/auth/profile', 'tok_stu', undefined, {
+      'X-Firebase-AppCheck': 'valid_appcheck_token',
+    });
+    assert.equal(okRes.status, 200);
+  } finally {
+    await enforceSrv.close();
+    await db.close();
+  }
+});
+
+test('RedisRateLimitStore habla RESP2 (AUTH, SELECT, EVAL) y loadConfig exige rate limit seguro en producción', async () => {
+  // Production config guards
+  assert.throws(
+    () =>
+      loadConfig({
+        NODE_ENV: 'production',
+        QR_SIGNING_SECRET: 'a'.repeat(40),
+        RATE_LIMIT_STORE: 'memory',
+      }),
+    /RATE_LIMIT_ALLOW_MEMORY_IN_PROD/
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        NODE_ENV: 'production',
+        QR_SIGNING_SECRET: 'a'.repeat(40),
+        RATE_LIMIT_STORE: 'redis',
+        REDIS_URL: 'rediss://cache.example.invalid:6380',
+        REDIS_TLS_REJECT_UNAUTHORIZED: 'false',
+      }),
+    /REDIS_TLS_REJECT_UNAUTHORIZED/
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        NODE_ENV: 'test',
+        QR_SIGNING_SECRET: 'a'.repeat(40),
+        RATE_LIMIT_STORE: 'redis',
+      }),
+    /REDIS_URL/
+  );
+
+  // Minimal in-process RESP2 mock TCP server
+  const receivedCommands: string[][] = [];
+  const counters = new Map<string, number>();
+
+  function parseAllRespCommands(buf: Buffer): { cmds: string[][]; rest: Buffer } {
+    const cmds: string[][] = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      if (buf[offset] !== 42) break; // '*'
+      const firstLineEnd = buf.indexOf('\r\n', offset);
+      if (firstLineEnd === -1) break;
+      const count = Number(buf.subarray(offset + 1, firstLineEnd).toString('utf8'));
+      let cursor = firstLineEnd + 2;
+      const args: string[] = [];
+      let complete = true;
+      for (let i = 0; i < count; i++) {
+        if (cursor >= buf.length || buf[cursor] !== 36) {
+          complete = false;
+          break;
+        }
+        const lenEnd = buf.indexOf('\r\n', cursor);
+        if (lenEnd === -1) {
+          complete = false;
+          break;
+        }
+        const byteLen = Number(buf.subarray(cursor + 1, lenEnd).toString('utf8'));
+        const argStart = lenEnd + 2;
+        const argEnd = argStart + byteLen;
+        if (buf.length < argEnd + 2) {
+          complete = false;
+          break;
+        }
+        args.push(buf.subarray(argStart, argEnd).toString('utf8'));
+        cursor = argEnd + 2;
+      }
+      if (!complete) break;
+      cmds.push(args);
+      offset = cursor;
+    }
+    return { cmds, rest: buf.subarray(offset) };
+  }
+
+  const mockRedis = net.createServer((socket) => {
+    let pending = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      pending = Buffer.concat([pending, chunk]);
+      const { cmds, rest } = parseAllRespCommands(pending);
+      pending = rest;
+      for (const cmd of cmds) {
+        receivedCommands.push(cmd);
+        const op = cmd[0]?.toUpperCase();
+        if (op === 'AUTH' || op === 'SELECT') {
+          socket.write('+OK\r\n');
+        } else if (op === 'EVAL') {
+          const key = cmd[3] ?? '';
+          const win = Number(cmd[4] ?? 60000);
+          const next = (counters.get(key) ?? 0) + 1;
+          counters.set(key, next);
+          socket.write(`*2\r\n:${next}\r\n:${win}\r\n`);
+        } else {
+          socket.write('-ERR unknown command\r\n');
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => mockRedis.listen(0, '127.0.0.1', resolve));
+  const port = (mockRedis.address() as { port: number }).port;
+  const store = new RedisRateLimitStore({
+    redisUrl: `redis://:secretpass@127.0.0.1:${port}/2`,
+    keyPrefix: 'sal:test:',
+    timeoutMs: 2000,
+    nodeEnv: 'test',
+  });
+
+  try {
+    const h1 = await store.increment('ip:1.2.3.4', 60_000, 1_000);
+    const h2 = await store.increment('ip:1.2.3.4', 60_000, 1_000);
+    assert.equal(h1.count, 1);
+    assert.equal(h2.count, 2);
+    assert.equal(h1.resetAt, 61_000);
+    assert.deepEqual(receivedCommands[0], ['AUTH', 'secretpass']);
+    assert.deepEqual(receivedCommands[1], ['SELECT', '2']);
+    assert.equal(receivedCommands[2]?.[0], 'EVAL');
+    assert.equal(receivedCommands[2]?.[3], 'sal:test:ip:1.2.3.4');
+  } finally {
+    await store.close();
+    await new Promise<void>((resolve) => mockRedis.close(() => resolve()));
+  }
+});
+
+test('POST /auth/admin-access-codes/verify restringe a rol ADMIN, no consume en preliminar y respeta max_uses en concurrencia', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('adm_conc', 'adm.conc@example.invalid', 'Admin Conc', 'ADMIN', 'ACTIVE', TRUE),
+            ('stu_try', 'stu.try@example.invalid', 'Student Try', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+
+  const adminCode = generateSecureAccessCode();
+  const teacherCode = generateSecureAccessCode();
+  const pendingAdminCode = generateSecureAccessCode();
+  await db.query(
+    `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+     VALUES ('ac_conc', $1, $2, 'ADMIN', 'adm.conc@example.invalid', 'ACTIVE', 2, 0, NOW() + INTERVAL '7 days', 'adm_conc'),
+            ('ac_tea', $3, $4, 'TEACHER', 'adm.conc@example.invalid', 'ACTIVE', 5, 0, NOW() + INTERVAL '7 days', 'adm_conc'),
+            ('ac_pend', $5, $6, 'ADMIN', 'pending.adm@example.invalid', 'ACTIVE', 1, 0, NOW() + INTERVAL '7 days', 'adm_conc')`,
+    [
+      sha256Hex(adminCode),
+      adminCode.slice(0, 8),
+      sha256Hex(teacherCode),
+      teacherCode.slice(0, 8),
+      sha256Hex(pendingAdminCode),
+      pendingAdminCode.slice(0, 8),
+    ]
+  );
+
+  verifier.registerToken('tok_adm_conc', {
+    uid: 'adm_conc',
+    email: 'adm.conc@example.invalid',
+    emailVerified: true,
+    displayName: 'Admin Conc',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_stu_try', {
+    uid: 'stu_try',
+    email: 'stu.try@example.invalid',
+    emailVerified: true,
+    displayName: 'Student Try',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_pend_adm', {
+    uid: 'pend_adm',
+    email: 'pending.adm@example.invalid',
+    emailVerified: true,
+    displayName: 'Pending Admin',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+
+  const srv = await startServer(db, verifier);
+  try {
+    // 1. Non-admin code cannot be verified on admin-access-codes/verify
+    const nonAdminCodeRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_conc', {
+      code: teacherCode,
+    });
+    assert.equal(nonAdminCodeRes.status, 403);
+
+    // 2. Non-admin authenticated user cannot verify admin access codes
+    const stuRes = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_stu_try', {
+      code: adminCode,
+    });
+    assert.equal(stuRes.status, 403);
+    assert.equal((stuRes.body.error as { code: string }).code, 'ROLE_FORBIDDEN');
+
+    // 3. Preliminary check for unactivated admin does NOT consume use before /first-access-setup
+    const preCheck = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_pend_adm', {
+      code: pendingAdminCode,
+      preliminary: true,
+    });
+    assert.equal(preCheck.status, 200);
+    assert.equal(preCheck.body.consumed, false);
+
+    const beforeSetup = await db.query<{ uses_count: number; status: string }>(
+      "SELECT uses_count, status FROM admin_access_codes WHERE id = 'ac_pend'"
+    );
+    assert.equal(Number(beforeSetup.rows[0]?.uses_count), 0);
+    assert.equal(beforeSetup.rows[0]?.status, 'ACTIVE');
+
+    const activatePend = await srv.req('POST', '/api/v1/auth/first-access-setup', 'tok_pend_adm', {
+      code: pendingAdminCode,
+      displayName: 'Pending Admin',
+    });
+    assert.equal(activatePend.status, 201);
+    assert.equal(activatePend.body.role, 'ADMIN');
+
+    const afterSetup = await db.query<{ uses_count: number; status: string }>(
+      "SELECT uses_count, status FROM admin_access_codes WHERE id = 'ac_pend'"
+    );
+    assert.equal(Number(afterSetup.rows[0]?.uses_count), 1);
+    assert.equal(afterSetup.rows[0]?.status, 'USED');
+
+    // 4. Concurrency test: max_uses=2 under 5 simultaneous verifications allows at most 2
+    const concurrent = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_conc', { code: adminCode })
+      )
+    );
+    const okCount = concurrent.filter((r) => r.status === 200).length;
+    const deniedCount = concurrent.filter((r) => r.status === 403).length;
+    assert.equal(okCount, 2);
+    assert.equal(deniedCount, 3);
+
+    const concRow = await db.query<{ uses_count: number; status: string }>(
+      "SELECT uses_count, status FROM admin_access_codes WHERE id = 'ac_conc'"
+    );
+    assert.equal(Number(concRow.rows[0]?.uses_count), 2);
+    assert.equal(concRow.rows[0]?.status, 'USED');
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('RedisRateLimitStore recupera la conexión tras timeout sin desincronización y maneja errores -ERR por comando', async () => {
+  let evalMode: 'timeout_then_late' | 'error_reply' | 'drop_once' | 'normal' = 'timeout_then_late';
+  let connectionCount = 0;
+  let seq = 0;
+
+  const mockRedis = net.createServer((socket) => {
+    connectionCount += 1;
+    let pending = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length > 0 && pending[0] === 42) {
+        const firstEnd = pending.indexOf('\r\n');
+        if (firstEnd === -1) break;
+        const count = Number(pending.subarray(1, firstEnd).toString('utf8'));
+        let cursor = firstEnd + 2;
+        const args: string[] = [];
+        let ok = true;
+        for (let i = 0; i < count; i++) {
+          if (cursor >= pending.length || pending[cursor] !== 36) {
+            ok = false;
+            break;
+          }
+          const lenEnd = pending.indexOf('\r\n', cursor);
+          if (lenEnd === -1) {
+            ok = false;
+            break;
+          }
+          const byteLen = Number(pending.subarray(cursor + 1, lenEnd).toString('utf8'));
+          const start = lenEnd + 2;
+          const end = start + byteLen;
+          if (pending.length < end + 2) {
+            ok = false;
+            break;
+          }
+          args.push(pending.subarray(start, end).toString('utf8'));
+          cursor = end + 2;
+        }
+        if (!ok) break;
+        pending = pending.subarray(cursor);
+
+        const op = args[0]?.toUpperCase();
+        if (op !== 'EVAL') {
+          socket.write('+OK\r\n');
+          continue;
+        }
+
+        if (evalMode === 'timeout_then_late') {
+          evalMode = 'normal';
+          // Deliberately delay longer than client timeout, then attempt stale response
+          setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.write('*2\r\n:999\r\n:60000\r\n');
+            }
+          }, 160);
+        } else if (evalMode === 'error_reply') {
+          evalMode = 'normal';
+          socket.write('-ERR simulated script failure\r\n');
+        } else if (evalMode === 'drop_once') {
+          evalMode = 'normal';
+          socket.destroy();
+        } else {
+          seq += 1;
+          socket.write(`*2\r\n:${seq}\r\n:60000\r\n`);
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => mockRedis.listen(0, '127.0.0.1', resolve));
+  const port = (mockRedis.address() as { port: number }).port;
+  const store = new RedisRateLimitStore({
+    redisUrl: `redis://127.0.0.1:${port}/0`,
+    timeoutMs: 70,
+    nodeEnv: 'test',
+  });
+
+  try {
+    // 1. Timeout closes uncertain connection; next call reconnects cleanly and does NOT receive 999
+    await assert.rejects(() => store.increment('k_timeout', 60_000, 1000), /REDIS_COMMAND_TIMEOUT/);
+    await new Promise((r) => setTimeout(r, 120));
+    const afterTimeout = await store.increment('k_ok_1', 60_000, 1000);
+    assert.equal(afterTimeout.count, 1);
+    assert.equal(connectionCount, 2);
+
+    // 2. -ERR rejects only failing command while preserving usable socket
+    evalMode = 'error_reply';
+    await assert.rejects(() => store.increment('k_err', 60_000, 1000), /REDIS_ERROR: ERR simulated script failure/);
+    const afterErr = await store.increment('k_ok_2', 60_000, 1000);
+    assert.equal(afterErr.count, 2);
+    assert.equal(connectionCount, 2);
+
+    // 3. Unexpected TCP disconnect triggers reconnect on next call
+    evalMode = 'drop_once';
+    await assert.rejects(() => store.increment('k_drop', 60_000, 1000));
+    const afterDrop = await store.increment('k_ok_3', 60_000, 1000);
+    assert.equal(afterDrop.count, 3);
+    assert.equal(connectionCount, 3);
+  } finally {
+    await store.close();
+    await new Promise<void>((resolve) => mockRedis.close(() => resolve()));
+  }
+});
+
+test('TRUST_PROXY seguro, rate limiter por identidad verificada, cobertura estricta y transacciones atómicas', async () => {
+  assert.throws(() => loadConfig({ NODE_ENV: 'test', TRUST_PROXY: 'true' }), /TRUST_PROXY=true/);
+  assert.equal(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: '1' }).trustProxy, 1);
+  assert.equal(loadConfig({ NODE_ENV: 'test', TRUST_PROXY: 'loopback' }).trustProxy, 'loopback');
+
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('sa_rl', 'sa.rl@example.invalid', 'SA RL', 'SUPER_ADMIN', 'ACTIVE', TRUE),
+            ('tea_rl', 'tea.rl@example.invalid', 'Tea RL', 'TEACHER', 'ACTIVE', TRUE)`
+  );
+  verifier.registerToken('tok_sa_rl', {
+    uid: 'sa_rl',
+    email: 'sa.rl@example.invalid',
+    emailVerified: true,
+    displayName: 'SA RL',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerToken('tok_tea_rl', {
+    uid: 'tea_rl',
+    email: 'tea.rl@example.invalid',
+    emailVerified: true,
+    displayName: 'Tea RL',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  verifier.registerUser({
+    uid: 'stu_target_role',
+    email: 'target@example.invalid',
+    emailVerified: true,
+    disabled: false,
+    displayName: 'Target',
+  });
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('stu_target_role', 'target@example.invalid', 'Target', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+
+  // Part A: Strict verified-UID limiter holds even when TRUST_PROXY=1 sees different client IPs
+  const srvRl = await startServer(db, verifier, {
+    RATE_LIMIT_MAX_REQUESTS: '100',
+    AUTH_RATE_LIMIT_MAX_REQUESTS: '2',
+    TRUST_PROXY: '1',
+  });
+  try {
+    const r1 = await srvRl.req(
+      'PATCH',
+      '/api/v1/users/stu_target_role/role',
+      'tok_sa_rl',
+      { role: 'TEACHER', reason: 'Promoción' },
+      { 'X-Forwarded-For': '198.51.100.1', 'X-User-Id': 'spoofed_other' }
+    );
+    const r2 = await srvRl.req(
+      'PATCH',
+      '/api/v1/users/stu_target_role/role',
+      'tok_sa_rl',
+      { role: 'STUDENT', reason: 'Ajuste' },
+      { 'X-Forwarded-For': '198.51.100.2', 'X-User-Id': 'spoofed_other_2' }
+    );
+    const r3 = await srvRl.req(
+      'PATCH',
+      '/api/v1/users/stu_target_role/role',
+      'tok_sa_rl',
+      { role: 'TEACHER', reason: 'Tercer intento' },
+      { 'X-Forwarded-For': '198.51.100.3', 'X-User-Id': 'spoofed_other_3' }
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 429);
+  } finally {
+    await srvRl.close();
+  }
+
+  // Part B: Atomic transactions & audits on invite revoke and manual student creation
+  const srvTx = await startServer(db, verifier, {
+    RATE_LIMIT_MAX_REQUESTS: '100',
+    AUTH_RATE_LIMIT_MAX_REQUESTS: '20',
+  });
+  try {
+    const invRes = await srvTx.req('POST', '/api/v1/auth/invites', 'tok_tea_rl', {
+      email: 'rev.me@example.invalid',
+      invitedName: 'Revocable',
+      role: 'STUDENT',
+    });
+    assert.equal(invRes.status, 201);
+    const invId = String(invRes.body.id);
+
+    const revRes = await srvTx.req('POST', `/api/v1/auth/invites/${invId}/revoke`, 'tok_tea_rl');
+    assert.equal(revRes.status, 200);
+    assert.equal(revRes.body.revoked, true);
+
+    const manStu = await srvTx.req('POST', '/api/v1/academy/students', 'tok_sa_rl', {
+      uid: 'manual_stu_tx',
+      fullName: 'Manual Student TX',
+    });
+    assert.equal(manStu.status, 201);
+
+    const audits = await db.query<{ action: string }>(
+      "SELECT action FROM audit_logs WHERE action IN ('USER_ROLE_GRANTED', 'INVITE_REVOKED', 'CREATE_MANUAL_STUDENT')"
+    );
+    const actionSet = new Set(audits.rows.map((r) => r.action));
+    assert.ok(actionSet.has('USER_ROLE_GRANTED'));
+    assert.ok(actionSet.has('INVITE_REVOKED'));
+    assert.ok(actionSet.has('CREATE_MANUAL_STUDENT'));
+  } finally {
+    await srvTx.close();
+    await db.close();
+  }
+});
+

@@ -113,17 +113,21 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
     var reauthBusy by remember { mutableStateOf(false) }
     var reauthError by remember { mutableStateOf<String?>(null) }
 
-    val callerEmail = remember(vm.currentUser.email) { vm.currentUser.email.trim().lowercase() }
     val principalUser = remember(users) {
         users.firstOrNull { it.isSuperAdminAccount }
     }
-    val principalAccessCode = remember(adminAccessCodes) {
-        adminAccessCodes.firstOrNull { it.email.trim().lowercase() == AuthProfileRepository.SUPER_ADMIN_EMAIL }
+    val principalEmail = remember(principalUser) {
+        principalUser?.email?.trim()?.lowercase().orEmpty()
     }
-    val callerIsActiveAdmin = vm.currentUser.parsedStatus == AccountStatus.ACTIVE &&
-        vm.currentUser.parsedRole.isAdminAccess
-    val canManagePrincipalCode = (vm.isSuperAdmin && vm.currentUser.parsedStatus == AccountStatus.ACTIVE) ||
-        (callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && principalAccessCode?.lockedBySuperAdmin != true)
+    val principalAccessCode = remember(adminAccessCodes, principalEmail) {
+        if (principalEmail.isNotBlank()) {
+            adminAccessCodes.firstOrNull { it.email.trim().lowercase() == principalEmail }
+        } else {
+            null
+        }
+    }
+    val callerIsActiveSuperAdmin = vm.isSuperAdmin && vm.currentUser.parsedStatus == AccountStatus.ACTIVE
+    val canManagePrincipalCode = callerIsActiveSuperAdmin && principalEmail.isNotBlank()
 
     val filteredUsers = remember(users, searchQuery, roleFilter, statusFilter) {
         val q = searchQuery.trim().lowercase()
@@ -179,7 +183,7 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                 canManagePrincipalCode = canManagePrincipalCode,
                 onConfigureAccessCode = {
                     allowEditCodeEmail = false
-                    accessCodeTargetEmail = AuthProfileRepository.SUPER_ADMIN_EMAIL
+                    accessCodeTargetEmail = principalEmail
                 },
                 onCopyCommand = {
                     copyToClipboard(context, "Bootstrap SUPER_ADMIN", "node backend-functions/bootstrap-super-admin.js")
@@ -284,7 +288,7 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                             context = context,
                             recipientEmail = configured.email,
                             recipientName = "Administrador",
-                            roleLabel = if (configured.email == AuthProfileRepository.SUPER_ADMIN_EMAIL) "SUPER_ADMIN" else "ADMIN",
+                            roleLabel = if (principalEmail.isNotBlank() && configured.email == principalEmail) "SUPER_ADMIN" else "ADMIN",
                             code = configured.accessCode
                         )
                         vm.logSecurityAudit(
@@ -404,14 +408,9 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
         } else {
             items(paginatedUsers.items, key = { it.userId }) { user ->
                 val userNormalizedEmail = user.email.trim().lowercase()
-                val existingAdminCode = adminAccessCodes.firstOrNull { it.email.trim().lowercase() == userNormalizedEmail }
-                val canManageUserAdminCode = when {
-                    !user.parsedRole.isAdminAccess && !user.isSuperAdminAccount -> false
-                    vm.isSuperAdmin -> true
-                    callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.isSuperAdminAccount ->
-                        existingAdminCode?.lockedBySuperAdmin != true
-                    else -> callerIsActiveAdmin && callerEmail == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL && user.userId == vm.currentUser.userId
-                }
+                val canManageUserAdminCode = callerIsActiveSuperAdmin &&
+                    (user.parsedRole.isAdminAccess || user.isSuperAdminAccount) &&
+                    userNormalizedEmail.isNotBlank()
                 UserAccountManagementCard(
                     user = user,
                     callerUid = vm.currentUser.userId,
@@ -534,13 +533,13 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
             allowEmailEdit = allowEditCodeEmail,
             existingCode = existingCode,
             onDismiss = { accessCodeTargetEmail = null },
-            onConfirm = { email, rawCode, requireOnLogin ->
+            onConfirm = { email ->
                 accessCodeTargetEmail = null
                 requestSensitiveAction(
-                    title = "Guardar código de acceso administrativo",
-                    description = "Se configurará el código de acceso para $email (almacenado con hash SHA-256)."
+                    title = "Emitir código de acceso administrativo",
+                    description = "El servidor generará un código criptográfico para $email (solo se guarda su hash SHA-256)."
                 ) {
-                    vm.configureAdminAccessCode(email, rawCode, requireOnLogin)
+                    vm.configureAdminAccessCode(email)
                 }
             }
         )

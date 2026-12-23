@@ -824,16 +824,31 @@ internal object BackendMappers {
         recordedAt = ts(m, "created_at")
     )
 
+    @Suppress("UNCHECKED_CAST")
     fun toUserCreationQuota(m: Map<String, Any?>, uid: String): UserCreationQuota {
-        val used = (lng(m, "admins_created") + lng(m, "teachers_created") + lng(m, "students_created") + lng(m, "parents_created")).toInt()
-        val max = 100
+        val usageMap = (m["usage"] as? Map<String, Any?>) ?: m
+        val limitsMap = m["limits"] as? Map<String, Any?>
+        val used = (
+            lng(usageMap, "admins_created") +
+                lng(usageMap, "teachers_created") +
+                lng(usageMap, "students_created") +
+                lng(usageMap, "parents_created")
+            ).toInt()
+        val maxFromLimits = limitsMap?.let {
+            (
+                lng(it, "ADMIN") +
+                    lng(it, "TEACHER") +
+                    lng(it, "STUDENT") +
+                    lng(it, "PARENT")
+                ).toInt()
+        }?.takeIf { it > 0 } ?: 100
         return UserCreationQuota(
-            id = str(m, "scope", default = "GLOBAL"),
+            id = str(usageMap, "scope", default = str(m, "scope", default = "GLOBAL")),
             creatorUid = uid,
-            maximumUsers = max,
+            maximumUsers = maxFromLimits,
             currentUsers = used,
-            remainingUsers = (max - used).coerceAtLeast(0),
-            updatedAt = ts(m, "updated_at")
+            remainingUsers = (maxFromLimits - used).coerceAtLeast(0),
+            updatedAt = ts(usageMap, "updated_at") ?: ts(m, "updated_at")
         )
     }
 }

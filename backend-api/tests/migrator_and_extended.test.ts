@@ -91,10 +91,18 @@ test('Migrador Firestore -> PostgreSQL es idempotente y mantiene paridad exacta'
   await runMigrations(db);
   try {
     const bundle = buildSampleExport();
+    bundle.collections.enrollmentRequests = [
+      { id: 'enr_no_phone', applicantName: 'Postulante Sin Telefono', contactEmail: 'post@example.invalid', status: 'PENDING' },
+    ];
     const first = await migrateFirestoreExportToPostgres(db, bundle);
     assert.equal(first.migratedCounts.users, 3);
     assert.equal(first.migratedCounts.studentFees, 1);
     assert.equal(first.warnings.length, 0);
+
+    const enrRow = await db.query<{ applicant_phone: string }>(
+      "SELECT applicant_phone FROM enrollment_requests WHERE id = 'enr_no_phone'"
+    );
+    assert.equal(enrRow.rows[0]?.applicant_phone, '');
 
     // Segunda ejecución idempotente (sin duplicados ni fallo por FK/PK)
     const second = await migrateFirestoreExportToPostgres(db, bundle);

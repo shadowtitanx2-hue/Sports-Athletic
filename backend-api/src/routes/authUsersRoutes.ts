@@ -2,9 +2,18 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import type { DbClient } from '../db/pool.js';
 import type { UserRole } from '../config.js';
-import { Errors } from '../errors.js';
+import type { UserLookupService } from '../auth/firebaseAdmin.js';
+import { ApiError, Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
-import { isAdminRole, newId, sha256Hex, USER_QUOTA_LIMITS } from '../auth/ownership.js';
+import {
+  constantTimeEqualHex,
+  enforceAndIncrementQuota,
+  generateSecureAccessCode,
+  isAdminRole,
+  newId,
+  sha256Hex,
+  USER_QUOTA_LIMITS,
+} from '../auth/ownership.js';
 import { requireRoles } from '../middleware/authMiddleware.js';
 
 const updateSelfProfileSchema = z.object({
@@ -17,6 +26,11 @@ const redeemCodeSchema = z.object({
   code: z.string().trim().min(4).max(64),
   displayName: z.string().trim().min(2).max(100).optional(),
   phone: z.string().trim().max(32).optional(),
+}).strict();
+
+const verifyAccessCodeSchema = z.object({
+  code: z.string().trim().min(8).max(64),
+  preliminary: z.boolean().optional(),
 }).strict();
 
 const createAccessCodeSchema = z.object({
@@ -50,44 +64,11 @@ const updateUserRoleSchema = z.object({
   reason: z.string().trim().min(3).max(200).optional(),
 }).strict();
 
-async function enforceAndIncrementQuota(tx: DbClient, role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT') {
-  await tx.query(
-    `INSERT INTO user_creation_quotas (scope) VALUES ('GLOBAL') ON CONFLICT (scope) DO NOTHING`
-  );
-  const { rows } = await tx.query<{
-    admins_created: number;
-    teachers_created: number;
-    students_created: number;
-    parents_created: number;
-  }>('SELECT * FROM user_creation_quotas WHERE scope = $1 FOR UPDATE', ['GLOBAL']);
-  const q = rows[0]!;
-  if (role === 'ADMIN' && q.admins_created >= USER_QUOTA_LIMITS.ADMIN) {
-    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de administradores alcanzado.');
-  }
-  if (role === 'TEACHER' && q.teachers_created >= USER_QUOTA_LIMITS.TEACHER) {
-    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de profesores alcanzado.');
-  }
-  if (role === 'STUDENT' && q.students_created >= USER_QUOTA_LIMITS.STUDENT) {
-    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de alumnos alcanzado.');
-  }
-  if (role === 'PARENT' && q.parents_created >= USER_QUOTA_LIMITS.PARENT) {
-    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de padres alcanzado.');
-  }
-  const col =
-    role === 'ADMIN'
-      ? 'admins_created'
-      : role === 'TEACHER'
-      ? 'teachers_created'
-      : role === 'STUDENT'
-      ? 'students_created'
-      : 'parents_created';
-  await tx.query(`UPDATE user_creation_quotas SET ${col} = ${col} + 1, updated_at = NOW() WHERE scope = 'GLOBAL'`);
-}
-
 export function createAuthUsersRoutes(
   db: DbClient,
   verifyTokenOnly: RequestHandler,
-  requireActiveUser: RequestHandler
+  requireActiveUser: RequestHandler,
+  userLookup?: UserLookupService
 ): Router {
   const router = Router();
 
@@ -123,6 +104,21 @@ export function createAuthUsersRoutes(
         return;
       }
       if (user.status !== 'ACTIVE') {
+        try {
+          await recordAuditLog(db, {
+            actorUid: identity.uid,
+            actorEmail: identity.email,
+            actorRole: user.role,
+            action: 'SESSION_DENIED_INACTIVE',
+            entityType: 'USER',
+            entityId: identity.uid,
+            outcome: 'DENIED',
+            newSummary: `Intento de sesión rechazado status=${user.status}`,
+            correlationId: req.correlationId,
+          });
+        } catch {
+          // Never mask account suspension denial if audit logging fails.
+        }
         throw Errors.forbidden('ACCOUNT_SUSPENDED', `Tu cuenta está en estado ${user.status}.`);
       }
       await db.query(
@@ -172,6 +168,7 @@ export function createAuthUsersRoutes(
 
         const { rows: codes } = await tx.query<{
           id: string;
+          code_hash: string;
           role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT';
           target_email: string;
           target_name: string;
@@ -185,7 +182,12 @@ export function createAuthUsersRoutes(
         }>('SELECT * FROM admin_access_codes WHERE code_hash = $1 FOR UPDATE', [codeHash]);
 
         const code = codes[0];
-        if (!code || code.status !== 'ACTIVE' || new Date(code.expires_at).getTime() <= Date.now()) {
+        if (
+          !code ||
+          !constantTimeEqualHex(codeHash, code.code_hash) ||
+          code.status !== 'ACTIVE' ||
+          new Date(code.expires_at).getTime() <= Date.now()
+        ) {
           throw Errors.forbidden('INVALID_ACCESS_CODE', 'El código de acceso no es válido o ha expirado.');
         }
         if (code.uses_count >= code.max_uses) {
@@ -232,12 +234,21 @@ export function createAuthUsersRoutes(
           );
         }
 
-        const nextUses = code.uses_count + 1;
-        const nextStatus = nextUses >= code.max_uses ? 'USED' : 'ACTIVE';
-        await tx.query(
-          `UPDATE admin_access_codes SET uses_count = $1, status = $2, used_by_uid = $3, used_at = NOW() WHERE id = $4`,
-          [nextUses, nextStatus, identity.uid, code.id]
+        const consumeUpdate = await tx.query(
+          `UPDATE admin_access_codes
+           SET uses_count = uses_count + 1,
+               status = CASE WHEN uses_count + 1 >= max_uses THEN 'USED' ELSE 'ACTIVE' END,
+               used_by_uid = $1,
+               used_at = NOW()
+           WHERE id = $2
+             AND status = 'ACTIVE'
+             AND uses_count < max_uses
+             AND expires_at > NOW()`,
+          [identity.uid, code.id]
         );
+        if ((consumeUpdate.rowCount ?? 0) !== 1) {
+          throw Errors.forbidden('ACCESS_CODE_EXHAUSTED', 'El código de acceso ya alcanzó su límite de usos.');
+        }
 
         await recordAuditLog(tx, {
           actorUid: identity.uid,
@@ -310,40 +321,42 @@ export function createAuthUsersRoutes(
           throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede emitir códigos para ADMIN.');
         }
         const id = newId('ac');
-        const plainCode = `SAL-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const plainCode = generateSecureAccessCode();
         const codeHash = sha256Hex(plainCode);
         const expiresAt = new Date(Date.now() + (d.expiresInDays ?? 7) * 86_400_000).toISOString();
 
-        await db.query(
-          `INSERT INTO admin_access_codes (
-             id, code_hash, code_prefix, role, target_email, target_name, group_id,
-             discipline_id, category_id, max_uses, expires_at, created_by_uid
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-          [
-            id,
-            codeHash,
-            plainCode.slice(0, 8),
-            d.role,
-            (d.targetEmail || '').toLowerCase(),
-            d.targetName || '',
-            d.groupId || '',
-            d.disciplineId || '',
-            d.categoryId || '',
-            d.maxUses ?? 1,
-            expiresAt,
-            req.userCtx!.uid,
-          ]
-        );
+        await db.transaction(async (tx) => {
+          await tx.query(
+            `INSERT INTO admin_access_codes (
+               id, code_hash, code_prefix, role, target_email, target_name, group_id,
+               discipline_id, category_id, max_uses, expires_at, created_by_uid
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+            [
+              id,
+              codeHash,
+              plainCode.slice(0, 8),
+              d.role,
+              (d.targetEmail || '').toLowerCase(),
+              d.targetName || '',
+              d.groupId || '',
+              d.disciplineId || '',
+              d.categoryId || '',
+              d.maxUses ?? 1,
+              expiresAt,
+              req.userCtx!.uid,
+            ]
+          );
 
-        await recordAuditLog(db, {
-          actorUid: req.userCtx!.uid,
-          actorEmail: req.userCtx!.email,
-          actorRole: req.userCtx!.role,
-          action: 'ACCESS_CODE_CREATED',
-          entityType: 'ACCESS_CODE',
-          entityId: id,
-          newSummary: `Código emitido rol=${d.role} prefix=${plainCode.slice(0, 8)}`,
-          correlationId: req.correlationId,
+          await recordAuditLog(tx, {
+            actorUid: req.userCtx!.uid,
+            actorEmail: req.userCtx!.email,
+            actorRole: req.userCtx!.role,
+            action: 'ACCESS_CODE_CREATED',
+            entityType: 'ACCESS_CODE',
+            entityId: id,
+            newSummary: `Código emitido id=${id} rol=${d.role}`,
+            correlationId: req.correlationId,
+          });
         });
 
         res.status(201).json({ id, code: plainCode, role: d.role, expiresAt });
@@ -352,6 +365,167 @@ export function createAuthUsersRoutes(
       }
     }
   );
+
+  // Server-side constant-time verification of administrative access codes (never exposes code_hash).
+  router.post('/auth/admin-access-codes/verify', verifyTokenOnly, async (req, res, next) => {
+    try {
+      const identity = req.authIdentity!;
+      if (!identity.emailVerified) {
+        throw Errors.forbidden('EMAIL_UNVERIFIED', 'Verifica tu correo electrónico antes de validar el código administrativo.');
+      }
+      const parsed = verifyAccessCodeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'El código de acceso debe tener al menos 8 caracteres.', parsed.error.flatten());
+      }
+      const normalizedEmail = identity.email.trim().toLowerCase();
+      if (!normalizedEmail) {
+        throw Errors.forbidden('EMAIL_REQUIRED', 'La cuenta no tiene un correo electrónico verificado asociado.');
+      }
+
+      const candidateHash = sha256Hex(parsed.data.code);
+      const result = await db.transaction(async (tx) => {
+        const { rows: userRows } = await tx.query<{ uid: string; role: UserRole; status: string }>(
+          'SELECT uid, role, status FROM users WHERE uid = $1 FOR UPDATE',
+          [identity.uid]
+        );
+        const existingUser = userRows[0];
+        if (existingUser && existingUser.status !== 'ACTIVE') {
+          await recordAuditLog(tx, {
+            actorUid: identity.uid,
+            actorEmail: normalizedEmail,
+            actorRole: existingUser.role,
+            action: 'FAILED_ADMIN_ACCESS_CODE',
+            entityType: 'ACCESS_CODE',
+            entityId: 'inactive_account',
+            outcome: 'DENIED',
+            newSummary: `Verificación rechazada por cuenta en estado ${existingUser.status}`,
+            correlationId: req.correlationId,
+          });
+          return { outcome: 'SUSPENDED' as const, status: existingUser.status };
+        }
+        if (existingUser && !isAdminRole(existingUser.role)) {
+          await recordAuditLog(tx, {
+            actorUid: identity.uid,
+            actorEmail: normalizedEmail,
+            actorRole: existingUser.role,
+            action: 'FAILED_ADMIN_ACCESS_CODE',
+            entityType: 'ACCESS_CODE',
+            entityId: 'role_forbidden',
+            outcome: 'DENIED',
+            newSummary: `Verificación administrativa rechazada para rol=${existingUser.role}`,
+            correlationId: req.correlationId,
+          });
+          return { outcome: 'ROLE_FORBIDDEN' as const, role: existingUser.role };
+        }
+
+        const { rows: codes } = await tx.query<{
+          id: string;
+          code_hash: string;
+          role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT';
+          max_uses: number;
+          uses_count: number;
+        }>(
+          `SELECT id, code_hash, role, max_uses, uses_count
+           FROM admin_access_codes
+           WHERE LOWER(target_email) = $1
+             AND role = 'ADMIN'
+             AND status = 'ACTIVE'
+             AND uses_count < max_uses
+             AND expires_at > NOW()
+           ORDER BY created_at DESC
+           FOR UPDATE`,
+          [normalizedEmail]
+        );
+
+        let matched: { id: string; role: string } | null = null;
+        for (const row of codes) {
+          if (row.role !== 'ADMIN' || row.uses_count >= row.max_uses) continue;
+          if (constantTimeEqualHex(candidateHash, row.code_hash)) {
+            matched = { id: row.id, role: row.role };
+          }
+        }
+
+        const actorRole: UserRole = existingUser?.role ?? 'GUEST';
+        if (!matched) {
+          await recordAuditLog(tx, {
+            actorUid: identity.uid,
+            actorEmail: normalizedEmail,
+            actorRole,
+            action: 'FAILED_ADMIN_ACCESS_CODE',
+            entityType: 'ACCESS_CODE',
+            entityId: codes[0]?.id ?? 'none',
+            outcome: 'DENIED',
+            newSummary: 'Intento de verificación con código administrativo inválido o expirado',
+            correlationId: req.correlationId,
+          });
+          return { outcome: 'INVALID' as const };
+        }
+
+        // Only consume atomically when verifying an already-active admin session;
+        // preliminary checks (or pre-activation flows followed by /first-access-setup) validate without consuming.
+        const shouldConsume = Boolean(existingUser) && parsed.data.preliminary !== true;
+        if (shouldConsume) {
+          const upd = await tx.query(
+            `UPDATE admin_access_codes
+             SET uses_count = uses_count + 1,
+                 status = CASE WHEN uses_count + 1 >= max_uses THEN 'USED' ELSE 'ACTIVE' END,
+                 used_by_uid = $1,
+                 used_at = NOW()
+             WHERE id = $2
+               AND role = 'ADMIN'
+               AND status = 'ACTIVE'
+               AND uses_count < max_uses
+               AND expires_at > NOW()`,
+            [identity.uid, matched.id]
+          );
+          if ((upd.rowCount ?? 0) !== 1) {
+            await recordAuditLog(tx, {
+              actorUid: identity.uid,
+              actorEmail: normalizedEmail,
+              actorRole,
+              action: 'FAILED_ADMIN_ACCESS_CODE',
+              entityType: 'ACCESS_CODE',
+              entityId: matched.id,
+              outcome: 'DENIED',
+              newSummary: `Código administrativo agotado id=${matched.id}`,
+              correlationId: req.correlationId,
+            });
+            return { outcome: 'EXHAUSTED' as const };
+          }
+        }
+
+        await recordAuditLog(tx, {
+          actorUid: identity.uid,
+          actorEmail: normalizedEmail,
+          actorRole,
+          action: 'VERIFY_ADMIN_ACCESS_CODE',
+          entityType: 'ACCESS_CODE',
+          entityId: matched.id,
+          outcome: 'SUCCESS',
+          newSummary: `Código administrativo verificado id=${matched.id} rol=${matched.role} consumed=${shouldConsume}`,
+          correlationId: req.correlationId,
+        });
+
+        return { outcome: 'VERIFIED' as const, codeId: matched.id, role: matched.role, consumed: shouldConsume };
+      });
+
+      if (result.outcome === 'SUSPENDED') {
+        throw Errors.forbidden('ACCOUNT_SUSPENDED', `Tu cuenta está en estado ${result.status}.`);
+      }
+      if (result.outcome === 'ROLE_FORBIDDEN') {
+        throw Errors.forbidden('ROLE_FORBIDDEN', `Rol ${result.role} no autorizado para códigos administrativos.`);
+      }
+      if (result.outcome === 'EXHAUSTED') {
+        throw Errors.forbidden('ACCESS_CODE_EXHAUSTED', 'El código de acceso administrativo ya alcanzó su límite de usos.');
+      }
+      if (result.outcome !== 'VERIFIED') {
+        throw Errors.forbidden('INVALID_ACCESS_CODE', 'El código de acceso administrativo no es válido o ha expirado.');
+      }
+      res.json({ verified: true, codeId: result.codeId, role: result.role, consumed: result.consumed });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get('/auth/quotas', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res, next) => {
     try {
@@ -387,24 +561,58 @@ export function createAuthUsersRoutes(
         throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede crear usuarios con rol ADMIN.');
       }
 
+      if (!userLookup) {
+        throw new ApiError(
+          503,
+          'IDENTITY_LOOKUP_UNAVAILABLE',
+          'No es posible verificar la identidad en Firebase Auth en este momento.'
+        );
+      }
+
+      const fbUser = await userLookup.getUserByUid(d.uid);
+      if (!fbUser) {
+        throw Errors.notFound('El usuario indicado no existe en Firebase Authentication.');
+      }
+      if (fbUser.disabled) {
+        throw Errors.forbidden('FIREBASE_USER_DISABLED', 'La cuenta en Firebase Authentication está deshabilitada.');
+      }
+      const authoritativeEmail = fbUser.email.trim().toLowerCase();
+      if (!authoritativeEmail) {
+        throw Errors.badRequest('IDENTITY_MISSING_EMAIL', 'La cuenta en Firebase Auth no tiene un correo electrónico asociado.');
+      }
+      if (authoritativeEmail !== d.email.toLowerCase()) {
+        throw Errors.conflict(
+          'IDENTITY_EMAIL_MISMATCH',
+          'El correo enviado no coincide con la identidad verificada en Firebase Auth.'
+        );
+      }
+
       const created = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ uid: string }>(
+          'SELECT uid FROM users WHERE uid = $1 FOR UPDATE',
+          [fbUser.uid]
+        );
+        if (existing[0]) {
+          throw Errors.conflict('DUPLICATE_RECORD', 'Ya existe un perfil institucional para este UID.');
+        }
+
         await enforceAndIncrementQuota(tx, d.role);
         await tx.query(
           `INSERT INTO users (uid, email, display_name, phone, role, status, email_verified, created_by_uid, created_via)
-           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', TRUE, $6, 'ADMIN_PANEL')`,
-          [d.uid, d.email.toLowerCase(), d.displayName, d.phone || '', d.role, req.userCtx!.uid]
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, 'ADMIN_PANEL')`,
+          [fbUser.uid, authoritativeEmail, d.displayName, d.phone || '', d.role, fbUser.emailVerified, req.userCtx!.uid]
         );
         if (d.role === 'STUDENT') {
           await tx.query(
             `INSERT INTO student_profiles (uid, full_name, phone, discipline_id, category_id, group_id)
              VALUES ($1, $2, $3, $4, $5, $6)`,
-            [d.uid, d.displayName, d.phone || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
+            [fbUser.uid, d.displayName, d.phone || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
           );
         } else if (d.role === 'TEACHER') {
           await tx.query(
             `INSERT INTO teacher_profiles (uid, full_name, phone, discipline_ids)
              VALUES ($1, $2, $3, $4::jsonb)`,
-            [d.uid, d.displayName, d.phone || '', JSON.stringify(d.disciplineId ? [d.disciplineId] : [])]
+            [fbUser.uid, d.displayName, d.phone || '', JSON.stringify(d.disciplineId ? [d.disciplineId] : [])]
           );
         }
         await recordAuditLog(tx, {
@@ -413,11 +621,17 @@ export function createAuthUsersRoutes(
           actorRole: req.userCtx!.role,
           action: 'USER_CREATED_BY_ADMIN',
           entityType: 'USER',
-          entityId: d.uid,
-          newSummary: `Usuario ${d.uid} creado con rol ${d.role}`,
+          entityId: fbUser.uid,
+          newSummary: `Usuario ${fbUser.uid} creado con rol ${d.role} emailVerified=${fbUser.emailVerified}`,
           correlationId: req.correlationId,
         });
-        return { uid: d.uid, email: d.email.toLowerCase(), role: d.role, status: 'ACTIVE' };
+        return {
+          uid: fbUser.uid,
+          email: authoritativeEmail,
+          role: d.role,
+          status: 'ACTIVE',
+          emailVerified: fbUser.emailVerified,
+        };
       });
 
       res.status(201).json(created);
@@ -433,32 +647,34 @@ export function createAuthUsersRoutes(
       if (!parsed.success) {
         throw Errors.badRequest('VALIDATION_ERROR', 'Estado inválido.');
       }
-      const { rows } = await db.query<{ role: UserRole; status: string }>(
-        'SELECT role, status FROM users WHERE uid = $1',
-        [targetUid]
-      );
-      const target = rows[0];
-      if (!target) throw Errors.notFound('Usuario no encontrado.');
-      if (target.role === 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No está permitido suspender ni modificar al SUPER_ADMIN.');
-      }
-      if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede cambiar el estado de un ADMIN.');
-      }
-      await db.query('UPDATE users SET status = $1, updated_at = NOW() WHERE uid = $2', [
-        parsed.data.status,
-        targetUid,
-      ]);
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'USER_STATUS_UPDATED',
-        entityType: 'USER',
-        entityId: targetUid,
-        previousSummary: `status=${target.status}`,
-        newSummary: `status=${parsed.data.status}`,
-        correlationId: req.correlationId,
+      await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ role: UserRole; status: string }>(
+          'SELECT role, status FROM users WHERE uid = $1 FOR UPDATE',
+          [targetUid]
+        );
+        const target = rows[0];
+        if (!target) throw Errors.notFound('Usuario no encontrado.');
+        if (target.role === 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No está permitido suspender ni modificar al SUPER_ADMIN.');
+        }
+        if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede cambiar el estado de un ADMIN.');
+        }
+        await tx.query('UPDATE users SET status = $1, updated_at = NOW() WHERE uid = $2', [
+          parsed.data.status,
+          targetUid,
+        ]);
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'USER_STATUS_UPDATED',
+          entityType: 'USER',
+          entityId: targetUid,
+          previousSummary: `status=${target.status}`,
+          newSummary: `status=${parsed.data.status}`,
+          correlationId: req.correlationId,
+        });
       });
       res.json({ uid: targetUid, status: parsed.data.status });
     } catch (err) {
@@ -473,13 +689,13 @@ export function createAuthUsersRoutes(
       if (!parsed.success) {
         throw Errors.badRequest('VALIDATION_ERROR', 'Rol inválido.');
       }
-      const { rows } = await db.query<{ role: UserRole }>('SELECT role FROM users WHERE uid = $1', [targetUid]);
-      const target = rows[0];
-      if (!target) throw Errors.notFound('Usuario no encontrado.');
-      if (target.role === 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No se puede degradar el rol de SUPER_ADMIN.');
-      }
       await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ role: UserRole }>('SELECT role FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
+        const target = rows[0];
+        if (!target) throw Errors.notFound('Usuario no encontrado.');
+        if (target.role === 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No se puede degradar el rol de SUPER_ADMIN.');
+        }
         await tx.query('UPDATE users SET role = $1, updated_at = NOW() WHERE uid = $2', [parsed.data.role, targetUid]);
         await tx.query(
           `INSERT INTO role_grants (id, target_uid, granted_role, granted_by_uid, reason)

@@ -515,22 +515,25 @@ export function createCommunicationInventoryLegalRoutes(
       const parsed = privacyRequestSchema.safeParse(req.body);
       if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Solicitud de privacidad inválida.');
       const id = newId('prv');
-      const { rows } = await db.query(
-        `INSERT INTO privacy_requests (id, user_uid, request_type, reason)
-         VALUES ($1, $2, $3, $4) RETURNING *`,
-        [id, req.userCtx!.uid, parsed.data.requestType, parsed.data.reason || '']
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'PRIVACY_REQUEST_CREATED',
-        entityType: 'PRIVACY_REQUEST',
-        entityId: id,
-        newSummary: `type=${parsed.data.requestType}`,
-        correlationId: req.correlationId,
+      const item = await db.transaction(async (tx) => {
+        const { rows } = await tx.query(
+          `INSERT INTO privacy_requests (id, user_uid, request_type, reason)
+           VALUES ($1, $2, $3, $4) RETURNING *`,
+          [id, req.userCtx!.uid, parsed.data.requestType, parsed.data.reason || '']
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'PRIVACY_REQUEST_CREATED',
+          entityType: 'PRIVACY_REQUEST',
+          entityId: id,
+          newSummary: `type=${parsed.data.requestType}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
       });
-      res.status(201).json({ item: rows[0] });
+      res.status(201).json({ item });
     } catch (err) {
       next(err);
     }

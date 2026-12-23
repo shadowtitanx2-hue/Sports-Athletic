@@ -128,10 +128,9 @@ data class UserAccount(
     val parsedRole: UserRole get() = UserRole.fromRaw(role)
     val parsedStatus: AccountStatus get() = AccountStatus.fromRaw(status)
     val isSuperAdminAccount: Boolean
-        get() = parsedRole == UserRole.SUPER_ADMIN || email.trim().lowercase() == "eltails9000@gmail.com"
+        get() = parsedRole == UserRole.SUPER_ADMIN
     val isActiveSuperAdmin: Boolean
-        get() = parsedStatus == AccountStatus.ACTIVE &&
-            (parsedRole == UserRole.SUPER_ADMIN || (role.isBlank() && email.trim().lowercase() == "eltails9000@gmail.com"))
+        get() = parsedStatus == AccountStatus.ACTIVE && parsedRole == UserRole.SUPER_ADMIN
     val isPendingActivation: Boolean
         get() = activationStatus == "PENDING_ACTIVATION" || mustResetAccessCode
     val fullName: String

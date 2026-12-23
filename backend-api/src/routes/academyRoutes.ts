@@ -110,77 +110,80 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
         throw Errors.badRequest('VALIDATION_ERROR', 'Configuración inválida.', parsed.error.flatten());
       }
       const d = parsed.data;
-      const { rows } = await db.query(
-        `UPDATE app_settings SET
-          academy_name = COALESCE($1, academy_name),
-          timezone = COALESCE($2, timezone),
-          primary_phone = COALESCE($3, primary_phone),
-          maintenance_enabled = COALESCE($4, maintenance_enabled),
-          maintenance_message = COALESCE($5, maintenance_message),
-          maintenance_estimated_return = COALESCE($6, maintenance_estimated_return),
-          whatsapp_number = COALESCE($7, whatsapp_number),
-          whatsapp_initial_message = COALESCE($8, whatsapp_initial_message),
-          official_contact_info = COALESCE($9, official_contact_info),
-          default_monthly_fee_pen = COALESCE($10, default_monthly_fee_pen),
-          default_fee_due_day = COALESCE($11, default_fee_due_day),
-          sports_tops_visible_to_students = COALESCE($12, sports_tops_visible_to_students),
-          sports_tops_visible_to_teachers = COALESCE($13, sports_tops_visible_to_teachers),
-          parent_portal_enabled = COALESCE($14, parent_portal_enabled),
-          parent_consent_version = COALESCE($15, parent_consent_version),
-          parent_consent_summary = COALESCE($16, parent_consent_summary),
-          fee_reminders_enabled = COALESCE($17, fee_reminders_enabled),
-          reminder_days_before_due = COALESCE($18, reminder_days_before_due),
-          overdue_reminders_enabled = COALESCE($19, overdue_reminders_enabled),
-          announcement_push_default_enabled = COALESCE($20, announcement_push_default_enabled),
-          izipay_enabled = COALESCE($21, izipay_enabled),
-          izipay_environment = COALESCE($22, izipay_environment),
-          izipay_merchant_id = COALESCE($23, izipay_merchant_id),
-          izipay_public_key = COALESCE($24, izipay_public_key),
-          izipay_endpoint = COALESCE($25, izipay_endpoint),
-          updated_by_uid = $26,
-          updated_at = NOW()
-        WHERE id = 'main'
-        RETURNING *`,
-        [
-          d.academyName ?? null,
-          d.timezone ?? null,
-          d.primaryPhone ?? null,
-          d.maintenanceEnabled ?? null,
-          d.maintenanceMessage ?? null,
-          d.maintenanceEstimatedReturn ?? null,
-          d.whatsappNumber ?? null,
-          d.whatsappInitialMessage ?? null,
-          d.officialContactInfo ?? null,
-          d.defaultMonthlyFeePen ?? null,
-          d.defaultFeeDueDay ?? null,
-          d.sportsTopsVisibleToStudents ?? null,
-          d.sportsTopsVisibleToTeachers ?? null,
-          d.parentPortalEnabled ?? null,
-          d.parentConsentVersion ?? null,
-          d.parentConsentSummary ?? null,
-          d.feeRemindersEnabled ?? null,
-          d.reminderDaysBeforeDue ?? null,
-          d.overdueRemindersEnabled ?? null,
-          d.announcementPushDefaultEnabled ?? null,
-          d.izipayEnabled ?? null,
-          d.izipayEnvironment ?? null,
-          d.izipayMerchantId ?? null,
-          d.izipayPublicKey ?? null,
-          d.izipayEndpoint ?? null,
-          req.userCtx!.uid,
-        ]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'APP_SETTINGS_UPDATED',
-        entityType: 'APP_SETTINGS',
-        entityId: 'main',
-        newSummary: `Actualización de configuración institucional por ${req.userCtx!.role}`,
-        correlationId: req.correlationId,
+      const settings = await db.transaction(async (tx) => {
+        const { rows } = await tx.query(
+          `UPDATE app_settings SET
+            academy_name = COALESCE($1, academy_name),
+            timezone = COALESCE($2, timezone),
+            primary_phone = COALESCE($3, primary_phone),
+            maintenance_enabled = COALESCE($4, maintenance_enabled),
+            maintenance_message = COALESCE($5, maintenance_message),
+            maintenance_estimated_return = COALESCE($6, maintenance_estimated_return),
+            whatsapp_number = COALESCE($7, whatsapp_number),
+            whatsapp_initial_message = COALESCE($8, whatsapp_initial_message),
+            official_contact_info = COALESCE($9, official_contact_info),
+            default_monthly_fee_pen = COALESCE($10, default_monthly_fee_pen),
+            default_fee_due_day = COALESCE($11, default_fee_due_day),
+            sports_tops_visible_to_students = COALESCE($12, sports_tops_visible_to_students),
+            sports_tops_visible_to_teachers = COALESCE($13, sports_tops_visible_to_teachers),
+            parent_portal_enabled = COALESCE($14, parent_portal_enabled),
+            parent_consent_version = COALESCE($15, parent_consent_version),
+            parent_consent_summary = COALESCE($16, parent_consent_summary),
+            fee_reminders_enabled = COALESCE($17, fee_reminders_enabled),
+            reminder_days_before_due = COALESCE($18, reminder_days_before_due),
+            overdue_reminders_enabled = COALESCE($19, overdue_reminders_enabled),
+            announcement_push_default_enabled = COALESCE($20, announcement_push_default_enabled),
+            izipay_enabled = COALESCE($21, izipay_enabled),
+            izipay_environment = COALESCE($22, izipay_environment),
+            izipay_merchant_id = COALESCE($23, izipay_merchant_id),
+            izipay_public_key = COALESCE($24, izipay_public_key),
+            izipay_endpoint = COALESCE($25, izipay_endpoint),
+            updated_by_uid = $26,
+            updated_at = NOW()
+          WHERE id = 'main'
+          RETURNING *`,
+          [
+            d.academyName ?? null,
+            d.timezone ?? null,
+            d.primaryPhone ?? null,
+            d.maintenanceEnabled ?? null,
+            d.maintenanceMessage ?? null,
+            d.maintenanceEstimatedReturn ?? null,
+            d.whatsappNumber ?? null,
+            d.whatsappInitialMessage ?? null,
+            d.officialContactInfo ?? null,
+            d.defaultMonthlyFeePen ?? null,
+            d.defaultFeeDueDay ?? null,
+            d.sportsTopsVisibleToStudents ?? null,
+            d.sportsTopsVisibleToTeachers ?? null,
+            d.parentPortalEnabled ?? null,
+            d.parentConsentVersion ?? null,
+            d.parentConsentSummary ?? null,
+            d.feeRemindersEnabled ?? null,
+            d.reminderDaysBeforeDue ?? null,
+            d.overdueRemindersEnabled ?? null,
+            d.announcementPushDefaultEnabled ?? null,
+            d.izipayEnabled ?? null,
+            d.izipayEnvironment ?? null,
+            d.izipayMerchantId ?? null,
+            d.izipayPublicKey ?? null,
+            d.izipayEndpoint ?? null,
+            req.userCtx!.uid,
+          ]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'APP_SETTINGS_UPDATED',
+          entityType: 'APP_SETTINGS',
+          entityId: 'main',
+          newSummary: `Actualización de configuración institucional por ${req.userCtx!.role}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
       });
-      res.json({ settings: rows[0] });
+      res.json({ settings });
     } catch (err) {
       next(err);
     }
@@ -313,43 +316,46 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
       if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Grupo inválido.', parsed.error.flatten());
       const d = parsed.data;
       const id = d.id || newId('grp');
-      const { rows } = await db.query(
-        `INSERT INTO training_groups (id, name, discipline_id, category_id, facility_id, teacher_uid, schedule_summary, monthly_fee_pen, max_capacity)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (id) DO UPDATE SET
-           name = EXCLUDED.name,
-           discipline_id = EXCLUDED.discipline_id,
-           category_id = COALESCE(EXCLUDED.category_id, training_groups.category_id),
-           facility_id = COALESCE(EXCLUDED.facility_id, training_groups.facility_id),
-           teacher_uid = COALESCE(EXCLUDED.teacher_uid, training_groups.teacher_uid),
-           schedule_summary = CASE WHEN EXCLUDED.schedule_summary <> '' THEN EXCLUDED.schedule_summary ELSE training_groups.schedule_summary END,
-           monthly_fee_pen = EXCLUDED.monthly_fee_pen,
-           max_capacity = EXCLUDED.max_capacity,
-           updated_at = NOW()
-         RETURNING *`,
-        [
-          id,
-          d.name,
-          d.disciplineId,
-          d.categoryId || null,
-          d.facilityId || null,
-          d.teacherUid || null,
-          d.scheduleSummary || '',
-          d.monthlyFeePen ?? 120,
-          d.maxCapacity ?? 25,
-        ]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'GROUP_CREATED',
-        entityType: 'TRAINING_GROUP',
-        entityId: id,
-        newSummary: `Grupo ${d.name} disciplina=${d.disciplineId}`,
-        correlationId: req.correlationId,
+      const created = await db.transaction(async (tx) => {
+        const { rows } = await tx.query(
+          `INSERT INTO training_groups (id, name, discipline_id, category_id, facility_id, teacher_uid, schedule_summary, monthly_fee_pen, max_capacity)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name,
+             discipline_id = EXCLUDED.discipline_id,
+             category_id = COALESCE(EXCLUDED.category_id, training_groups.category_id),
+             facility_id = COALESCE(EXCLUDED.facility_id, training_groups.facility_id),
+             teacher_uid = COALESCE(EXCLUDED.teacher_uid, training_groups.teacher_uid),
+             schedule_summary = CASE WHEN EXCLUDED.schedule_summary <> '' THEN EXCLUDED.schedule_summary ELSE training_groups.schedule_summary END,
+             monthly_fee_pen = EXCLUDED.monthly_fee_pen,
+             max_capacity = EXCLUDED.max_capacity,
+             updated_at = NOW()
+           RETURNING *`,
+          [
+            id,
+            d.name,
+            d.disciplineId,
+            d.categoryId || null,
+            d.facilityId || null,
+            d.teacherUid || null,
+            d.scheduleSummary || '',
+            d.monthlyFeePen ?? 120,
+            d.maxCapacity ?? 25,
+          ]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'GROUP_CREATED',
+          entityType: 'TRAINING_GROUP',
+          entityId: id,
+          newSummary: `Grupo ${d.name} disciplina=${d.disciplineId}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
       });
-      res.status(201).json({ item: rows[0] });
+      res.status(201).json({ item: created });
     } catch (err) {
       next(err);
     }
@@ -469,41 +475,44 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
       if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Vínculo parental inválido.');
       const d = parsed.data;
       const id = newId('gl');
-      const { rows } = await db.query(
-        `INSERT INTO guardian_links (
-           id, parent_uid, student_uid, relationship, status, can_view_finance, can_view_attendance, can_view_performance, approved_by_uid
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (parent_uid, student_uid) DO UPDATE SET
-           status = EXCLUDED.status,
-           can_view_finance = EXCLUDED.can_view_finance,
-           can_view_attendance = EXCLUDED.can_view_attendance,
-           can_view_performance = EXCLUDED.can_view_performance,
-           approved_by_uid = EXCLUDED.approved_by_uid,
-           updated_at = NOW()
-         RETURNING *`,
-        [
-          id,
-          d.parentUid,
-          d.studentUid,
-          d.relationship || 'PADRE_MADRE',
-          d.status || 'ACTIVE',
-          d.canViewFinance ?? true,
-          d.canViewAttendance ?? true,
-          d.canViewPerformance ?? true,
-          req.userCtx!.uid,
-        ]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'GUARDIAN_LINK_UPSERTED',
-        entityType: 'GUARDIAN_LINK',
-        entityId: rows[0]!.id as string,
-        newSummary: `parent=${d.parentUid} student=${d.studentUid} status=${d.status || 'ACTIVE'}`,
-        correlationId: req.correlationId,
+      const item = await db.transaction(async (tx) => {
+        const { rows } = await tx.query(
+          `INSERT INTO guardian_links (
+             id, parent_uid, student_uid, relationship, status, can_view_finance, can_view_attendance, can_view_performance, approved_by_uid
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (parent_uid, student_uid) DO UPDATE SET
+             status = EXCLUDED.status,
+             can_view_finance = EXCLUDED.can_view_finance,
+             can_view_attendance = EXCLUDED.can_view_attendance,
+             can_view_performance = EXCLUDED.can_view_performance,
+             approved_by_uid = EXCLUDED.approved_by_uid,
+             updated_at = NOW()
+           RETURNING *`,
+          [
+            id,
+            d.parentUid,
+            d.studentUid,
+            d.relationship || 'PADRE_MADRE',
+            d.status || 'ACTIVE',
+            d.canViewFinance ?? true,
+            d.canViewAttendance ?? true,
+            d.canViewPerformance ?? true,
+            req.userCtx!.uid,
+          ]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'GUARDIAN_LINK_UPSERTED',
+          entityType: 'GUARDIAN_LINK',
+          entityId: rows[0]!.id as string,
+          newSummary: `parent=${d.parentUid} student=${d.studentUid} status=${d.status || 'ACTIVE'}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
       });
-      res.status(201).json({ item: rows[0] });
+      res.status(201).json({ item });
     } catch (err) {
       next(err);
     }

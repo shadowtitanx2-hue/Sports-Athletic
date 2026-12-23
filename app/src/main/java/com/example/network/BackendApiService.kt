@@ -198,6 +198,9 @@ interface BackendApiService {
     @POST("api/v1/auth/admin-access-codes")
     suspend fun createAdminAccessCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
 
+    @POST("api/v1/auth/admin-access-codes/verify")
+    suspend fun verifyAdminAccessCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
+
     @GET("api/v1/auth/quotas")
     suspend fun getQuotas(): Response<Map<String, Any?>>
 

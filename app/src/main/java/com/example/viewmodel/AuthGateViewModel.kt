@@ -3,6 +3,7 @@ package com.example.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AdminAccessCodeLookupResult
+import com.example.data.AdminAccessCodeVerifyResult
 import com.example.data.AuthProfileRepository
 import com.example.data.LocalPreferencesStore
 import com.example.model.AccountStatus
@@ -13,7 +14,6 @@ import com.example.security.ActiveSessionGuard
 import com.example.security.ActiveSessionSnapshot
 import com.example.security.AuthSecurityHelpers
 import com.example.security.AuthSessionUiState
-import com.example.security.CryptoAccessGenerator
 import com.example.security.GuestRestrictedReason
 import com.example.security.MAX_SAVED_ACCOUNTS
 import com.example.security.RootNavigationPolicy
@@ -43,8 +43,8 @@ import kotlinx.coroutines.tasks.await
 data class AdminCodeChallenge(
     val email: String,
     val codeId: String,
-    val expectedHash: String,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isVerifying: Boolean = false
 )
 
 class AuthGateViewModel(
@@ -479,15 +479,9 @@ class AuthGateViewModel(
                 }
 
                 val isAdminCandidate = if (existingAccount != null) {
-                    existingAccount.parsedRole.isAdminAccess ||
-                        existingAccount.isSuperAdminAccount ||
-                        email == AuthProfileRepository.SUPER_ADMIN_EMAIL ||
-                        (existingAccount.role.isBlank() && email == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+                    existingAccount.parsedRole.isAdminAccess || existingAccount.isSuperAdminAccount
                 } else {
-                    claimRole == UserRole.ADMIN.name ||
-                        claimRole == UserRole.SUPER_ADMIN.name ||
-                        email == AuthProfileRepository.SUPER_ADMIN_EMAIL ||
-                        email == AuthProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL
+                    claimRole == UserRole.ADMIN.name || claimRole == UserRole.SUPER_ADMIN.name
                 }
 
                 var verifiedCodeId: String? = null
@@ -515,20 +509,43 @@ class AuthGateViewModel(
                         }
                     }
                     if (configuredCode != null && (configuredCode.requireOnLogin || !enteredCode.isNullOrBlank())) {
-                        val matchesEntered = !enteredCode.isNullOrBlank() &&
-                            CryptoAccessGenerator.sha256Hex(enteredCode) == configuredCode.codeHash
-                        if (!matchesEntered) {
+                        val verifyError: String? = if (enteredCode.isNullOrBlank()) {
+                            null
+                        } else {
+                            when (val vr = authRepo.verifyAdminAccessCode(enteredCode, preliminary = (existingAccount == null))) {
+                                is AdminAccessCodeVerifyResult.Verified -> {
+                                    verifiedCodeId = vr.codeId
+                                    null
+                                }
+                                AdminAccessCodeVerifyResult.Invalid ->
+                                    "El código de acceso ingresado no corresponde a $email. Intenta nuevamente."
+                                AdminAccessCodeVerifyResult.NetworkError -> {
+                                    _profileState.value = UiState.Error(
+                                        "No pudimos verificar tu código de acceso administrativo por un problema de conexión. Intenta nuevamente."
+                                    )
+                                    return@launch
+                                }
+                                AdminAccessCodeVerifyResult.PermissionDenied -> {
+                                    _profileState.value = UiState.Error(
+                                        "No fue posible validar el acceso administrativo con los permisos actuales. Cierra sesión e intenta de nuevo o contacta al administrador principal."
+                                    )
+                                    return@launch
+                                }
+                                AdminAccessCodeVerifyResult.UnknownError -> {
+                                    _profileState.value = UiState.Error(
+                                        "No se pudo confirmar la verificación de acceso administrativo en este momento. Intenta nuevamente más tarde."
+                                    )
+                                    return@launch
+                                }
+                            }
+                        }
+                        if (verifiedCodeId == null) {
                             pendingChallengeUser = firebaseUser
                             pendingSignInAccessCode = enteredCode
                             _pendingAdminCodeChallenge.value = AdminCodeChallenge(
                                 email = email,
                                 codeId = configuredCode.id,
-                                expectedHash = configuredCode.codeHash,
-                                errorMessage = if (!enteredCode.isNullOrBlank()) {
-                                    "El código de acceso ingresado no corresponde a $email. Intenta nuevamente."
-                                } else {
-                                    null
-                                }
+                                errorMessage = verifyError
                             )
                             _profileState.value = UiState.Success(
                                 existingAccount ?: UserAccount(
@@ -539,8 +556,6 @@ class AuthGateViewModel(
                                 )
                             )
                             return@launch
-                        } else {
-                            verifiedCodeId = configuredCode.id
                         }
                     }
                 }
@@ -549,15 +564,6 @@ class AuthGateViewModel(
                 var account = result.getOrElse { err ->
                     _profileState.value = UiState.Error(err.localizedMessage ?: "Error cargando perfil.")
                     return@launch
-                }
-
-                if (verifiedCodeId != null) {
-                    authRepo.logAuditEvent(
-                        action = "VERIFY_ADMIN_ACCESS_CODE",
-                        entityType = "adminAccessCodes",
-                        entityId = verifiedCodeId,
-                        summary = "Acceso administrativo validado antes de conceder sesión para ${account.email}"
-                    )
                 }
 
                 if (account.parsedRole == UserRole.GUEST && !enteredCode.isNullOrBlank() && enteredCode.length >= 8) {
@@ -588,6 +594,7 @@ class AuthGateViewModel(
 
     fun submitAdminCodeChallenge(rawCode: String) {
         val challenge = _pendingAdminCodeChallenge.value ?: return
+        if (challenge.isVerifying) return
         val trimmed = rawCode.trim()
         if (trimmed.length < 8) {
             _pendingAdminCodeChallenge.value = challenge.copy(
@@ -595,42 +602,49 @@ class AuthGateViewModel(
             )
             return
         }
-        val matches = CryptoAccessGenerator.sha256Hex(trimmed) == challenge.expectedHash
-        if (matches) {
-            val targetUser = pendingChallengeUser
-            _pendingAdminCodeChallenge.value = null
-            pendingChallengeUser = null
-            pendingSignInAccessCode = null
-            viewModelScope.launch {
-                if (targetUser != null) {
-                    _profileState.value = UiState.Loading
-                    val result = authRepo.ensureAuthenticatedProfile(targetUser, trimmed)
-                    val account = result.getOrElse { err ->
-                        _profileState.value = UiState.Error(err.localizedMessage ?: "Error cargando perfil.")
-                        return@launch
+        _pendingAdminCodeChallenge.value = challenge.copy(errorMessage = null, isVerifying = true)
+        viewModelScope.launch {
+            when (authRepo.verifyAdminAccessCode(trimmed)) {
+                is AdminAccessCodeVerifyResult.Verified -> {
+                    val targetUser = pendingChallengeUser
+                    _pendingAdminCodeChallenge.value = null
+                    pendingChallengeUser = null
+                    pendingSignInAccessCode = null
+                    if (targetUser != null) {
+                        _profileState.value = UiState.Loading
+                        val result = authRepo.ensureAuthenticatedProfile(targetUser, trimmed)
+                        val account = result.getOrElse { err ->
+                            _profileState.value = UiState.Error(err.localizedMessage ?: "Error cargando perfil.")
+                            return@launch
+                        }
+                        _profileState.value = UiState.Success(account)
+                        persistActiveSavedAccount(targetUser, account)
                     }
-                    authRepo.logAuditEvent(
-                        action = "VERIFY_ADMIN_ACCESS_CODE",
-                        entityType = "adminAccessCodes",
-                        entityId = challenge.codeId,
-                        summary = "Acceso administrativo verificado para ${challenge.email}"
-                    )
-                    _profileState.value = UiState.Success(account)
-                    persistActiveSavedAccount(targetUser, account)
                 }
-            }
-        } else {
-            _pendingAdminCodeChallenge.value = challenge.copy(
-                errorMessage = "El código de acceso ingresado es incorrecto."
-            )
-            viewModelScope.launch {
-                authRepo.logAuditEvent(
-                    action = "FAILED_ADMIN_ACCESS_CODE",
-                    entityType = "adminAccessCodes",
-                    entityId = challenge.codeId,
-                    summary = "Intento con código incorrecto para ${challenge.email}",
-                    outcome = "DENIED"
-                )
+                AdminAccessCodeVerifyResult.Invalid -> {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        isVerifying = false,
+                        errorMessage = "El código de acceso ingresado es incorrecto."
+                    )
+                }
+                AdminAccessCodeVerifyResult.NetworkError -> {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        isVerifying = false,
+                        errorMessage = "No pudimos verificar el código por un problema de conexión. Intenta nuevamente."
+                    )
+                }
+                AdminAccessCodeVerifyResult.PermissionDenied -> {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        isVerifying = false,
+                        errorMessage = "No fue posible validar el acceso administrativo con los permisos actuales."
+                    )
+                }
+                AdminAccessCodeVerifyResult.UnknownError -> {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        isVerifying = false,
+                        errorMessage = "No se pudo verificar el código en este momento. Intenta nuevamente más tarde."
+                    )
+                }
             }
         }
     }

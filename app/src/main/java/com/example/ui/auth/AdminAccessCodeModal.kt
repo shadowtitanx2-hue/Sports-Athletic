@@ -125,12 +125,13 @@ fun AdminAccessCodeVerificationModal(
                         }
                     },
                     visualTransformation = if (codeVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    enabled = !challenge.isVerifying,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Password,
                         imeAction = ImeAction.Done
                     ),
-                    keyboardActions = KeyboardActions(onDone = { onSubmitCode(code) }),
+                    keyboardActions = KeyboardActions(onDone = { if (!challenge.isVerifying) onSubmitCode(code) }),
                     modifier = Modifier.fillMaxWidth().testTag("admin_challenge_code_input")
                 )
 
@@ -152,10 +153,11 @@ fun AdminAccessCodeVerificationModal(
 
                 Button(
                     onClick = { onSubmitCode(code) },
+                    enabled = !challenge.isVerifying,
                     colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_challenge_submit_button")
                 ) {
-                    Text("Verificar y Entrar", fontWeight = FontWeight.Bold)
+                    Text(if (challenge.isVerifying) "Verificando..." else "Verificar y Entrar", fontWeight = FontWeight.Bold)
                 }
 
                 OutlinedButton(

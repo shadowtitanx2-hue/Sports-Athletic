@@ -87,6 +87,14 @@ sealed interface AdminAccessCodeLookupResult {
     }
 }
 
+sealed interface AdminAccessCodeVerifyResult {
+    data class Verified(val codeId: String, val role: String) : AdminAccessCodeVerifyResult
+    data object Invalid : AdminAccessCodeVerifyResult
+    data object NetworkError : AdminAccessCodeVerifyResult
+    data object PermissionDenied : AdminAccessCodeVerifyResult
+    data object UnknownError : AdminAccessCodeVerifyResult
+}
+
 class AuthProfileRepository(
     @Suppress("unused") private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
@@ -135,7 +143,7 @@ class AuthProfileRepository(
                 apiProvider().ensureSession()
             }
 
-            if (session.needsActivation && cleanCode.length >= 6) {
+            if (session.needsActivation && cleanCode.length >= 8) {
                 val claimResp = apiProvider().claimInvite(
                     mapOf(
                         "code" to cleanCode,
@@ -241,24 +249,17 @@ class AuthProfileRepository(
         }
 
     suspend fun saveAdminAccessCode(
-        targetEmail: String,
-        rawCode: String,
-        requireOnLogin: Boolean
+        targetEmail: String
     ): Result<AdminAccessCodeConfigResult> {
         val normalizedEmail = targetEmail.trim().lowercase()
         val emailError = AuthSecurityHelpers.validateRequiredEmail(normalizedEmail)
         if (emailError != null) return Result.failure(IllegalArgumentException(emailError))
-        val cleanCode = rawCode.trim()
-        if (cleanCode.length < 8) {
-            return Result.failure(IllegalArgumentException("El código de acceso debe tener al menos 8 caracteres."))
-        }
         return try {
             requireUid()
-            val role = if (normalizedEmail == SUPER_ADMIN_EMAIL) "ADMIN" else "ADMIN"
             val body = FirestoreRepoHelpers.callApi("admin_codes", "audit") {
                 apiProvider().createAdminAccessCode(
                     mapOf(
-                        "role" to role,
+                        "role" to "ADMIN",
                         "targetEmail" to normalizedEmail,
                         "maxUses" to 5,
                         "expiresInDays" to 30
@@ -269,8 +270,8 @@ class AuthProfileRepository(
                 AdminAccessCodeConfigResult(
                     codeId = BackendMappers.str(body, "id"),
                     email = normalizedEmail,
-                    accessCode = BackendMappers.str(body, "code", default = cleanCode),
-                    requireOnLogin = requireOnLogin,
+                    accessCode = BackendMappers.str(body, "code", default = ""),
+                    requireOnLogin = true,
                     lockedBySuperAdmin = true
                 )
             )
@@ -281,13 +282,59 @@ class AuthProfileRepository(
         }
     }
 
+    suspend fun verifyAdminAccessCode(
+        rawCode: String,
+        preliminary: Boolean = false
+    ): AdminAccessCodeVerifyResult {
+        val cleanCode = rawCode.trim()
+        if (cleanCode.length < 8) return AdminAccessCodeVerifyResult.Invalid
+        return try {
+            val payload = if (preliminary) {
+                mapOf<String, Any?>("code" to cleanCode, "preliminary" to true)
+            } else {
+                mapOf<String, Any?>("code" to cleanCode)
+            }
+            val body = FirestoreRepoHelpers.callApi {
+                apiProvider().verifyAdminAccessCode(payload)
+            }
+            val verified = body["verified"] as? Boolean ?: false
+            if (verified) {
+                AdminAccessCodeVerifyResult.Verified(
+                    codeId = BackendMappers.str(body, "codeId"),
+                    role = BackendMappers.str(body, "role")
+                )
+            } else {
+                AdminAccessCodeVerifyResult.Invalid
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: BackendApiException) {
+            when {
+                e.httpStatus == 403 && e.errorCode == "INVALID_ACCESS_CODE" -> AdminAccessCodeVerifyResult.Invalid
+                e.httpStatus == 401 || e.httpStatus == 403 -> AdminAccessCodeVerifyResult.PermissionDenied
+                e.httpStatus in setOf(408, 429, 502, 503, 504) -> AdminAccessCodeVerifyResult.NetworkError
+                else -> AdminAccessCodeVerifyResult.UnknownError
+            }
+        } catch (e: java.io.IOException) {
+            AdminAccessCodeVerifyResult.NetworkError
+        } catch (_: Exception) {
+            AdminAccessCodeVerifyResult.UnknownError
+        }
+    }
+
     suspend fun fetchAdminAccessCodeForCurrentUser(email: String): AdminAccessCodeLookupResult {
         val normalized = email.trim().lowercase()
         if (normalized.isBlank()) return AdminAccessCodeLookupResult.NotConfigured
         return try {
-            val items = FirestoreRepoHelpers.callApi { apiProvider().getAdminAccessCodes() }.items
-                .map(BackendMappers::toAdminAccessCode)
-            val found = items.firstOrNull { it.email.lowercase() == normalized }
+            val rawItems = FirestoreRepoHelpers.callApi { apiProvider().getAdminAccessCodes() }.items
+            val nowMs = System.currentTimeMillis()
+            val found = rawItems.firstOrNull { raw ->
+                val target = BackendMappers.str(raw, "target_email", "email").lowercase()
+                val status = BackendMappers.str(raw, "status", default = "ACTIVE").uppercase()
+                val expiresTs = BackendMappers.ts(raw, "expires_at", "expiresAt")
+                val notExpired = expiresTs == null || expiresTs.toDate().time > nowMs
+                target == normalized && status == "ACTIVE" && notExpired
+            }?.let(BackendMappers::toAdminAccessCode)
             if (found != null) AdminAccessCodeLookupResult.Found(found) else AdminAccessCodeLookupResult.NotConfigured
         } catch (e: CancellationException) {
             throw e
@@ -317,9 +364,6 @@ class AuthProfileRepository(
         }
         if (role == UserRole.GUEST || role == UserRole.SUPER_ADMIN) {
             return Result.failure(IllegalArgumentException("El rol SUPER_ADMIN es exclusivo del Administrador principal. Selecciona un rol permitido."))
-        }
-        if (normalizedEmail == SUPER_ADMIN_EMAIL) {
-            return Result.failure(IllegalArgumentException("La cuenta $SUPER_ADMIN_EMAIL activa directamente su rol SUPER_ADMIN al iniciar sesión con Google verificado."))
         }
         return try {
             requireUid()

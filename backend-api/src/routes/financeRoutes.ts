@@ -113,22 +113,25 @@ export function createFinanceRoutes(
         if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Cuota inválida.', parsed.error.flatten());
         const d = parsed.data;
         const id = newId('fee');
-        const { rows } = await db.query(
-          `INSERT INTO student_fees (id, student_uid, group_id, period_key, concept, amount_pen, due_date, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::date, 'PENDIENTE') RETURNING *`,
-          [id, d.studentUid, d.groupId || null, d.periodKey, d.concept, d.amountPen, d.dueDate]
-        );
-        await recordAuditLog(db, {
-          actorUid: req.userCtx!.uid,
-          actorEmail: req.userCtx!.email,
-          actorRole: req.userCtx!.role,
-          action: 'FEE_CREATED',
-          entityType: 'STUDENT_FEE',
-          entityId: id,
-          newSummary: `student=${d.studentUid} period=${d.periodKey} amount=${d.amountPen}`,
-          correlationId: req.correlationId,
+        const item = await db.transaction(async (tx) => {
+          const { rows } = await tx.query(
+            `INSERT INTO student_fees (id, student_uid, group_id, period_key, concept, amount_pen, due_date, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::date, 'PENDIENTE') RETURNING *`,
+            [id, d.studentUid, d.groupId || null, d.periodKey, d.concept, d.amountPen, d.dueDate]
+          );
+          await recordAuditLog(tx, {
+            actorUid: req.userCtx!.uid,
+            actorEmail: req.userCtx!.email,
+            actorRole: req.userCtx!.role,
+            action: 'FEE_CREATED',
+            entityType: 'STUDENT_FEE',
+            entityId: id,
+            newSummary: `student=${d.studentUid} period=${d.periodKey} amount=${d.amountPen}`,
+            correlationId: req.correlationId,
+          });
+          return rows[0];
         });
-        res.status(201).json({ item: rows[0] });
+        res.status(201).json({ item });
       } catch (err) {
         next(err);
       }
@@ -316,30 +319,32 @@ export function createFinanceRoutes(
         const settingsEnabled = Boolean(sRows[0]?.izipay_enabled);
         if (!config.izipayLiveEnabled || !settingsEnabled) {
           const txId = newId('izp');
-          await db.query(
-            `INSERT INTO izipay_transactions (
-               id, fee_id, student_uid, initiated_by_uid, amount_pen, environment, status, external_order_id
-             ) VALUES ($1, $2, $3, $4, $5, $6, 'BLOCKED_DISABLED', $7)`,
-            [
-              txId,
-              fee.id,
-              fee.student_uid,
-              req.userCtx!.uid,
-              Number(fee.amount_pen),
-              sRows[0]?.izipay_environment || 'TEST',
-              `ORD-BLK-${txId}`,
-            ]
-          );
-          await recordAuditLog(db, {
-            actorUid: req.userCtx!.uid,
-            actorEmail: req.userCtx!.email,
-            actorRole: req.userCtx!.role,
-            action: 'IZIPAY_CHECKOUT_BLOCKED',
-            entityType: 'IZIPAY_TX',
-            entityId: txId,
-            newSummary: 'Bloqueado: IZIPAY_LIVE_ENABLED=false',
-            outcome: 'DENIED',
-            correlationId: req.correlationId,
+          await db.transaction(async (tx) => {
+            await tx.query(
+              `INSERT INTO izipay_transactions (
+                 id, fee_id, student_uid, initiated_by_uid, amount_pen, environment, status, external_order_id
+               ) VALUES ($1, $2, $3, $4, $5, $6, 'BLOCKED_DISABLED', $7)`,
+              [
+                txId,
+                fee.id,
+                fee.student_uid,
+                req.userCtx!.uid,
+                Number(fee.amount_pen),
+                sRows[0]?.izipay_environment || 'TEST',
+                `ORD-BLK-${txId}`,
+              ]
+            );
+            await recordAuditLog(tx, {
+              actorUid: req.userCtx!.uid,
+              actorEmail: req.userCtx!.email,
+              actorRole: req.userCtx!.role,
+              action: 'IZIPAY_CHECKOUT_BLOCKED',
+              entityType: 'IZIPAY_TX',
+              entityId: txId,
+              newSummary: 'Bloqueado: IZIPAY_LIVE_ENABLED=false',
+              outcome: 'DENIED',
+              correlationId: req.correlationId,
+            });
           });
           throw Errors.serviceDisabled(
             'IZIPAY_DISABLED',

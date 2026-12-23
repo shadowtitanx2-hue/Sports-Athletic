@@ -1125,13 +1125,13 @@ class AcademySessionViewModel(
         }
     }
 
-    fun configureAdminAccessCode(targetEmail: String, rawCode: String, requireOnLogin: Boolean) {
+    fun configureAdminAccessCode(targetEmail: String) {
         viewModelScope.launch {
             if (!requireAuthorized(SessionAction.MANAGE_ADMIN_CODES)) return@launch
-            authRepo.saveAdminAccessCode(targetEmail, rawCode, requireOnLogin).fold(
+            authRepo.saveAdminAccessCode(targetEmail).fold(
                 onSuccess = { saved ->
                     _lastConfiguredAdminCode.value = saved
-                    _feedbackBanner.value = "Código de acceso configurado para ${saved.email}."
+                    _feedbackBanner.value = "Código administrativo emitido en servidor para ${saved.email}."
                 },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
             )

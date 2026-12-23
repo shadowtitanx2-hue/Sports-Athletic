@@ -1,5 +1,6 @@
 import { initializeApp, getApps, applicationDefault, App } from 'firebase-admin/app';
 import { getAuth, Auth } from 'firebase-admin/auth';
+import { getAppCheck, AppCheck } from 'firebase-admin/app-check';
 import { getMessaging, Messaging } from 'firebase-admin/messaging';
 
 export interface VerifiedIdentity {
@@ -9,6 +10,27 @@ export interface VerifiedIdentity {
   displayName: string;
   tokenIssuedAtSec: number;
   expiresAtSec: number;
+}
+
+export interface AuthUserRecord {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  disabled: boolean;
+  displayName: string;
+}
+
+export interface VerifiedAppCheck {
+  appId: string;
+  alreadyConsumed?: boolean;
+}
+
+export interface AppCheckVerifier {
+  verifyToken(appCheckToken: string): Promise<VerifiedAppCheck>;
+}
+
+export interface UserLookupService {
+  getUserByUid(uid: string): Promise<AuthUserRecord | null>;
 }
 
 export interface TokenVerifier {
@@ -24,19 +46,20 @@ export interface PushDispatcher {
   }): Promise<{ successCount: number; failureCount: number }>;
 }
 
-export class FirebaseAdminTokenVerifier implements TokenVerifier {
+function resolveFirebaseApp(app?: App): App {
+  if (app) return app;
+  if (getApps().length > 0) return getApps()[0]!;
+  return initializeApp({
+    credential: applicationDefault(),
+    projectId: process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0793346512',
+  });
+}
+
+export class FirebaseAdminTokenVerifier implements TokenVerifier, UserLookupService {
   private readonly auth: Auth;
 
   constructor(app?: App) {
-    const firebaseApp =
-      app ||
-      (getApps().length > 0
-        ? getApps()[0]!
-        : initializeApp({
-            credential: applicationDefault(),
-            projectId: process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0793346512',
-          }));
-    this.auth = getAuth(firebaseApp);
+    this.auth = getAuth(resolveFirebaseApp(app));
   }
 
   async verifyIdToken(idToken: string): Promise<VerifiedIdentity> {
@@ -53,21 +76,54 @@ export class FirebaseAdminTokenVerifier implements TokenVerifier {
       expiresAtSec: Number(decoded.exp || 0),
     };
   }
+
+  async getUserByUid(uid: string): Promise<AuthUserRecord | null> {
+    try {
+      const record = await this.auth.getUser(uid);
+      return {
+        uid: record.uid,
+        email: (record.email || '').trim().toLowerCase(),
+        emailVerified: Boolean(record.emailVerified),
+        disabled: Boolean(record.disabled),
+        displayName: record.displayName || '',
+      };
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : '';
+      if (code === 'auth/user-not-found') {
+        return null;
+      }
+      throw err;
+    }
+  }
+}
+
+export class FirebaseAdminAppCheckVerifier implements AppCheckVerifier {
+  private readonly appCheck: AppCheck;
+
+  constructor(app?: App) {
+    this.appCheck = getAppCheck(resolveFirebaseApp(app));
+  }
+
+  async verifyToken(appCheckToken: string): Promise<VerifiedAppCheck> {
+    const result = await this.appCheck.verifyToken(appCheckToken, { consume: false });
+    if (!result.appId) {
+      throw new Error('APP_CHECK_MISSING_APP_ID');
+    }
+    return {
+      appId: result.appId,
+      alreadyConsumed: result.alreadyConsumed,
+    };
+  }
 }
 
 export class FirebaseAdminPushDispatcher implements PushDispatcher {
   private readonly messaging: Messaging;
 
   constructor(app?: App) {
-    const firebaseApp =
-      app ||
-      (getApps().length > 0
-        ? getApps()[0]!
-        : initializeApp({
-            credential: applicationDefault(),
-            projectId: process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0793346512',
-          }));
-    this.messaging = getMessaging(firebaseApp);
+    this.messaging = getMessaging(resolveFirebaseApp(app));
   }
 
   async sendToTokens(input: {

@@ -18,6 +18,59 @@ export function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
+export function constantTimeEqualHex(a: string, b: string): boolean {
+  const normA = a.trim().toLowerCase();
+  const normB = b.trim().toLowerCase();
+  if (normA.length === 0 || normA.length !== normB.length) return false;
+  if (!/^[0-9a-f]+$/.test(normA) || !/^[0-9a-f]+$/.test(normB)) return false;
+  return crypto.timingSafeEqual(Buffer.from(normA, 'hex'), Buffer.from(normB, 'hex'));
+}
+
+export function generateSecureAccessCode(): string {
+  const partA = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const partB = crypto.randomBytes(4).toString('hex').toUpperCase();
+  return `SAL-${partA}-${partB}`;
+}
+
+export async function enforceAndIncrementQuota(
+  tx: DbClient,
+  role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT'
+): Promise<void> {
+  await tx.query(
+    `INSERT INTO user_creation_quotas (scope) VALUES ('GLOBAL') ON CONFLICT (scope) DO NOTHING`
+  );
+  const { rows } = await tx.query<{
+    admins_created: number;
+    teachers_created: number;
+    students_created: number;
+    parents_created: number;
+  }>('SELECT * FROM user_creation_quotas WHERE scope = $1 FOR UPDATE', ['GLOBAL']);
+  const q = rows[0]!;
+  if (role === 'ADMIN' && q.admins_created >= USER_QUOTA_LIMITS.ADMIN) {
+    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de administradores alcanzado.');
+  }
+  if (role === 'TEACHER' && q.teachers_created >= USER_QUOTA_LIMITS.TEACHER) {
+    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de profesores alcanzado.');
+  }
+  if (role === 'STUDENT' && q.students_created >= USER_QUOTA_LIMITS.STUDENT) {
+    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de alumnos alcanzado.');
+  }
+  if (role === 'PARENT' && q.parents_created >= USER_QUOTA_LIMITS.PARENT) {
+    throw Errors.forbidden('QUOTA_EXCEEDED', 'Límite de padres alcanzado.');
+  }
+  const col =
+    role === 'ADMIN'
+      ? 'admins_created'
+      : role === 'TEACHER'
+      ? 'teachers_created'
+      : role === 'STUDENT'
+      ? 'students_created'
+      : 'parents_created';
+  await tx.query(
+    `UPDATE user_creation_quotas SET ${col} = ${col} + 1, updated_at = NOW() WHERE scope = 'GLOBAL'`
+  );
+}
+
 export function isAdminRole(role: UserRole): boolean {
   return role === 'SUPER_ADMIN' || role === 'ADMIN';
 }

@@ -18,7 +18,7 @@ const trainingPlanSchema = z.object({
   objective: z.string().trim().max(400).optional(),
   microcycle: z.string().trim().max(80).optional(),
   sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  drills: z.array(z.record(z.unknown())).max(30).optional(),
+  drills: z.array(z.record(z.string(), z.unknown())).max(30).optional(),
   status: z.enum(['DRAFT', 'PUBLISHED', 'COMPLETED', 'ARCHIVED']).optional(),
 });
 

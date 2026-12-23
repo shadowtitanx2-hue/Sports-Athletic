@@ -14,19 +14,43 @@ export interface DbClient {
     sql: string,
     params?: unknown[]
   ): Promise<DbQueryResult<T>>;
+  exec?(sql: string): Promise<void>;
   transaction<R>(fn: (tx: DbClient) => Promise<R>): Promise<R>;
   close(): Promise<void>;
   readonly driverName: 'pg' | 'pglite';
+}
+
+export interface PgSslOptions {
+  ssl?: boolean;
+  rejectUnauthorized?: boolean;
+  ca?: string;
+  nodeEnv?: string;
+}
+
+export function buildPgSslConfig(options: PgSslOptions): pg.PoolConfig['ssl'] {
+  if (!options.ssl) return undefined;
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const rejectUnauthorized = options.rejectUnauthorized ?? true;
+  if (nodeEnv === 'production' && !rejectUnauthorized) {
+    throw new Error('PG_SSL_REJECT_UNAUTHORIZED cannot be false in production');
+  }
+  const sslConfig: Exclude<pg.PoolConfig['ssl'], boolean | undefined> = {
+    rejectUnauthorized,
+  };
+  if (options.ca && options.ca.trim().length > 0) {
+    sslConfig.ca = options.ca;
+  }
+  return sslConfig;
 }
 
 class PgPoolAdapter implements DbClient {
   readonly driverName = 'pg' as const;
   private readonly pool: pg.Pool;
 
-  constructor(databaseUrl: string, ssl: boolean) {
+  constructor(databaseUrl: string, sslConfig: pg.PoolConfig['ssl']) {
     this.pool = new pg.Pool({
       connectionString: databaseUrl,
-      ssl: ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: sslConfig,
       max: 20,
       idleTimeoutMillis: 30_000,
     });
@@ -40,10 +64,16 @@ class PgPoolAdapter implements DbClient {
     return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
   }
 
+  async exec(sql: string): Promise<void> {
+    await this.pool.query(sql);
+  }
+
   async transaction<R>(fn: (tx: DbClient) => Promise<R>): Promise<R> {
     const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    let destroyClient = false;
+    let savepointSeq = 0;
+
+    const makeTxClient = (depth: number): DbClient => {
       const txClient: DbClient = {
         driverName: 'pg',
         query: async <T extends QueryResultRow = QueryResultRow>(
@@ -53,18 +83,60 @@ class PgPoolAdapter implements DbClient {
           const res = await client.query<T>(sql, params);
           return { rows: res.rows, rowCount: res.rowCount ?? res.rows.length };
         },
-        transaction: async <Nested>(nestedFn: (nestedTx: DbClient) => Promise<Nested>) =>
-          nestedFn(txClient),
+        exec: async (sql: string) => {
+          await client.query(sql);
+        },
+        transaction: async <Nested>(nestedFn: (nestedTx: DbClient) => Promise<Nested>) => {
+          savepointSeq += 1;
+          const spName = `sp_${depth}_${savepointSeq}`;
+          await client.query(`SAVEPOINT ${spName}`);
+          try {
+            const nestedResult = await nestedFn(makeTxClient(depth + 1));
+            await client.query(`RELEASE SAVEPOINT ${spName}`);
+            return nestedResult;
+          } catch (nestedErr) {
+            try {
+              await client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+              await client.query(`RELEASE SAVEPOINT ${spName}`);
+            } catch (rbErr) {
+              destroyClient = true;
+              console.error('[DB_SAVEPOINT_ROLLBACK_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+            }
+            throw nestedErr;
+          }
+        },
         close: async () => {},
       };
-      const result = await fn(txClient);
-      await client.query('COMMIT');
+      return txClient;
+    };
+
+    try {
+      await client.query('BEGIN');
+      const result = await fn(makeTxClient(0));
+      try {
+        await client.query('COMMIT');
+      } catch (commitErr) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rbErr) {
+          destroyClient = true;
+          console.error('[DB_ROLLBACK_AFTER_COMMIT_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+        }
+        throw commitErr;
+      }
       return result;
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (!destroyClient) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rbErr) {
+          destroyClient = true;
+          console.error('[DB_ROLLBACK_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+        }
+      }
       throw err;
     } finally {
-      client.release();
+      client.release(destroyClient ? true : undefined);
     }
   }
 
@@ -114,11 +186,17 @@ class PGliteAdapter implements DbClient {
     };
   }
 
+  private async rawExec(sql: string): Promise<void> {
+    const db = (await this.instancePromise) as { exec: (q: string) => Promise<unknown> };
+    await db.exec(sql);
+  }
+
   async execScript(sql: string): Promise<void> {
-    await this.withLock(async () => {
-      const db = (await this.instancePromise) as { exec: (q: string) => Promise<unknown> };
-      await db.exec(sql);
-    });
+    await this.withLock(() => this.rawExec(sql));
+  }
+
+  async exec(sql: string): Promise<void> {
+    await this.execScript(sql);
   }
 
   async query<T extends QueryResultRow = QueryResultRow>(
@@ -130,21 +208,58 @@ class PGliteAdapter implements DbClient {
 
   async transaction<R>(fn: (tx: DbClient) => Promise<R>): Promise<R> {
     return this.withLock(async () => {
-      await this.rawQuery('BEGIN');
-      const txClient: DbClient = {
-        driverName: 'pglite',
-        query: <T extends QueryResultRow = QueryResultRow>(sql: string, params: unknown[] = []) =>
-          this.rawQuery<T>(sql, params),
-        transaction: async <Nested>(nestedFn: (nestedTx: DbClient) => Promise<Nested>) =>
-          nestedFn(txClient),
-        close: async () => {},
+      let savepointSeq = 0;
+
+      const makeTxClient = (depth: number): DbClient => {
+        const txClient: DbClient = {
+          driverName: 'pglite',
+          query: <T extends QueryResultRow = QueryResultRow>(sql: string, params: unknown[] = []) =>
+            this.rawQuery<T>(sql, params),
+          // Runs directly while outer mutex is already held (avoids deadlock)
+          exec: (sql: string) => this.rawExec(sql),
+          transaction: async <Nested>(nestedFn: (nestedTx: DbClient) => Promise<Nested>) => {
+            savepointSeq += 1;
+            const spName = `sp_${depth}_${savepointSeq}`;
+            await this.rawQuery(`SAVEPOINT ${spName}`);
+            try {
+              const nestedResult = await nestedFn(makeTxClient(depth + 1));
+              await this.rawQuery(`RELEASE SAVEPOINT ${spName}`);
+              return nestedResult;
+            } catch (nestedErr) {
+              try {
+                await this.rawQuery(`ROLLBACK TO SAVEPOINT ${spName}`);
+                await this.rawQuery(`RELEASE SAVEPOINT ${spName}`);
+              } catch (rbErr) {
+                console.error('[PGLITE_SAVEPOINT_ROLLBACK_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+              }
+              throw nestedErr;
+            }
+          },
+          close: async () => {},
+        };
+        return txClient;
       };
+
+      await this.rawQuery('BEGIN');
       try {
-        const result = await fn(txClient);
-        await this.rawQuery('COMMIT');
+        const result = await fn(makeTxClient(0));
+        try {
+          await this.rawQuery('COMMIT');
+        } catch (commitErr) {
+          try {
+            await this.rawQuery('ROLLBACK');
+          } catch (rbErr) {
+            console.error('[PGLITE_ROLLBACK_AFTER_COMMIT_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+          }
+          throw commitErr;
+        }
         return result;
       } catch (err) {
-        await this.rawQuery('ROLLBACK');
+        try {
+          await this.rawQuery('ROLLBACK');
+        } catch (rbErr) {
+          console.error('[PGLITE_ROLLBACK_ERROR]', rbErr instanceof Error ? rbErr.message : rbErr);
+        }
         throw err;
       }
     });
@@ -159,17 +274,28 @@ class PGliteAdapter implements DbClient {
 export function createDbClient(options: {
   databaseUrl?: string;
   ssl?: boolean;
+  sslRejectUnauthorized?: boolean;
+  sslCa?: string;
+  nodeEnv?: string;
   driver?: 'pg' | 'pglite';
   pgliteDir?: string;
 }): DbClient {
   if (options.driver === 'pglite' || !options.databaseUrl) {
     return new PGliteAdapter(options.pgliteDir);
   }
-  return new PgPoolAdapter(options.databaseUrl, Boolean(options.ssl));
+  const sslConfig = buildPgSslConfig({
+    ssl: options.ssl,
+    rejectUnauthorized: options.sslRejectUnauthorized,
+    ca: options.sslCa,
+    nodeEnv: options.nodeEnv,
+  });
+  return new PgPoolAdapter(options.databaseUrl, sslConfig);
 }
 
 export async function runRawSqlScript(db: DbClient, sql: string): Promise<void> {
-  if (db instanceof PGliteAdapter) {
+  if (typeof db.exec === 'function') {
+    await db.exec(sql);
+  } else if (db instanceof PGliteAdapter) {
     await db.execScript(sql);
   } else {
     await db.query(sql);

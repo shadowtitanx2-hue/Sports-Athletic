@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
 import type { DbClient } from '../db/pool.js';
-import type { TokenVerifier, VerifiedIdentity } from '../auth/firebaseAdmin.js';
+import type { AppCheckMode } from '../config.js';
+import type { AppCheckVerifier, TokenVerifier, VerifiedIdentity } from '../auth/firebaseAdmin.js';
 import type { UserRole, UserStatus } from '../config.js';
 import { ApiError, Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
@@ -22,12 +23,18 @@ declare global {
       correlationId?: string;
       authIdentity?: VerifiedIdentity;
       userCtx?: AuthenticatedUserContext;
+      appCheckAppId?: string;
     }
   }
 }
 
+const CORRELATION_ID_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
+
 export function attachCorrelationId(req: Request, res: Response, next: NextFunction): void {
-  const corr = req.header('x-correlation-id')?.trim().slice(0, 64) || `corr_${crypto.randomBytes(6).toString('hex')}`;
+  const raw = req.header('x-correlation-id')?.trim() || '';
+  const corr = CORRELATION_ID_REGEX.test(raw)
+    ? raw
+    : `corr_${crypto.randomBytes(8).toString('hex')}`;
   req.correlationId = corr;
   res.setHeader('X-Correlation-Id', corr);
   next();
@@ -39,8 +46,11 @@ export function extractBearerToken(req: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
-export function createAuthenticateTokenOnly(verifier: TokenVerifier) {
-  return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
+export function createAuthenticateTokenOnly(
+  verifier: TokenVerifier,
+  afterVerifiedHandlers: Array<(req: Request, res: Response, next: NextFunction) => void | Promise<void>> = []
+) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const token = extractBearerToken(req);
       if (!token) {
@@ -63,6 +73,18 @@ export function createAuthenticateTokenOnly(verifier: TokenVerifier) {
         throw Errors.unauthorized('TOKEN_INVALID', 'Token sin identificador de usuario.');
       }
       req.authIdentity = identity;
+
+      for (const handler of afterVerifiedHandlers) {
+        await new Promise<void>((resolve, reject) => {
+          Promise.resolve(
+            handler(req, res, (err?: unknown) => {
+              if (err) reject(err);
+              else resolve();
+            })
+          ).catch(reject);
+        });
+      }
+
       next();
     } catch (err) {
       next(err);
@@ -70,8 +92,12 @@ export function createAuthenticateTokenOnly(verifier: TokenVerifier) {
   };
 }
 
-export function createRequireActiveUser(db: DbClient, verifier: TokenVerifier) {
-  const verifyTokenOnly = createAuthenticateTokenOnly(verifier);
+export function createRequireActiveUser(
+  db: DbClient,
+  verifier: TokenVerifier,
+  afterVerifiedHandlers: Array<(req: Request, res: Response, next: NextFunction) => void | Promise<void>> = []
+) {
+  const verifyTokenOnly = createAuthenticateTokenOnly(verifier, afterVerifiedHandlers);
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     await verifyTokenOnly(req, res, async (tokenErr?: unknown) => {
       if (tokenErr) return next(tokenErr);
@@ -96,18 +122,25 @@ export function createRequireActiveUser(db: DbClient, verifier: TokenVerifier) {
           throw Errors.forbidden('PROFILE_NOT_FOUND', 'Tu perfil institucional aún no está activado.');
         }
         if (user.status !== 'ACTIVE') {
-          await recordAuditLog(db, {
-            actorUid: identity.uid,
-            actorEmail: identity.email,
-            actorRole: user.role,
-            action: 'AUTH_BLOCKED_INACTIVE_USER',
-            entityType: 'USER',
-            entityId: identity.uid,
-            newSummary: `Intento de acceso con estado ${user.status}`,
-            outcome: 'DENIED',
-            ipAddress: req.ip,
-            correlationId: req.correlationId,
-          }).catch(() => undefined);
+          try {
+            await recordAuditLog(db, {
+              actorUid: identity.uid,
+              actorEmail: identity.email,
+              actorRole: user.role,
+              action: 'AUTH_BLOCKED_INACTIVE_USER',
+              entityType: 'USER',
+              entityId: identity.uid,
+              newSummary: `Intento de acceso con estado ${user.status}`,
+              outcome: 'DENIED',
+              ipAddress: req.ip,
+              correlationId: req.correlationId,
+            });
+          } catch (auditErr) {
+            console.error(
+              `[AUDIT_ERROR] corr=${req.correlationId || ''} action=AUTH_BLOCKED_INACTIVE_USER:`,
+              auditErr instanceof Error ? auditErr.message : auditErr
+            );
+          }
           throw Errors.forbidden('ACCOUNT_SUSPENDED', `Tu cuenta está en estado ${user.status}.`);
         }
 
@@ -146,21 +179,199 @@ export function requireRoles(...allowedRoles: UserRole[]) {
   };
 }
 
-export function createRateLimiter(windowMs: number, maxRequests: number) {
-  const buckets = new Map<string, { count: number; resetAt: number }>();
-  return (req: Request, _res: Response, next: NextFunction): void => {
-    const now = Date.now();
-    const key = req.userCtx?.uid || req.ip || 'anon';
-    const entry = buckets.get(key);
-    if (!entry || entry.resetAt <= now) {
-      buckets.set(key, { count: 1, resetAt: now + windowMs });
+const APP_CHECK_UNAVAILABLE_CODES = new Set([
+  'app-check/internal-error',
+  'app-check/unavailable',
+  'app-check/network-error',
+  'app-check/timeout',
+  'app-check/fetch-error',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'AbortError',
+]);
+
+function isAppCheckUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code : '';
+  const name = typeof record.name === 'string' ? record.name : '';
+  if (APP_CHECK_UNAVAILABLE_CODES.has(code) || APP_CHECK_UNAVAILABLE_CODES.has(name)) {
+    return true;
+  }
+  const msg = typeof record.message === 'string' ? record.message.toLowerCase() : '';
+  return (
+    msg.includes('network outage') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('service unavailable') ||
+    msg.includes('internal-error')
+  );
+}
+
+export function createAppCheckMiddleware(mode: AppCheckMode, verifier?: AppCheckVerifier) {
+  return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
+    if (mode === 'off') {
       return next();
     }
-    entry.count += 1;
-    if (entry.count > maxRequests) {
-      return next(Errors.tooManyRequests());
+    const token = req.header('x-firebase-appcheck')?.trim() || '';
+    if (!token) {
+      if (mode === 'enforce') {
+        return next(
+          Errors.unauthorized('APP_CHECK_REQUIRED', 'Token de verificación Firebase App Check requerido.')
+        );
+      }
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn(`[APP_CHECK_MONITOR] corr=${req.correlationId || ''} missing X-Firebase-AppCheck on ${req.path}`);
+      }
+      return next();
     }
-    next();
+    if (!verifier) {
+      if (mode === 'enforce') {
+        return next(
+          new ApiError(503, 'APP_CHECK_UNAVAILABLE', 'Verificación de Firebase App Check no disponible.')
+        );
+      }
+      return next();
+    }
+    try {
+      const verified = await verifier.verifyToken(token);
+      if (!verified.appId) {
+        throw new Error('APP_CHECK_MISSING_APP_ID');
+      }
+      req.appCheckAppId = verified.appId;
+      return next();
+    } catch (err) {
+      if (mode === 'enforce') {
+        if (isAppCheckUnavailableError(err)) {
+          return next(
+            new ApiError(
+              503,
+              'APP_CHECK_UNAVAILABLE',
+              'Servicio de verificación Firebase App Check temporalmente no disponible.'
+            )
+          );
+        }
+        return next(
+          Errors.unauthorized('APP_CHECK_INVALID', 'Token de Firebase App Check inválido o expirado.')
+        );
+      }
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn(
+          `[APP_CHECK_MONITOR] corr=${req.correlationId || ''} invalid token on ${req.path}:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      return next();
+    }
+  };
+}
+
+export interface RateLimitHitResult {
+  count: number;
+  resetAt: number;
+}
+
+export interface RateLimitStore {
+  increment(key: string, windowMs: number, nowMs?: number): Promise<RateLimitHitResult> | RateLimitHitResult;
+  close?(): Promise<void>;
+}
+
+export class InMemoryRateLimitStore implements RateLimitStore {
+  private readonly buckets = new Map<string, RateLimitHitResult>();
+  private readonly maxEntries: number;
+  private opsSinceSweep = 0;
+
+  constructor(maxEntries = 10_000) {
+    this.maxEntries = Math.max(100, maxEntries);
+  }
+
+  private sweepExpired(now: number): void {
+    for (const [key, entry] of this.buckets) {
+      if (entry.resetAt <= now) {
+        this.buckets.delete(key);
+      }
+    }
+  }
+
+  increment(key: string, windowMs: number, nowMs = Date.now()): RateLimitHitResult {
+    this.opsSinceSweep += 1;
+    if (this.opsSinceSweep >= 500) {
+      this.opsSinceSweep = 0;
+      this.sweepExpired(nowMs);
+    }
+
+    const existing = this.buckets.get(key);
+    if (!existing || existing.resetAt <= nowMs) {
+      if (!existing && this.buckets.size >= this.maxEntries) {
+        this.sweepExpired(nowMs);
+        while (this.buckets.size >= this.maxEntries) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.buckets.delete(oldestKey);
+        }
+      }
+      const fresh: RateLimitHitResult = { count: 1, resetAt: nowMs + windowMs };
+      this.buckets.set(key, fresh);
+      return fresh;
+    }
+
+    existing.count += 1;
+    return existing;
+  }
+}
+
+export function createRateLimiter(
+  windowMs: number,
+  maxRequests: number,
+  options?: {
+    store?: RateLimitStore;
+    keyPrefix?: string;
+    keyMode?: 'ip' | 'identity' | 'ip_or_identity';
+  }
+) {
+  const store = options?.store ?? new InMemoryRateLimitStore();
+  const prefix = options?.keyPrefix ? `${options.keyPrefix}:` : '';
+  const keyMode = options?.keyMode ?? 'ip_or_identity';
+
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const verifiedUid = req.userCtx?.uid ?? req.authIdentity?.uid;
+      let rawKey: string;
+      if (keyMode === 'identity') {
+        if (!verifiedUid) {
+          return next();
+        }
+        rawKey = `u:${verifiedUid}`;
+      } else if (keyMode === 'ip') {
+        rawKey = `ip:${req.ip || req.socket.remoteAddress || 'anon'}`;
+      } else {
+        rawKey = verifiedUid ? `u:${verifiedUid}` : `ip:${req.ip || req.socket.remoteAddress || 'anon'}`;
+      }
+
+      const now = Date.now();
+      const hit = await store.increment(`${prefix}${rawKey}`, windowMs, now);
+      const remaining = Math.max(0, maxRequests - hit.count);
+      const resetSec = Math.max(1, Math.ceil((hit.resetAt - now) / 1000));
+
+      res.setHeader('X-RateLimit-Limit', String(maxRequests));
+      res.setHeader('X-RateLimit-Remaining', String(remaining));
+      res.setHeader('X-RateLimit-Reset', String(Math.ceil(hit.resetAt / 1000)));
+
+      if (hit.count > maxRequests) {
+        res.setHeader('Retry-After', String(resetSec));
+        return next(Errors.tooManyRequests());
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
   };
 }
 
@@ -198,6 +409,16 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     return;
   }
   const safeMsg = err instanceof Error ? err.message : 'Error interno del servidor.';
+  if (safeMsg === 'CORS_ORIGIN_NOT_ALLOWED') {
+    res.status(403).json({
+      error: {
+        code: 'CORS_ORIGIN_NOT_ALLOWED',
+        message: 'Origen no autorizado por la política CORS.',
+        correlationId: req.correlationId || '',
+      },
+    });
+    return;
+  }
   if (process.env.NODE_ENV !== 'test') {
     console.error(`[API_ERROR] corr=${req.correlationId || ''}:`, safeMsg);
   }

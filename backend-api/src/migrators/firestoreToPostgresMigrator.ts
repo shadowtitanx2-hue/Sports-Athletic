@@ -490,7 +490,7 @@ export async function migrateFirestoreExportToPostgres(
         `INSERT INTO enrollment_requests (id, applicant_name, applicant_email, applicant_phone, notes, status)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status`,
-        [id, name, asStr(doc.contactEmail ?? doc.applicantEmail), asStr(doc.contactPhone ?? doc.applicantPhone, '999999999'), asStr(doc.message ?? doc.notes), status]
+        [id, name, asStr(doc.contactEmail ?? doc.applicantEmail), asStr(doc.contactPhone ?? doc.applicantPhone), asStr(doc.message ?? doc.notes), status]
       );
       bump('enrollmentRequests');
     }

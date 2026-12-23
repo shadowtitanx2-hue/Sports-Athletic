@@ -1,11 +1,54 @@
-import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import type { DbClient } from '../db/pool.js';
 import { Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
-import { assertTeacherOwnsGroup, isAdminRole, newId, sha256Hex } from '../auth/ownership.js';
+import {
+  assertTeacherOwnsGroup,
+  enforceAndIncrementQuota,
+  generateSecureAccessCode,
+  isAdminRole,
+  newId,
+  sha256Hex,
+} from '../auth/ownership.js';
 import { requireRoles } from '../middleware/authMiddleware.js';
+
+const validateInviteSchema = z.object({
+  code: z.string().trim().min(8).max(64),
+}).strict();
+
+const claimInviteSchema = z.object({
+  code: z.string().trim().min(8).max(64),
+  displayName: z.string().trim().min(2).max(120).optional(),
+  phone: z.string().trim().max(40).optional(),
+}).strict();
+
+interface InviteValidationRow {
+  id: string;
+  role: string;
+  invited_email: string;
+  status: string;
+  expires_at: string;
+}
+
+function validatePendingInviteForIdentity(
+  inv: InviteValidationRow | undefined,
+  identityEmail: string
+): asserts inv is InviteValidationRow & { role: 'TEACHER' | 'STUDENT' | 'PARENT' } {
+  if (!inv || inv.status !== 'PENDING' || new Date(inv.expires_at).getTime() <= Date.now()) {
+    throw Errors.forbidden('INVALID_INVITE_CODE', 'El código de invitación es inválido, usado o expirado.');
+  }
+  if (inv.role === 'ADMIN' || inv.role === 'SUPER_ADMIN') {
+    throw Errors.forbidden('ADMIN_INVITE_LOCKED', 'Las cuentas administrativas requieren flujo de código administrativo.');
+  }
+  const invitedEmail = (inv.invited_email || '').trim().toLowerCase();
+  if (!invitedEmail) {
+    throw Errors.forbidden('INVITE_EMAIL_REQUIRED', 'La invitación no tiene un correo autorizado válido.');
+  }
+  if (invitedEmail !== identityEmail.trim().toLowerCase()) {
+    throw Errors.forbidden('INVITE_EMAIL_MISMATCH', 'El código corresponde a otro correo electrónico.');
+  }
+}
 
 export function createExtendedRoutes(
   db: DbClient,
@@ -44,22 +87,24 @@ export function createExtendedRoutes(
         throw Errors.forbidden('ADMIN_REQUIRES_SUPER_ADMIN', 'Solo SUPER_ADMIN puede invitar administradores.');
       }
       const id = newId('inv');
-      const rawCode = `SAL-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const rawCode = generateSecureAccessCode();
       const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
-      await db.query(
-        `INSERT INTO invites (id, token_hash, code_preview, role, invited_email, invited_name, group_id, discipline_id, category_id, expires_at, created_by_uid)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [id, sha256Hex(rawCode), rawCode.slice(0, 8), d.role, d.email.toLowerCase(), d.invitedName, d.groupId || '', d.disciplineId || '', d.categoryId || '', expiresAt, req.userCtx!.uid]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'INVITE_CREATED',
-        entityType: 'INVITE',
-        entityId: id,
-        newSummary: `role=${d.role} email=${d.email.toLowerCase()}`,
-        correlationId: req.correlationId,
+      await db.transaction(async (tx) => {
+        await tx.query(
+          `INSERT INTO invites (id, token_hash, code_preview, role, invited_email, invited_name, group_id, discipline_id, category_id, expires_at, created_by_uid)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [id, sha256Hex(rawCode), rawCode.slice(0, 8), d.role, d.email.toLowerCase(), d.invitedName, d.groupId || '', d.disciplineId || '', d.categoryId || '', expiresAt, req.userCtx!.uid]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'INVITE_CREATED',
+          entityType: 'INVITE',
+          entityId: id,
+          newSummary: `role=${d.role} email=${d.email.toLowerCase()}`,
+          correlationId: req.correlationId,
+        });
       });
       res.status(201).json({ id, oneTimeAccessCode: rawCode, email: d.email.toLowerCase(), role: d.role, expiresAt });
     } catch (err) {
@@ -70,12 +115,41 @@ export function createExtendedRoutes(
   router.post('/auth/invites/:id/revoke', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER'), async (req, res, next) => {
     try {
       const id = String(req.params.id);
-      const { rows } = await db.query<{ created_by_uid: string }>('SELECT created_by_uid FROM invites WHERE id = $1', [id]);
-      if (!rows[0]) throw Errors.notFound('Invitación no encontrada.');
-      if (!isAdminRole(req.userCtx!.role) && rows[0].created_by_uid !== req.userCtx!.uid) {
-        throw Errors.forbidden();
-      }
-      await db.query("UPDATE invites SET status = 'REVOKED' WHERE id = $1", [id]);
+      await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{
+          id: string;
+          invited_email: string;
+          role: string;
+          status: string;
+          created_by_uid: string;
+        }>('SELECT id, invited_email, role, status, created_by_uid FROM invites WHERE id = $1 FOR UPDATE', [id]);
+        const inv = rows[0];
+        if (!inv) throw Errors.notFound('Invitación no encontrada.');
+        if (!isAdminRole(req.userCtx!.role) && inv.created_by_uid !== req.userCtx!.uid) {
+          throw Errors.forbidden();
+        }
+        if (inv.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede revocar invitaciones ADMIN.');
+        }
+        if (inv.status !== 'PENDING') {
+          throw Errors.conflict('INVITE_NOT_PENDING', `No se puede revocar una invitación en estado ${inv.status}.`);
+        }
+        const upd = await tx.query("UPDATE invites SET status = 'REVOKED' WHERE id = $1 AND status = 'PENDING'", [id]);
+        if ((upd.rowCount ?? 0) !== 1) {
+          throw Errors.conflict('INVITE_NOT_PENDING', 'La invitación cambió de estado concurrentemente.');
+        }
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'INVITE_REVOKED',
+          entityType: 'INVITE',
+          entityId: id,
+          previousSummary: `status=${inv.status}`,
+          newSummary: `status=REVOKED email=${inv.invited_email}`,
+          correlationId: req.correlationId,
+        });
+      });
       res.json({ revoked: true });
     } catch (err) {
       next(err);
@@ -87,7 +161,7 @@ export function createExtendedRoutes(
       const ctx = req.userCtx!;
       const { rows } = isAdminRole(ctx.role)
         ? await db.query('SELECT id, code_prefix, role, target_email, target_name, status, expires_at, created_at FROM admin_access_codes ORDER BY created_at DESC LIMIT 100')
-        : await db.query('SELECT id, code_prefix, role, target_email, target_name, status, expires_at, created_at FROM admin_access_codes WHERE target_email = $1', [ctx.email]);
+        : await db.query('SELECT id, code_prefix, role, target_email, target_name, status, expires_at, created_at FROM admin_access_codes WHERE LOWER(target_email) = LOWER($1)', [ctx.email]);
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -459,11 +533,11 @@ export function createExtendedRoutes(
       if (!identity.emailVerified) {
         throw Errors.forbidden('EMAIL_UNVERIFIED', 'Verifica tu correo electrónico para validar la invitación.');
       }
-      const code = String(req.body?.code || '').trim();
-      if (code.length < 6) {
-        throw Errors.badRequest('VALIDATION_ERROR', 'Código de invitación inválido.');
+      const parsed = validateInviteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'Código de invitación inválido.', parsed.error.flatten());
       }
-      const codeHash = sha256Hex(code);
+      const codeHash = sha256Hex(parsed.data.code);
       const { rows } = await db.query<{
         id: string;
         role: string;
@@ -476,15 +550,7 @@ export function createExtendedRoutes(
         expires_at: string;
       }>('SELECT id, role, invited_email, invited_name, group_id, discipline_id, category_id, status, expires_at FROM invites WHERE token_hash = $1', [codeHash]);
       const inv = rows[0];
-      if (!inv || inv.status !== 'PENDING' || new Date(inv.expires_at).getTime() <= Date.now()) {
-        throw Errors.forbidden('INVALID_INVITE_CODE', 'El código de invitación es inválido, usado o expirado.');
-      }
-      if (inv.role === 'ADMIN') {
-        throw Errors.forbidden('ADMIN_INVITE_LOCKED', 'Las cuentas administrativas requieren flujo de código administrativo.');
-      }
-      if (inv.invited_email.toLowerCase() !== identity.email.toLowerCase()) {
-        throw Errors.forbidden('INVITE_EMAIL_MISMATCH', 'El código corresponde a otro correo electrónico.');
-      }
+      validatePendingInviteForIdentity(inv, identity.email);
       res.json({ item: inv });
     } catch (err) {
       next(err);
@@ -494,41 +560,44 @@ export function createExtendedRoutes(
   router.post('/auth/invites/:id/regenerate', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER'), async (req, res, next) => {
     try {
       const id = String(req.params.id);
-      const { rows } = await db.query<{
-        id: string;
-        invited_email: string;
-        role: string;
-        status: string;
-        created_by_uid: string;
-      }>('SELECT id, invited_email, role, status, created_by_uid FROM invites WHERE id = $1', [id]);
-      const inv = rows[0];
-      if (!inv) throw Errors.notFound('Invitación no encontrada.');
-      if (!isAdminRole(req.userCtx!.role) && inv.created_by_uid !== req.userCtx!.uid) {
-        throw Errors.forbidden();
-      }
-      if (inv.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede regenerar códigos ADMIN.');
-      }
-      if (inv.status !== 'PENDING') {
-        throw Errors.conflict('INVITE_NOT_PENDING', 'Solo se pueden regenerar invitaciones pendientes.');
-      }
-      const rawCode = `SAL-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
-      await db.query(
-        'UPDATE invites SET token_hash = $1, code_preview = $2, expires_at = $3 WHERE id = $4',
-        [sha256Hex(rawCode), rawCode.slice(0, 8), expiresAt, id]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'INVITE_REGENERATED',
-        entityType: 'INVITE',
-        entityId: id,
-        newSummary: `Código regenerado para ${inv.invited_email}`,
-        correlationId: req.correlationId,
+      const responsePayload = await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{
+          id: string;
+          invited_email: string;
+          role: string;
+          status: string;
+          created_by_uid: string;
+        }>('SELECT id, invited_email, role, status, created_by_uid FROM invites WHERE id = $1 FOR UPDATE', [id]);
+        const inv = rows[0];
+        if (!inv) throw Errors.notFound('Invitación no encontrada.');
+        if (!isAdminRole(req.userCtx!.role) && inv.created_by_uid !== req.userCtx!.uid) {
+          throw Errors.forbidden();
+        }
+        if (inv.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede regenerar códigos ADMIN.');
+        }
+        if (inv.status !== 'PENDING') {
+          throw Errors.conflict('INVITE_NOT_PENDING', 'Solo se pueden regenerar invitaciones pendientes.');
+        }
+        const rawCode = generateSecureAccessCode();
+        const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+        await tx.query(
+          "UPDATE invites SET token_hash = $1, code_preview = $2, expires_at = $3 WHERE id = $4 AND status = 'PENDING'",
+          [sha256Hex(rawCode), rawCode.slice(0, 8), expiresAt, id]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'INVITE_REGENERATED',
+          entityType: 'INVITE',
+          entityId: id,
+          newSummary: `Código regenerado para ${inv.invited_email}`,
+          correlationId: req.correlationId,
+        });
+        return { id, oneTimeAccessCode: rawCode, email: inv.invited_email, role: inv.role, expiresAt };
       });
-      res.json({ id, oneTimeAccessCode: rawCode, email: inv.invited_email, role: inv.role, expiresAt });
+      res.json(responsePayload);
     } catch (err) {
       next(err);
     }
@@ -540,17 +609,16 @@ export function createExtendedRoutes(
       if (!identity.emailVerified) {
         throw Errors.forbidden('EMAIL_UNVERIFIED', 'Verifica tu correo electrónico antes de activar tu invitación.');
       }
-      const code = String(req.body?.code || '').trim();
-      const displayNameInput = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
-      const phoneInput = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
-      if (code.length < 6) {
-        throw Errors.badRequest('VALIDATION_ERROR', 'Código de activación inválido.');
+      const parsed = claimInviteSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'Código de activación inválido.', parsed.error.flatten());
       }
+      const { code, displayName: displayNameInput = '', phone: phoneInput = '' } = parsed.data;
       const codeHash = sha256Hex(code);
       const result = await db.transaction(async (tx) => {
         const { rows: invRows } = await tx.query<{
           id: string;
-          role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT';
+          role: string;
           invited_email: string;
           invited_name: string;
           group_id: string;
@@ -560,24 +628,26 @@ export function createExtendedRoutes(
           expires_at: string;
         }>('SELECT * FROM invites WHERE token_hash = $1 FOR UPDATE', [codeHash]);
         const inv = invRows[0];
-        if (!inv || inv.status !== 'PENDING' || new Date(inv.expires_at).getTime() <= Date.now()) {
-          throw Errors.forbidden('INVALID_INVITE_CODE', 'El código de invitación es inválido o ha expirado.');
+        validatePendingInviteForIdentity(inv, identity.email);
+
+        // Prevent invite claiming from overwriting an existing, suspended, or privileged account
+        const { rows: existingUsers } = await tx.query<{ uid: string; status: string }>(
+          'SELECT uid, status FROM users WHERE uid = $1 FOR UPDATE',
+          [identity.uid]
+        );
+        if (existingUsers[0]) {
+          throw Errors.conflict(
+            'USER_ALREADY_EXISTS',
+            'Tu cuenta ya existe en el sistema y no puede ser sobrescrita mediante una invitación.'
+          );
         }
-        if (inv.invited_email && inv.invited_email.toLowerCase() !== identity.email.toLowerCase()) {
-          throw Errors.forbidden('INVITE_EMAIL_MISMATCH', 'El código corresponde a otro correo.');
-        }
+
+        await enforceAndIncrementQuota(tx, inv.role);
+
         const resolvedName = displayNameInput || inv.invited_name || identity.email.split('@')[0] || 'Usuario';
         await tx.query(
           `INSERT INTO users (uid, email, display_name, phone, role, status, email_verified, created_by_uid, created_via, last_login_at)
-           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', TRUE, $6, 'INVITE', NOW())
-           ON CONFLICT (uid) DO UPDATE SET
-             display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), users.display_name),
-             phone = COALESCE(NULLIF(EXCLUDED.phone, ''), users.phone),
-             role = EXCLUDED.role,
-             status = 'ACTIVE',
-             email_verified = TRUE,
-             last_login_at = NOW(),
-             updated_at = NOW()`,
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', TRUE, $6, 'INVITE', NOW())`,
           [identity.uid, identity.email.toLowerCase(), resolvedName, phoneInput, inv.role, inv.id]
         );
         if (inv.role === 'STUDENT') {
@@ -593,10 +663,14 @@ export function createExtendedRoutes(
             [identity.uid, resolvedName, phoneInput, JSON.stringify(inv.discipline_id ? [inv.discipline_id] : [])]
           );
         }
-        await tx.query(
-          `UPDATE invites SET status = 'ACCEPTED', accepted_by_uid = $1, accepted_at = NOW() WHERE id = $2`,
+        const updInv = await tx.query(
+          `UPDATE invites SET status = 'ACCEPTED', accepted_by_uid = $1, accepted_at = NOW()
+           WHERE id = $2 AND status = 'PENDING'`,
           [identity.uid, inv.id]
         );
+        if (updInv.rowCount !== 1) {
+          throw Errors.conflict('INVITE_ALREADY_CLAIMED', 'La invitación ya fue utilizada.');
+        }
         const { rows: uRows } = await tx.query('SELECT * FROM users WHERE uid = $1', [identity.uid]);
         await recordAuditLog(tx, {
           actorUid: identity.uid,
@@ -628,54 +702,62 @@ export function createExtendedRoutes(
         categoryId: z.string().trim().max(80).optional(),
         specialty: z.string().trim().max(160).optional(),
       });
-      const d = schema.parse(req.body);
-      const { rows } = await db.query<{ role: string }>('SELECT role FROM users WHERE uid = $1', [targetUid]);
-      const target = rows[0];
-      if (!target) throw Errors.notFound('Usuario no encontrado.');
-      if (target.role === 'SUPER_ADMIN' && (req.userCtx!.role !== 'SUPER_ADMIN' || Boolean(d.role))) {
-        throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No está permitido degradar o modificar al SUPER_ADMIN.');
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'Datos de usuario inválidos.', parsed.error.flatten());
       }
-      if (d.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede asignar el rol ADMIN.');
-      }
-      const nextRole = target.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : (d.role || target.role);
-      const { rows: updated } = await db.query(
-        `UPDATE users SET display_name = $1, phone = COALESCE($2, phone), role = $3, updated_at = NOW()
-         WHERE uid = $4 RETURNING *`,
-        [d.displayName, d.phone ?? '', nextRole, targetUid]
-      );
-      if (nextRole === 'STUDENT') {
-        await db.query(
-          `INSERT INTO student_profiles (uid, full_name, phone, discipline_id, category_id, group_id)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT (uid) DO UPDATE SET
-             full_name = EXCLUDED.full_name, phone = EXCLUDED.phone,
-             discipline_id = COALESCE(EXCLUDED.discipline_id, student_profiles.discipline_id),
-             category_id = COALESCE(EXCLUDED.category_id, student_profiles.category_id),
-             group_id = COALESCE(EXCLUDED.group_id, student_profiles.group_id),
-             updated_at = NOW()`,
-          [targetUid, d.displayName, d.phone || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
+      const d = parsed.data;
+      const updatedUser = await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ role: string }>('SELECT role FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
+        const target = rows[0];
+        if (!target) throw Errors.notFound('Usuario no encontrado.');
+        if (target.role === 'SUPER_ADMIN' && (req.userCtx!.role !== 'SUPER_ADMIN' || Boolean(d.role))) {
+          throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No está permitido degradar o modificar al SUPER_ADMIN.');
+        }
+        if (d.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede asignar el rol ADMIN.');
+        }
+        const nextRole = target.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : (d.role || target.role);
+        const { rows: updated } = await tx.query(
+          `UPDATE users SET display_name = $1, phone = COALESCE($2, phone), role = $3, updated_at = NOW()
+           WHERE uid = $4 RETURNING *`,
+          [d.displayName, d.phone ?? '', nextRole, targetUid]
         );
-      } else if (nextRole === 'TEACHER') {
-        await db.query(
-          `INSERT INTO teacher_profiles (uid, full_name, phone, specialty, discipline_ids)
-           VALUES ($1, $2, $3, $4, $5::jsonb)
-           ON CONFLICT (uid) DO UPDATE SET
-             full_name = EXCLUDED.full_name, phone = EXCLUDED.phone, specialty = EXCLUDED.specialty, updated_at = NOW()`,
-          [targetUid, d.displayName, d.phone || '', d.specialty || '', JSON.stringify(d.disciplineId ? [d.disciplineId] : [])]
-        );
-      }
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'UPDATE_USER_ACCOUNT',
-        entityType: 'USER',
-        entityId: targetUid,
-        newSummary: `Actualizado ${d.displayName} (${nextRole})`,
-        correlationId: req.correlationId,
+        if (nextRole === 'STUDENT') {
+          await tx.query(
+            `INSERT INTO student_profiles (uid, full_name, phone, discipline_id, category_id, group_id)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (uid) DO UPDATE SET
+               full_name = EXCLUDED.full_name, phone = EXCLUDED.phone,
+               discipline_id = COALESCE(EXCLUDED.discipline_id, student_profiles.discipline_id),
+               category_id = COALESCE(EXCLUDED.category_id, student_profiles.category_id),
+               group_id = COALESCE(EXCLUDED.group_id, student_profiles.group_id),
+               updated_at = NOW()`,
+            [targetUid, d.displayName, d.phone || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
+          );
+        } else if (nextRole === 'TEACHER') {
+          await tx.query(
+            `INSERT INTO teacher_profiles (uid, full_name, phone, specialty, discipline_ids)
+             VALUES ($1, $2, $3, $4, $5::jsonb)
+             ON CONFLICT (uid) DO UPDATE SET
+               full_name = EXCLUDED.full_name, phone = EXCLUDED.phone, specialty = EXCLUDED.specialty, updated_at = NOW()`,
+            [targetUid, d.displayName, d.phone || '', d.specialty || '', JSON.stringify(d.disciplineId ? [d.disciplineId] : [])]
+          );
+        }
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'UPDATE_USER_ACCOUNT',
+          entityType: 'USER',
+          entityId: targetUid,
+          previousSummary: `role=${target.role}`,
+          newSummary: `Actualizado ${d.displayName} (${nextRole})`,
+          correlationId: req.correlationId,
+        });
+        return updated[0];
       });
-      res.json({ user: updated[0] });
+      res.json({ user: updatedUser });
     } catch (err) {
       next(err);
     }
@@ -684,38 +766,41 @@ export function createExtendedRoutes(
   router.post('/users/:uid/reset-access', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res, next) => {
     try {
       const targetUid = String(req.params.uid);
-      const { rows } = await db.query<{ uid: string; email: string; display_name: string; role: string }>(
-        'SELECT uid, email, display_name, role FROM users WHERE uid = $1',
-        [targetUid]
-      );
-      const target = rows[0];
-      if (!target) throw Errors.notFound('Usuario no encontrado.');
-      if (target.role === 'SUPER_ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
-        throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'Solo SUPER_ADMIN puede restablecer su propio acceso.');
-      }
-      if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN' && targetUid !== req.userCtx!.uid) {
-        throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede restablecer accesos de otros administradores.');
-      }
-      const tempCode = `SAL-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const id = newId('ac');
-      const roleForCode = target.role === 'SUPER_ADMIN' ? 'ADMIN' : target.role;
-      const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
-      await db.query(
-        `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, target_name, max_uses, expires_at, created_by_uid)
-         VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)`,
-        [id, sha256Hex(tempCode), tempCode.slice(0, 8), roleForCode, target.email.toLowerCase(), target.display_name, expiresAt, req.userCtx!.uid]
-      );
-      await recordAuditLog(db, {
-        actorUid: req.userCtx!.uid,
-        actorEmail: req.userCtx!.email,
-        actorRole: req.userCtx!.role,
-        action: 'RESET_USER_ACCESS',
-        entityType: 'USER',
-        entityId: targetUid,
-        newSummary: `Código temporal generado para ${target.email}`,
-        correlationId: req.correlationId,
+      const responsePayload = await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ uid: string; email: string; display_name: string; role: string }>(
+          'SELECT uid, email, display_name, role FROM users WHERE uid = $1 FOR UPDATE',
+          [targetUid]
+        );
+        const target = rows[0];
+        if (!target) throw Errors.notFound('Usuario no encontrado.');
+        if (target.role === 'SUPER_ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'Solo SUPER_ADMIN puede restablecer su propio acceso.');
+        }
+        if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN' && targetUid !== req.userCtx!.uid) {
+          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede restablecer accesos de otros administradores.');
+        }
+        const tempCode = generateSecureAccessCode();
+        const id = newId('ac');
+        const roleForCode = target.role === 'SUPER_ADMIN' ? 'ADMIN' : target.role;
+        const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+        await tx.query(
+          `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, target_name, max_uses, expires_at, created_by_uid)
+           VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)`,
+          [id, sha256Hex(tempCode), tempCode.slice(0, 8), roleForCode, target.email.toLowerCase(), target.display_name, expiresAt, req.userCtx!.uid]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: 'RESET_USER_ACCESS',
+          entityType: 'USER',
+          entityId: targetUid,
+          newSummary: `Código temporal generado id=${id} para ${target.email}`,
+          correlationId: req.correlationId,
+        });
+        return { userId: targetUid, email: target.email, fullName: target.display_name, temporaryAccessCode: tempCode };
       });
-      res.json({ userId: targetUid, email: target.email, fullName: target.display_name, temporaryAccessCode: tempCode });
+      res.json(responsePayload);
     } catch (err) {
       next(err);
     }
@@ -734,28 +819,46 @@ export function createExtendedRoutes(
         emergencyContact: z.string().trim().max(160).optional(),
       });
       const d = schema.parse(req.body);
-      // Ensure user row exists if manually added as student card
-      await db.query(
-        `INSERT INTO users (uid, email, display_name, role, status, email_verified, created_via)
-         VALUES ($1, $2, $3, 'STUDENT', 'ACTIVE', TRUE, 'ADMIN_CARD')
-         ON CONFLICT (uid) DO NOTHING`,
-        [d.uid, `${d.uid}@manual.sal.local`, d.fullName]
-      );
-      const { rows } = await db.query(
-        `INSERT INTO student_profiles (uid, full_name, phone, emergency_contact, discipline_id, category_id, group_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (uid) DO UPDATE SET
-           full_name = EXCLUDED.full_name,
-           phone = COALESCE(NULLIF(EXCLUDED.phone, ''), student_profiles.phone),
-           emergency_contact = COALESCE(NULLIF(EXCLUDED.emergency_contact, ''), student_profiles.emergency_contact),
-           discipline_id = EXCLUDED.discipline_id,
-           category_id = EXCLUDED.category_id,
-           group_id = EXCLUDED.group_id,
-           updated_at = NOW()
-         RETURNING *`,
-        [d.uid, d.fullName, d.phone || '', d.emergencyContact || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
-      );
-      res.status(201).json({ item: rows[0] });
+      const item = await db.transaction(async (tx) => {
+        const { rows: existingUser } = await tx.query<{ uid: string }>(
+          'SELECT uid FROM users WHERE uid = $1 FOR UPDATE',
+          [d.uid]
+        );
+        if (!existingUser[0]) {
+          await enforceAndIncrementQuota(tx, 'STUDENT');
+          await tx.query(
+            `INSERT INTO users (uid, email, display_name, role, status, email_verified, created_by_uid, created_via)
+             VALUES ($1, $2, $3, 'STUDENT', 'ACTIVE', TRUE, $4, 'ADMIN_CARD')`,
+            [d.uid, `${d.uid}@manual.sal.local`, d.fullName, req.userCtx!.uid]
+          );
+        }
+        const { rows } = await tx.query(
+          `INSERT INTO student_profiles (uid, full_name, phone, emergency_contact, discipline_id, category_id, group_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (uid) DO UPDATE SET
+             full_name = EXCLUDED.full_name,
+             phone = COALESCE(NULLIF(EXCLUDED.phone, ''), student_profiles.phone),
+             emergency_contact = COALESCE(NULLIF(EXCLUDED.emergency_contact, ''), student_profiles.emergency_contact),
+             discipline_id = EXCLUDED.discipline_id,
+             category_id = EXCLUDED.category_id,
+             group_id = EXCLUDED.group_id,
+             updated_at = NOW()
+           RETURNING *`,
+          [d.uid, d.fullName, d.phone || '', d.emergencyContact || '', d.disciplineId || null, d.categoryId || null, d.groupId || null]
+        );
+        await recordAuditLog(tx, {
+          actorUid: req.userCtx!.uid,
+          actorEmail: req.userCtx!.email,
+          actorRole: req.userCtx!.role,
+          action: existingUser[0] ? 'UPDATE_STUDENT_PROFILE' : 'CREATE_MANUAL_STUDENT',
+          entityType: 'STUDENT_PROFILE',
+          entityId: d.uid,
+          newSummary: `student=${d.uid} group=${d.groupId || 'none'}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
+      });
+      res.status(201).json({ item });
     } catch (err) {
       next(err);
     }
@@ -981,7 +1084,7 @@ export function createExtendedRoutes(
         objective: z.string().trim().max(400).optional(),
         microcycle: z.string().trim().max(80).optional(),
         sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-        drills: z.array(z.record(z.unknown())).max(30).optional(),
+        drills: z.array(z.record(z.string(), z.unknown())).max(30).optional(),
         status: z.enum(['DRAFT', 'PUBLISHED', 'COMPLETED', 'ARCHIVED']).optional(),
       });
       const d = schema.parse(req.body);

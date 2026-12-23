@@ -15,17 +15,23 @@ export interface AuditEntryInput {
   correlationId?: string;
 }
 
+const SENSITIVE_KV_REGEX =
+  /\b(password|passwd|pwd|secret|token|idToken|id_token|accessCode|access_code|apiKey|api_key|hmac|krHash|kr_hash|authorization|privateKey|private_key|refreshToken|refresh_token)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
+
 export function sanitizeAuditText(raw: string, maxLen = 480): string {
   return raw
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, '[REDACTED_JWT]')
+    .replace(/\bSAL-[A-Z0-9]{3,}-[A-Z0-9]{3,}\b/gi, '[REDACTED_CODE]')
+    .replace(SENSITIVE_KV_REGEX, '$1$2[REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);
 }
 
 export async function recordAuditLog(db: DbClient, input: AuditEntryInput): Promise<string> {
-  const id = `aud_${crypto.randomBytes(10).toString('hex')}`;
+  const id = `aud_${crypto.randomBytes(12).toString('hex')}`;
   await db.query(
     `INSERT INTO audit_logs (
        id, actor_uid, actor_email, actor_role, action, entity_type, entity_id,

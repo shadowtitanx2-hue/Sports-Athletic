@@ -10,14 +10,21 @@ import com.example.model.SessionStatus
 import com.example.model.TargetAudience
 import com.example.model.UserAccount
 import com.example.model.UserRole
+import com.example.network.AppCheckTokenProvider
 import com.example.network.BackendApiClient
 import com.example.network.BackendApiErrorParser
 import com.example.network.BackendApiException
 import com.example.network.BackendApiService
 import com.example.network.BackendMappers
+import com.example.network.FirebaseAuthInterceptor
 import com.example.network.IdTokenProvider
 import com.example.network.RealtimeSyncBus
+import com.example.network.isPublicApiPath
+import com.example.network.isSecureTransport
 import com.example.security.AuthAuditTracer
+import com.example.security.AuthSecurityHelpers
+import com.example.security.PortalDestination
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -58,10 +65,14 @@ class RestApiMigrationIntegrationTest {
         server.shutdown()
     }
 
-    private fun buildService(tokenProvider: IdTokenProvider): BackendApiService =
+    private fun buildService(
+        appCheckTokenProvider: AppCheckTokenProvider = AppCheckTokenProvider { null },
+        tokenProvider: IdTokenProvider
+    ): BackendApiService =
         BackendApiClient.createService(
             baseUrl = server.url("/").toString(),
-            tokenProvider = tokenProvider
+            tokenProvider = tokenProvider,
+            appCheckTokenProvider = appCheckTokenProvider
         )
 
     @Test
@@ -339,5 +350,187 @@ class RestApiMigrationIntegrationTest {
         assertTrue(isEligibleAnnouncementRecipient(parent, TargetAudience.ALL, "sa_1", isAdminActor = true, parentPortalEnabled = true))
         assertFalse(isEligibleAnnouncementRecipient(suspended, TargetAudience.ALL, "sa_1", isAdminActor = true))
         assertEquals(AnnouncementPriority.MANDATORY.name, AnnouncementPriority.MANDATORY.name)
+    }
+
+    @Test
+    fun backendApiClient_rejectsNonLoopbackCleartextHttp_andAllowsHttpsOrLoopback() {
+        assertTrue(isSecureTransport("https://api.example.invalid/".toHttpUrl()))
+        assertTrue(isSecureTransport("http://127.0.0.1:8080/".toHttpUrl()))
+        assertTrue(isSecureTransport("http://localhost:8080/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://10.0.2.2:3000/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://api.example.invalid/".toHttpUrl()))
+
+        try {
+            BackendApiClient.createService(
+                baseUrl = "http://10.0.2.2:3000/",
+                tokenProvider = { "jwt_should_never_leak" }
+            )
+            fail("Expected IllegalArgumentException for cleartext non-loopback URL")
+        } catch (ex: IllegalArgumentException) {
+            assertTrue(ex.message.orEmpty().contains("HTTPS"))
+        }
+    }
+
+    @Test
+    fun appCheckHeader_attachedOnPrivateRequestsAndOmittedOnPublicRoutes() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"academyName":"Sports Athletic","timezone":"America/Lima"}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"user":{"uid":"u1","email":"u1@example.invalid","role":"ADMIN","status":"ACTIVE"}}""")
+        )
+
+        val api = buildService(
+            tokenProvider = { "jwt_private" },
+            appCheckTokenProvider = { "appcheck_tok_123" }
+        )
+
+        api.getPublicAppStatus()
+        val pubReq = server.takeRequest()
+        assertNull(pubReq.getHeader("Authorization"))
+        assertNull(pubReq.getHeader(FirebaseAuthInterceptor.APP_CHECK_HEADER))
+
+        api.getOwnProfile()
+        val privReq = server.takeRequest()
+        assertEquals("Bearer jwt_private", privReq.getHeader("Authorization"))
+        assertEquals("appcheck_tok_123", privReq.getHeader(FirebaseAuthInterceptor.APP_CHECK_HEADER))
+    }
+
+    @Test
+    fun quotaMapper_parsesNestedUsageAndLimitsFromBackendResponse() {
+        val responseMap: Map<String, Any?> = mapOf(
+            "usage" to mapOf(
+                "scope" to "GLOBAL",
+                "admins_created" to 2,
+                "teachers_created" to 5,
+                "students_created" to 40,
+                "parents_created" to 3
+            ),
+            "limits" to mapOf(
+                "ADMIN" to 5,
+                "TEACHER" to 30,
+                "STUDENT" to 400,
+                "PARENT" to 400
+            )
+        )
+        val quota = BackendMappers.toUserCreationQuota(responseMap, "sa_1")
+        assertEquals("GLOBAL", quota.id)
+        assertEquals(50, quota.currentUsers)
+        assertEquals(835, quota.maximumUsers)
+        assertEquals(785, quota.remainingUsers)
+    }
+
+    @Test
+    fun verifyAdminAccessCodeEndpoint_sendsPostAndHandles200And403() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"verified":true,"codeId":"ac_123","role":"ADMIN"}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"code":"INVALID_ACCESS_CODE","message":"Código inválido"}}""")
+        )
+
+        val api = buildService(
+            tokenProvider = { "jwt_admin" },
+            appCheckTokenProvider = { "appcheck_tok" }
+        )
+
+        val okBody = BackendApiErrorParser.requireBody(api.verifyAdminAccessCode(mapOf("code" to "SAL-AAAA-BBBB")))
+        val okReq = server.takeRequest()
+        assertEquals("POST", okReq.method)
+        assertEquals("/api/v1/auth/admin-access-codes/verify", okReq.path)
+        assertEquals(true, okBody["verified"])
+        assertEquals("ac_123", okBody["codeId"])
+
+        try {
+            BackendApiErrorParser.requireBody(api.verifyAdminAccessCode(mapOf("code" to "SAL-0000-0000")))
+            fail("Expected BackendApiException 403")
+        } catch (ex: BackendApiException) {
+            assertEquals(403, ex.httpStatus)
+            assertEquals("INVALID_ACCESS_CODE", ex.errorCode)
+        }
+    }
+
+    @Test
+    fun releaseLoopbackCleartextBlocked_andPublicSubpathSpoofingRejected() = runBlocking {
+        assertFalse(isSecureTransport("http://127.0.0.1:8080/".toHttpUrl(), allowLoopback = false))
+        assertFalse(isSecureTransport("http://localhost:8080/".toHttpUrl(), allowLoopback = false))
+        assertTrue(isSecureTransport("https://api.example.invalid/".toHttpUrl(), allowLoopback = false))
+
+        try {
+            BackendApiClient.createService(
+                baseUrl = "http://127.0.0.1:8080/",
+                tokenProvider = { "jwt_should_not_pass" },
+                allowLoopback = false
+            )
+            fail("Expected IllegalArgumentException for loopback cleartext when allowLoopback=false")
+        } catch (ex: IllegalArgumentException) {
+            assertTrue(ex.message.orEmpty().contains("HTTPS"))
+        }
+
+        assertTrue(isPublicApiPath("/api/v1/health"))
+        assertTrue(isPublicApiPath("/api/v1/public/app-status"))
+        assertFalse(isPublicApiPath("/api/v1/admin/export/api/v1/public/fake"))
+        assertFalse(isPublicApiPath("/api/v1/users/..%2Fpublic/app-status"))
+        assertFalse(isPublicApiPath("/api/v1/other/health"))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true}""")
+        )
+        val okHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor(
+                FirebaseAuthInterceptor(
+                    tokenProvider = { "jwt_private" },
+                    appCheckTokenProvider = { "appcheck_tok" },
+                    allowLoopback = true
+                )
+            )
+            .build()
+        val spoofedUrl = server.url("/api/v1/admin/export/api/v1/public/fake")
+        okHttp.newCall(okhttp3.Request.Builder().url(spoofedUrl).build()).execute().close()
+        val recorded = server.takeRequest()
+        assertEquals("Bearer jwt_private", recorded.getHeader("Authorization"))
+        assertEquals("appcheck_tok", recorded.getHeader(FirebaseAuthInterceptor.APP_CHECK_HEADER))
+    }
+
+    @Test
+    fun hardcodedEmailsDoNotEscalatePrivilegesWithoutAuthoritativeRole() {
+        val principalNoRole = UserAccount(
+            userId = "u_sa_no_role",
+            email = "eltails9000@gmail.com",
+            role = "",
+            status = AccountStatus.ACTIVE.name
+        )
+        assertFalse(principalNoRole.isSuperAdminAccount)
+        assertFalse(principalNoRole.isActiveSuperAdmin)
+        assertEquals(
+            PortalDestination.GUEST_ENROLLMENT_PORTAL,
+            AuthSecurityHelpers.resolveAuthorizedDestination(principalNoRole, tokenRoleClaim = null, emailVerified = true)
+        )
+
+        val secondaryNoRole = UserAccount(
+            userId = "u_adm_no_role",
+            email = "shadowtitanx2@gmail.com",
+            role = "",
+            status = AccountStatus.ACTIVE.name
+        )
+        assertEquals(
+            PortalDestination.GUEST_ENROLLMENT_PORTAL,
+            AuthSecurityHelpers.resolveAuthorizedDestination(secondaryNoRole, tokenRoleClaim = null, emailVerified = true)
+        )
     }
 }

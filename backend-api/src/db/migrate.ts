@@ -6,8 +6,8 @@ import { DbClient, runRawSqlScript } from './pool.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export async function runMigrations(db: DbClient): Promise<string[]> {
-  const migrationsDir = path.join(__dirname, 'migrations');
+export async function runMigrations(db: DbClient, customMigrationsDir?: string): Promise<string[]> {
+  const migrationsDir = customMigrationsDir || path.join(__dirname, 'migrations');
   const entries = await fs.readdir(migrationsDir);
   const sqlFiles = entries.filter((f) => f.endsWith('.sql')).sort();
 
@@ -30,11 +30,13 @@ export async function runMigrations(db: DbClient): Promise<string[]> {
 
     const fullPath = path.join(migrationsDir, file);
     const sql = await fs.readFile(fullPath, 'utf8');
-    await runRawSqlScript(db, sql);
-    await db.query(
-      'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
-      [version, file]
-    );
+    await db.transaction(async (tx) => {
+      await runRawSqlScript(tx, sql);
+      await tx.query(
+        'INSERT INTO schema_migrations (version, name) VALUES ($1, $2)',
+        [version, file]
+      );
+    });
     executed.push(file);
   }
   return executed;
