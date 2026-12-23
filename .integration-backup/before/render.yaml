@@ -1,0 +1,64 @@
+# Render Blueprint for SPORTS ATHLETIC LAMBAYEQUE Backend API
+# Hosting gratuito (sin tarjeta de crédito): Render Free Web Service
+# Base de datos persistente gratuita (recomendada): Neon PostgreSQL 17 Free Tier
+#   (NO usar Render Free PostgreSQL: expira a los 30 días y elimina los datos).
+# Ver guía paso a paso en: docs/CLOUD_DEPLOYMENT_RENDER_NEON.md
+
+services:
+  - type: web
+    name: sports-athletic-api
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./backend-api/Dockerfile
+    dockerContext: ./backend-api
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "10000"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: AUTO_MIGRATE
+        value: "false"
+      # PostgreSQL persistente externo (ej. Neon Free Tier con TLS obligatorio)
+      - key: DATABASE_URL
+        sync: false
+      - key: PG_SSL
+        value: "true"
+      - key: PG_SSL_REJECT_UNAUTHORIZED
+        value: "true"
+      # Firebase Admin SDK (configurar en panel secreto de Render; nunca en Git)
+      - key: FIREBASE_PROJECT_ID
+        value: gen-lang-client-0793346512
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      # Orígenes web permitidos (la app Android nativa omite Origin)
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # Secreto aleatorio generado por Render (>= 32 caracteres)
+      - key: QR_SIGNING_SECRET
+        generateValue: true
+      # Flags de seguridad conservados desactivados por defecto
+      - key: APP_CHECK_MODE
+        value: "off"
+      - key: IZIPAY_LIVE_ENABLED
+        value: "false"
+      - key: SUPER_ADMIN_RECOVERY_ENABLED
+        value: "false"
+      # Rate limiting para instancia única en Render Free.
+      # Opcional: cambiar a "redis" y configurar REDIS_URL (ej. Upstash Redis Free TLS).
+      - key: RATE_LIMIT_STORE
+        value: memory
+      - key: RATE_LIMIT_ALLOW_MEMORY_IN_PROD
+        value: "true"
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "120"
+      - key: AUTH_RATE_LIMIT_MAX_REQUESTS
+        value: "20"

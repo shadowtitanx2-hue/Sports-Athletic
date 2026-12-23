@@ -393,19 +393,8 @@ fun SportsAthleticRootApp(
     val reducedMotion = rememberPrefersReducedMotion()
     val transitionKey = rootScreen.toTransitionKey()
     val isSensitiveScreen = pendingAdminChallenge != null
-    DisposableEffect(context, isSensitiveScreen) {
-        val window = context.findActivity()?.window
-        if (isSensitiveScreen) {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-        onDispose {
-            if (isSensitiveScreen) {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            }
-        }
-    }
+    // Coordinate FLAG_SECURE through the reference-counted SecureWindowEffect so nested screens never cancel each other.
+    com.example.security.SecureWindowEffect(enabled = isSensitiveScreen)
     val activePortalEmail = (sessionUiState as? AuthSessionUiState.Authenticated)?.activeAccount?.email
         ?: currentUser?.email
 
