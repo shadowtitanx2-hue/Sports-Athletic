@@ -222,6 +222,9 @@ object SalErrorClassifier {
                 "forbidden",
                 "acceso denegado",
                 "profile_inactive",
+                "account_suspended",
+                "izipay_disabled",
+                "parent_portal_disabled",
                 "uid_mismatch"
             )
         ) {
@@ -240,6 +243,21 @@ object SalErrorClassifier {
                 message = "Tu perfil actual no cuenta con permisos habilitados para acceder a $safeSubject.",
                 actionHint = "Si necesitas este acceso, solicita la verificación de tu rol al administrador de la academia.",
                 canRetry = false
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "rate_limited",
+                "demasiadas solicitudes"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.SLOW_CONNECTION,
+                title = "Límite temporal alcanzado",
+                message = "Se realizaron demasiadas solicitudes seguidas sobre $safeSubject.",
+                actionHint = "Espera unos segundos antes de volver a intentarlo.",
+                canRetry = true
             )
         }
 

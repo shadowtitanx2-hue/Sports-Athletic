@@ -63,6 +63,7 @@ fun AdminAccessCodeVerificationModal(
     onSubmitCode: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
+    com.example.security.SecureWindowEffect(enabled = true)
     var code by remember(challenge.codeId) { mutableStateOf("") }
     var codeVisible by remember { mutableStateOf(false) }
 

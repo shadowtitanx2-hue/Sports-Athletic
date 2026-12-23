@@ -228,7 +228,11 @@ fun TeacherQrAttendanceScreen(
                 activeToken?.let { tok ->
                     val remaining = QrAttendanceEngine.remainingSeconds(tok, nowMs)
                     val expired = remaining <= 0L || tok.revoked
-                    val payload = QrAttendanceEngine.encodePayload(tok.sessionId, tok.tokenId)
+                    val payload = if (tok.nonce.isNotBlank() && tok.signature.isNotBlank()) {
+                        QrAttendanceEngine.encodeSignedPayload(tok.sessionId, tok.tokenId, tok.nonce, tok.signature)
+                    } else {
+                        QrAttendanceEngine.encodePayload(tok.sessionId, tok.tokenId)
+                    }
                     item {
                         SalDarkCard(accentColor = if (expired) SportRed else WelcomeElectricCyan) {
                             Column(

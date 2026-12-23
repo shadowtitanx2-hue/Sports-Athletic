@@ -1,11 +1,11 @@
 package com.example.notifications
 
-import com.example.R
 import com.example.data.LocalPreferencesStore
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiErrorParser
 import com.example.util.LimaTime
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +14,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.tasks.await
 
 class SportsMessagingService : FirebaseMessagingService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -26,14 +25,13 @@ class SportsMessagingService : FirebaseMessagingService() {
         val uid = currentUser.uid
         serviceScope.launch {
             runCatching {
-                val db = FirebaseFirestore.getInstance(
-                    applicationContext.getString(R.string.firestore_database_id)
+                val wrapper = BackendApiErrorParser.requireBody(
+                    BackendApiClient.service().getNotificationPreferences()
                 )
-                val prefSnap = db.collection("users").document(uid)
-                    .collection("preferences").document("channels")
-                    .get()
-                    .await()
-                val allowPush = prefSnap.getBoolean("allowPush") == true
+                val prefsMap = wrapper["preferences"] as? Map<*, *>
+                val allowPush = (prefsMap?.get("announcements_push") as? Boolean)
+                    ?: (prefsMap?.get("allowPush") as? Boolean)
+                    ?: false
                 FcmNotificationManager.syncTokenForActiveUser(applicationContext, uid, allowPush)
             }
         }

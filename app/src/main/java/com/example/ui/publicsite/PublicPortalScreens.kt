@@ -110,6 +110,7 @@ import com.example.ui.theme.WelcomeTextPrimary
 import com.example.ui.theme.WelcomeTextSecondary
 import com.example.ui.theme.WelcomeVioletGlow
 import com.example.util.ExternalIntentHelper
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 @Composable
@@ -442,12 +443,18 @@ private fun PublicHomeContent(
     val contentMaxWidth = if (isWideScreen) 1040.dp else 760.dp
     val context = androidx.compose.ui.platform.LocalContext.current
     val publicTournaments by remember(context) {
-        runCatching { com.example.data.TournamentsRepository(context).observePublicTournaments() }
-            .getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
+        runCatching {
+            com.example.data.TournamentsRepository(context)
+                .observePublicTournaments()
+                .catch { emit(emptyList()) }
+        }.getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
     }.collectAsStateWithLifecycle(initialValue = emptyList())
     val publicSportsTv by remember(context) {
-        runCatching { com.example.data.EngagementRepository(context).observePublicSportsTv() }
-            .getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
+        runCatching {
+            com.example.data.EngagementRepository(context)
+                .observePublicSportsTv()
+                .catch { emit(emptyList()) }
+        }.getOrDefault(kotlinx.coroutines.flow.flowOf(emptyList()))
     }.collectAsStateWithLifecycle(initialValue = emptyList())
     val publicShowcaseData = remember(publicTournaments, publicSportsTv) {
         com.example.ui.components.SalHomeShowcaseData(

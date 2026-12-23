@@ -28,11 +28,15 @@ data class AttendanceQrToken(
     val revoked: Boolean = false,
     val revokedByUid: String = "",
     val lateAfterSeconds: Long = 0L,
+    val nonce: String = "",
+    val signature: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
 data class QrCheckInPayload(
     val version: String,
     val sessionId: String,
-    val tokenId: String
+    val tokenId: String,
+    val nonce: String = "",
+    val signature: String = ""
 )

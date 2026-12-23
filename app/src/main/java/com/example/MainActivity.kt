@@ -392,8 +392,7 @@ fun SportsAthleticRootApp(
     }
     val reducedMotion = rememberPrefersReducedMotion()
     val transitionKey = rootScreen.toTransitionKey()
-    val isSensitiveScreen = transitionKey == RootTransitionKey.AUTHENTICATED_PORTAL ||
-        transitionKey == RootTransitionKey.ACCOUNT_SELECTOR
+    val isSensitiveScreen = pendingAdminChallenge != null
     DisposableEffect(context, isSensitiveScreen) {
         val window = context.findActivity()?.window
         if (isSensitiveScreen) {

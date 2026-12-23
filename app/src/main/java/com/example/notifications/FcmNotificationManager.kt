@@ -18,9 +18,11 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.LocalPreferencesStore
 import com.example.model.UserRole
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiErrorParser
+import com.example.network.BackendApiException
+import com.example.network.BackendApiService
 import com.example.util.LimaTime
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.tasks.await
 import java.security.MessageDigest
@@ -477,14 +479,14 @@ object FcmNotificationManager {
     }
 
     /**
-     * Multi-device FCM token sync keyed by SHA-256(token).take(32) so each physical device
-     * owns a separate document under users/{uid}/fcmTokens without overwriting others.
-     * Payload strictly matches the unchanged firestore.rules 5-field allowlist.
+     * Multi-device FCM token sync via backend REST API v1 (`/api/v1/notifications/fcm-tokens`).
+     * Keeps token SHA-256 hash & encrypted token server-side in PostgreSQL.
      */
     suspend fun syncTokenForActiveUser(
         context: Context,
         uid: String,
-        allowPush: Boolean
+        allowPush: Boolean,
+        apiProvider: () -> BackendApiService = { BackendApiClient.service() }
     ) {
         if (uid.isBlank()) return
         val prefs = LocalPreferencesStore(context.applicationContext)
@@ -497,9 +499,16 @@ object FcmNotificationManager {
                 timestampIso = nowIso,
                 appVersion = BuildConfig.VERSION_NAME
             )
-            val db = FirebaseFirestore.getInstance(
-                context.applicationContext.getString(R.string.firestore_database_id)
-            )
+            if (!allowPush) {
+                BackendApiErrorParser.requireBody(apiProvider().deactivateFcmTokens())
+                prefs.recordPushTokenMetadata(
+                    tokenMasked = "",
+                    status = "DISABLED_BY_USER",
+                    timestampIso = nowIso,
+                    appVersion = BuildConfig.VERSION_NAME
+                )
+                return
+            }
             val token = FirebaseMessaging.getInstance().token.await().trim()
             if (token.isBlank()) {
                 prefs.recordPushTokenMetadata(
@@ -518,40 +527,30 @@ object FcmNotificationManager {
                 appVersion = BuildConfig.VERSION_NAME
             )
 
-            val docRef = db.collection("users").document(uid)
-                .collection("fcmTokens").document(tokenDocumentId(token))
-            if (!allowPush) {
-                docRef.delete().await()
-                prefs.recordPushTokenMetadata(
-                    tokenMasked = masked,
-                    status = "DISABLED_BY_USER",
-                    timestampIso = nowIso,
-                    appVersion = BuildConfig.VERSION_NAME
-                )
-            } else {
-                docRef.set(
+            val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" }.take(120)
+            BackendApiErrorParser.requireBody(
+                apiProvider().registerFcmToken(
                     mapOf(
-                        "userId" to uid,
                         "token" to token,
-                        "platform" to "ANDROID",
-                        "activeUid" to uid,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                        "deviceLabel" to deviceLabel
                     )
-                ).await()
-                prefs.recordPushTokenMetadata(
-                    tokenMasked = masked,
-                    status = "TOKEN_REGISTERED",
-                    timestampIso = nowIso,
-                    appVersion = BuildConfig.VERSION_NAME
                 )
-            }
+            )
+            prefs.recordPushTokenMetadata(
+                tokenMasked = masked,
+                status = "TOKEN_REGISTERED",
+                timestampIso = nowIso,
+                appVersion = BuildConfig.VERSION_NAME
+            )
         }.onFailure { err ->
             Log.w(TAG, "Token sync failed for $uid: ${err.localizedMessage}")
             runCatching {
+                val apiErr = generateSequence(err) { it.cause }
+                    .filterIsInstance<BackendApiException>()
+                    .firstOrNull()
                 val statusReason = when {
                     err is java.io.IOException || err.message?.contains("network", ignoreCase = true) == true -> "NETWORK_ERROR"
-                    err is com.google.firebase.firestore.FirebaseFirestoreException &&
-                        err.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED -> "FIRESTORE_PERMISSION_DENIED"
+                    apiErr?.httpStatus == 401 || apiErr?.httpStatus == 403 -> "BACKEND_PERMISSION_DENIED"
                     err.message?.contains("app check", ignoreCase = true) == true -> "APP_CHECK_REJECTED"
                     err is com.google.firebase.FirebaseException || err is IllegalArgumentException -> "CONFIGURATION_ERROR"
                     else -> "TOKEN_PENDING"
@@ -566,20 +565,15 @@ object FcmNotificationManager {
         }
     }
 
-    suspend fun unbindTokenForUser(context: Context, uid: String) {
+    suspend fun unbindTokenForUser(
+        context: Context,
+        uid: String,
+        apiProvider: () -> BackendApiService = { BackendApiClient.service() }
+    ) {
         if (uid.isBlank()) return
         val prefs = LocalPreferencesStore(context.applicationContext)
         runCatching {
-            val db = FirebaseFirestore.getInstance(
-                context.applicationContext.getString(R.string.firestore_database_id)
-            )
-            val token = FirebaseMessaging.getInstance().token.await().trim()
-            if (token.isNotBlank()) {
-                db.collection("users").document(uid)
-                    .collection("fcmTokens").document(tokenDocumentId(token))
-                    .delete()
-                    .await()
-            }
+            BackendApiErrorParser.requireBody(apiProvider().deactivateFcmTokens())
             prefs.recordPushTokenMetadata(
                 tokenMasked = "",
                 status = "UNBOUND",

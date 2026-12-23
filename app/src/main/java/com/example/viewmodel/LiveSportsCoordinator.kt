@@ -17,7 +17,6 @@ import com.example.model.UiState
 import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.util.LiveSportsEngine
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi

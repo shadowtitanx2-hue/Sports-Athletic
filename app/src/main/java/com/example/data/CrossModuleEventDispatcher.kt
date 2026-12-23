@@ -5,6 +5,9 @@ import android.util.Log
 import com.example.model.NotificationCategory
 import com.example.model.NotificationPreference
 import com.example.model.UserRole
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
 import com.example.util.AutomationActionPlan
 import com.example.util.InstitutionalAutomationEngine
 import com.example.util.InstitutionalEvent
@@ -14,23 +17,18 @@ import com.example.util.SyncAndConflictPolicy
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
 
 /**
  * Single cross-module event dispatcher translating [InstitutionalEvent]s into deduplicated
- * `userNotifications` (and respecting Firestore role allowlists, `hasOnly` schema fields,
- * sender identity, teacher group scoping, batch size limits, and user notification preferences).
- *
- * NOTE: Never writes a `priority` field to `userNotifications` (strictly forbidden by
- * `firestore.rules` `hasOnly` allowlist).
+ * user notifications via the backend REST API while respecting role allowlists,
+ * teacher group scoping, batch size limits, and user notification preferences.
  */
 class CrossModuleEventDispatcher(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
     constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
@@ -97,13 +95,12 @@ class CrossModuleEventDispatcher(
             )
             PreparedNotification(
                 docId = safeDocId,
-                payload = buildNotificationPayload(
-                    planned = planned,
-                    actorUid = actorUid,
-                    resolvedGroupId = resolvedGroupId,
-                    safeDocId = safeDocId,
-                    createdAt = FieldValue.serverTimestamp()
-                )
+                recipientUid = uid,
+                category = planned.category.name,
+                title = planned.title.trim().take(160),
+                body = planned.message.trim().take(500).ifBlank { planned.title.trim().take(160) },
+                referenceType = planned.relatedEntityType.trim().take(60),
+                referenceId = planned.relatedEntityId.trim().take(80)
             )
         }.distinctBy { it.docId }
 
@@ -112,78 +109,51 @@ class CrossModuleEventDispatcher(
         }
         if (prepared.isEmpty()) return Result.success(0)
 
-        var written = 0
-        var deduplicated = 0
-        var failed = 0
+        var delivered = 0
         var lastError: Exception? = null
 
         return try {
-            // Keep batches strictly below Firestore's 500-write ceiling.
-            prepared.chunked(400).forEach { chunk ->
-                val batch = db.batch()
-                chunk.forEach { item ->
-                    batch.set(db.collection("userNotifications").document(item.docId), item.payload)
-                }
-                try {
-                    batch.commit().await()
-                    written += chunk.size
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    val fsCode = extractFirestoreCode(e)
-                    val retryIndividually = fsCode == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                        fsCode == FirebaseFirestoreException.Code.ALREADY_EXISTS ||
-                        fsCode == FirebaseFirestoreException.Code.FAILED_PRECONDITION ||
-                        fsCode == FirebaseFirestoreException.Code.ABORTED
-                    if (!retryIndividually) throw e
-
-                    // A single colliding dedupeKey (or single unauthorized recipient) turns batch.set into
-                    // an update/PERMISSION_DENIED and would otherwise abort the entire 400-write batch.
-                    // Commit each item with an idempotent create-if-absent transaction so duplicates are
-                    // skipped without dropping valid recipients or exposing PII in logs.
-                    chunk.forEach { item ->
-                        try {
-                            val ref = db.collection("userNotifications").document(item.docId)
-                            val created = db.runTransaction { tx ->
-                                val snap = tx.get(ref)
-                                if (snap.exists()) {
-                                    false
-                                } else {
-                                    tx.set(ref, item.payload)
-                                    true
-                                }
-                            }.await()
-                            if (created) {
-                                written += 1
-                            } else {
-                                deduplicated += 1
-                            }
-                        } catch (itemErr: CancellationException) {
-                            throw itemErr
-                        } catch (itemErr: Exception) {
-                            failed += 1
-                            lastError = itemErr
+            val grouped = prepared.groupBy {
+                DispatchGroupKey(
+                    category = it.category,
+                    title = it.title,
+                    body = it.body,
+                    referenceType = it.referenceType,
+                    referenceId = it.referenceId
+                )
+            }
+            for ((key, items) in grouped) {
+                items.map { it.recipientUid }.distinct().chunked(500).forEach { uidChunk ->
+                    try {
+                        val res = FirestoreRepoHelpers.callApi("notifications") {
+                            apiProvider().dispatchNotifications(
+                                mapOf(
+                                    "targetUids" to uidChunk,
+                                    "category" to key.category,
+                                    "title" to key.title,
+                                    "body" to key.body,
+                                    "referenceType" to key.referenceType,
+                                    "referenceId" to key.referenceId
+                                )
+                            )
                         }
+                        delivered += BackendMappers.lng(res, "delivered", default = uidChunk.size.toLong()).toInt()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
                     }
                 }
             }
-            if (deduplicated > 0 || failed > 0) {
-                val codeLabel = lastError?.let { extractFirestoreCode(it)?.name ?: "ERROR" } ?: "NONE"
-                Log.w(
-                    TAG,
-                    "Notification dispatch summary: written=$written deduplicated=$deduplicated failed=$failed lastCode=$codeLabel"
-                )
-            }
-            if (failed > 0 && written == 0) {
-                Result.failure(lastError ?: IllegalStateException("No se pudieron entregar las notificaciones."))
+            if (delivered == 0 && lastError != null) {
+                Result.failure(lastError!!)
             } else {
-                Result.success(written)
+                Result.success(delivered)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val codeLabel = extractFirestoreCode(e)?.name ?: "ERROR"
-            Log.w(TAG, "Cross-module notification dispatch failed: code=$codeLabel")
+            Log.w(TAG, "Cross-module notification dispatch failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -226,14 +196,26 @@ class CrossModuleEventDispatcher(
             )
         }.onFailure { err ->
             if (err is CancellationException) throw err
-            val codeLabel = extractFirestoreCode(err)?.name ?: "ERROR"
-            Log.w(TAG, "Best-effort dispatch failed for ${type.name}: code=$codeLabel")
+            Log.w(TAG, "Best-effort dispatch failed for ${type.name}: ${err.message}")
         }
     }
 
     private data class PreparedNotification(
         val docId: String,
-        val payload: Map<String, Any>
+        val recipientUid: String,
+        val category: String,
+        val title: String,
+        val body: String,
+        val referenceType: String,
+        val referenceId: String
+    )
+
+    private data class DispatchGroupKey(
+        val category: String,
+        val title: String,
+        val body: String,
+        val referenceType: String,
+        val referenceId: String
     )
 
     companion object {
@@ -314,11 +296,5 @@ class CrossModuleEventDispatcher(
             }
             return payload
         }
-
-        private fun extractFirestoreCode(error: Throwable): FirebaseFirestoreException.Code? =
-            generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-                ?.code
     }
 }

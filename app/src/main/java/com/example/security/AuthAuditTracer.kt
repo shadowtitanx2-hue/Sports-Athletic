@@ -113,6 +113,12 @@ object AuthAuditTracer {
     }
 
     fun classifyFirestoreErrorCode(error: Throwable): String {
+        val apiErr = generateSequence(error) { it.cause }
+            .filterIsInstance<com.example.network.BackendApiException>()
+            .firstOrNull()
+        if (apiErr != null) {
+            return apiErr.errorCode.ifBlank { "HTTP_${apiErr.httpStatus}" }
+        }
         val fsErr = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()

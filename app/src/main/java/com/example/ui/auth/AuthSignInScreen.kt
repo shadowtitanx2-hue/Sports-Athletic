@@ -163,6 +163,10 @@ fun AuthSignInScreen(
     }
     var accessCode by remember { mutableStateOf("") }
     var codeVisible by remember { mutableStateOf(false) }
+
+    com.example.security.SecureWindowEffect(
+        enabled = passwordInput.isNotBlank() || confirmPasswordInput.isNotBlank() || accessCode.isNotBlank()
+    )
     var localEmailError by remember { mutableStateOf<String?>(null) }
     var localPasswordError by remember { mutableStateOf<String?>(null) }
     var showHelpDialog by remember { mutableStateOf(false) }

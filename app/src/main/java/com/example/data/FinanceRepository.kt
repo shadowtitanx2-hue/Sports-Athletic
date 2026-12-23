@@ -1,43 +1,32 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
 import com.example.model.AcademyEvent
 import com.example.model.ClassSession
 import com.example.model.FeeStatus
 import com.example.model.IzipayTransaction
-import com.example.model.NotificationCategory
 import com.example.model.PaymentMethodType
 import com.example.model.StudentFee
 import com.example.model.StudentProfile
 import com.example.model.TrainingPlan
 import com.example.model.UnifiedCalendarItem
 import com.example.model.UserRole
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiErrorParser
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
 import com.example.security.IzipayConfigStatusSummary
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
+import com.example.util.LimaTime
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
-import com.example.util.LimaTime
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
-import java.util.UUID
 import kotlin.math.roundToInt
 
 data class FinancialSummaryMetrics(
@@ -315,89 +304,56 @@ object FinanceCalculators {
 }
 
 class FinanceRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
-    private fun requireUid(): String =
-        auth.currentUser?.uid ?: throw IllegalStateException("Sesión requerida.")
-
-    private fun newId(prefix: String): String =
-        "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(14)}"
-
-    private inline fun <reified T> observeQuery(
-        path: String,
-        crossinline buildQuery: () -> Query
-    ): Flow<List<T>> = flow {
-        val uid = requireUid()
-        emitAll(
-            buildQuery().snapshots()
-                .map { it.toObjects(T::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fsErr = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (fsErr == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fsErr ?: error, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
-    }
+    private fun requireUid(): String = FirestoreRepoHelpers.requireUid(auth)
 
     /**
      * Strict RBAC isolation: Teachers and Guests NEVER receive or query financial fees.
      */
     fun observeStudentFees(role: UserRole, uid: String): Flow<List<StudentFee>> = when {
-        role.isAdminAccess -> observeQuery("studentFees") { db.collection("studentFees") }
-        role == UserRole.STUDENT -> observeQuery("studentFees") { db.collection("studentFees").whereEqualTo("studentUid", uid) }
+        role.isAdminAccess || role == UserRole.STUDENT || role == UserRole.PARENT ->
+            FirestoreRepoHelpers.observeRest("finance", "payments") {
+                requireUid()
+                val filterStudent = if (role == UserRole.STUDENT) uid else null
+                FirestoreRepoHelpers.callApi { apiProvider().getStudentFees(filterStudent) }
+                    .items
+                    .map(BackendMappers::toStudentFee)
+            }
         else -> flowOf(emptyList())
     }
 
     /**
      * Strict RBAC isolation: Teachers and Guests NEVER access Izipay transactions.
      */
-    fun observeIzipayTransactions(role: UserRole, uid: String): Flow<List<IzipayTransaction>> = when {
-        role.isAdminAccess -> observeQuery("izipayTransactions") { db.collection("izipayTransactions") }
-        role == UserRole.STUDENT -> observeQuery("izipayTransactions") { db.collection("izipayTransactions").whereEqualTo("studentUid", uid) }
+    fun observeIzipayTransactions(role: UserRole, @Suppress("unused") uid: String): Flow<List<IzipayTransaction>> = when {
+        role.isAdminAccess || role == UserRole.STUDENT || role == UserRole.PARENT ->
+            FirestoreRepoHelpers.observeRest("finance", "izipay") {
+                requireUid()
+                FirestoreRepoHelpers.callApi { apiProvider().getIzipayTransactions() }
+                    .items
+                    .map(BackendMappers::toIzipayTransaction)
+            }
         else -> flowOf(emptyList())
     }
 
     /**
      * Reads ONLY sanitized non-secret configuration status for SUPER_ADMIN / ADMIN.
-     * Secret API passwords and HMAC keys are never stored in or returned from this document.
      */
     fun observeIzipayConfigStatus(role: UserRole): Flow<IzipayConfigStatusSummary?> {
         if (!role.isAdminAccess) return flowOf(null)
-        return flow {
-            val uid = requireUid()
-            emitAll(
-                db.collection("izipayConfigStatus").document("main")
-                    .snapshots()
-                    .map { snap ->
-                        if (snap.exists()) {
-                            snap.toObject(
-                                IzipayConfigStatusSummary::class.java,
-                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                            )
-                        } else null
-                    }
-                    .catch { error ->
-                        val fsErr = generateSequence(error) { it.cause }
-                            .filterIsInstance<FirebaseFirestoreException>()
-                            .firstOrNull()
-                        if (fsErr == null && error is CancellationException) throw error
-                        if (auth.currentUser?.uid == uid) {
-                            handleFirestoreError(fsErr ?: error, OperationType.GET, "izipayConfigStatus/main")
-                        }
-                        throw error
-                    }
+        return FirestoreRepoHelpers.observeRest("finance", "izipay", "settings") {
+            requireUid()
+            val dto = BackendApiErrorParser.requireBody(apiProvider().getIzipayStatus())
+            IzipayConfigStatusSummary(
+                id = "main",
+                enabled = dto.liveEnabled,
+                activeEnvironment = dto.environment,
+                overallStatus = if (dto.available) "CONFIGURADO" else "PENDIENTE"
             )
         }
     }
@@ -421,139 +377,97 @@ class FinanceRepository(
         }
         val finalAmount = FinanceCalculators.computeFinalAmountPen(baseAmountPen, discountAmountPen, isScholarshipExempt)
         val dueDate = FinanceCalculators.buildDueDateIso(year, month, dueDay)
-        val initialStatus = if (isScholarshipExempt || finalAmount == 0.0) FeeStatus.PAGADO.name else FeeStatus.PENDIENTE.name
+        val periodKey = String.format(Locale.US, "%04d-%02d", year.coerceIn(2024, 2050), month.coerceIn(1, 12))
         val monthLabel = FinanceCalculators.monthNameEs(month.toLong())
+        val baseConcept = buildString {
+            append("Mensualidad $monthLabel $year")
+            if (isScholarshipExempt) append(" (Beca/Exonerado)")
+            else if (discountReason.isNotBlank()) append(" (${discountReason.trim().take(60)})")
+        }.take(160)
+        // PostgreSQL CHECK (amount_pen > 0): preserve positive minimal nominal value on DB when exempt.
+        val apiAmountPen = finalAmount.coerceAtLeast(0.01)
 
         return try {
-            val adminUid = requireUid()
+            requireUid()
+            val distinctStudents = students.distinctBy { it.userId }.filter { it.userId.isNotBlank() }
             var totalCreated = 0
-            // 50 students * (1 fee + 1 student notif + up to 4 guardian notifs) + 1 audit <= 301 writes (< 500 ceiling).
-            students.distinctBy { it.userId }.filter { it.userId.isNotBlank() }.chunked(50).forEach { chunk ->
-                val auditRef = db.collection("auditLogs").document(newId("log"))
-                val chunkCreated = db.runTransaction { tx ->
-                    val feeEntries = chunk.map { stu ->
-                        val docId = FirestoreRepoHelpers.safeDocId(
-                            "fee",
-                            year.toString(),
-                            month.toString().padStart(2, '0'),
-                            stu.userId
-                        )
-                        val feeRef = db.collection("studentFees").document(docId)
-                        val guardianUids = linkedGuardianUidsByStudent[stu.userId]
-                            .orEmpty()
-                            .map { it.trim() }
-                            .filter { it.isNotBlank() && it != stu.userId }
-                            .distinct()
-                            .take(4)
-                        Triple(stu, docId to feeRef, guardianUids)
-                    }
-                    // Read ALL documents before issuing any write inside the transaction.
-                    val existingFeeById = feeEntries.associate { (_, pair, _) ->
-                        pair.first to tx.get(pair.second).exists()
-                    }
-                    val notifRefsToCheck = buildList {
-                        feeEntries.forEach { (stu, pair, guardianUids) ->
-                            val docId = pair.first
-                            if (existingFeeById[docId] != true) {
-                                (listOf(stu.userId) + guardianUids).forEach { recipientUid ->
-                                    val notifId = FirestoreRepoHelpers.safeDocId("notif_fee", docId, recipientUid)
-                                    add(notifId to db.collection("userNotifications").document(notifId))
-                                }
-                            }
-                        }
-                    }
-                    val existingNotifById = notifRefsToCheck.associate { (notifId, ref) ->
-                        notifId to tx.get(ref).exists()
-                    }
 
-                    var createdInChunk = 0
-                    feeEntries.forEach { (stu, pair, guardianUids) ->
-                        val (docId, ref) = pair
-                        if (existingFeeById[docId] != true) {
-                            createdInChunk++
-                            val payload = mutableMapOf<String, Any>(
-                                "studentUid" to stu.userId,
-                                "studentName" to stu.fullName.ifBlank { "Deportista" },
-                                "groupId" to stu.groupId,
-                                "groupName" to stu.groupName,
-                                "month" to month.toLong(),
-                                "year" to year.toLong(),
-                                "originalAmountPen" to baseAmountPen,
-                                "discountAmountPen" to discountAmountPen.coerceIn(0.0, baseAmountPen),
-                                "discountReason" to discountReason.trim().take(200),
-                                "isScholarshipExempt" to isScholarshipExempt,
-                                "finalAmountPen" to finalAmount,
-                                "dueDate" to dueDate,
-                                "status" to initialStatus,
-                                "paidAtLabel" to if (isScholarshipExempt) FinanceCalculators.todayLimaIso() else "",
-                                "paymentMethod" to if (isScholarshipExempt) PaymentMethodType.SCHOLARSHIP_EXEMPT.name else PaymentMethodType.NONE.name,
-                                "transactionRef" to "",
-                                "receiptNote" to "",
-                                "confirmedByUid" to if (isScholarshipExempt) adminUid else "",
-                                "confirmedByName" to if (isScholarshipExempt) "Beca / Exoneración" else "",
-                                "rejectionReason" to "",
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
+            if (isScholarshipExempt || finalAmount == 0.0) {
+                distinctStudents.forEach { stu ->
+                    val body = mutableMapOf<String, Any?>(
+                        "studentUid" to stu.userId,
+                        "periodKey" to periodKey,
+                        "concept" to baseConcept,
+                        "amountPen" to apiAmountPen,
+                        "dueDate" to dueDate
+                    )
+                    if (stu.groupId.isNotBlank()) body["groupId"] = stu.groupId
+                    val created = FirestoreRepoHelpers.callApi("finance", "payments") {
+                        apiProvider().createStudentFee(body)
+                    }
+                    val feeId = BackendMappers.str(created.item, "id")
+                    if (feeId.isNotBlank()) {
+                        totalCreated++
+                        val _decision = FirestoreRepoHelpers.callApi("finance", "payments") {
+                            apiProvider().decideFeePayment(
+                                feeId,
+                                mapOf(
+                                    "decision" to "APPROVE",
+                                    "idempotencyKey" to "beca_${feeId}"
+                                )
                             )
-                            tx.set(ref, payload)
-                            val studentLabel = stu.fullName.ifBlank { "Deportista" }
-                            (listOf(stu.userId) + guardianUids).forEach { recipientUid ->
-                                val notifId = FirestoreRepoHelpers.safeDocId("notif_fee", docId, recipientUid)
-                                if (existingNotifById[notifId] != true) {
-                                    val isGuardian = recipientUid != stu.userId
-                                    val msg = when {
-                                        isScholarshipExempt && isGuardian ->
-                                            "Se registró la beca/exoneración de $studentLabel para $monthLabel $year."
-                                        isScholarshipExempt ->
-                                            "Se registró tu beca/exoneración para $monthLabel $year."
-                                        isGuardian ->
-                                            "Cuota pendiente de $studentLabel por S/ ${"%.2f".format(finalAmount)} (vence $dueDate)."
-                                        else ->
-                                            "Cuota de S/ ${"%.2f".format(finalAmount)} con vencimiento el $dueDate."
-                                    }
-                                    tx.set(
-                                        db.collection("userNotifications").document(notifId),
-                                        mapOf(
-                                            "recipientUid" to recipientUid,
-                                            "title" to "Nueva cuota $monthLabel $year",
-                                            "message" to msg,
-                                            "category" to NotificationCategory.FINANCIAL.name,
-                                            "isRead" to false,
-                                            "relatedEntityType" to "studentFees",
-                                            "relatedEntityId" to docId,
-                                            "eventDateLabel" to dueDate,
-                                            "dedupeKey" to notifId,
-                                            "targetTab" to "payments",
-                                            "deepLinkEntityId" to docId,
-                                            "createdAt" to FieldValue.serverTimestamp()
-                                        )
-                                    )
-                                }
-                            }
                         }
                     }
-                    if (createdInChunk > 0) {
-                        tx.set(
-                            auditRef,
-                            FirestoreRepoHelpers.auditPayload(
-                                auth = auth,
-                                actorUid = adminUid,
-                                action = "GENERATE_STUDENT_FEES",
-                                entityType = "studentFees",
-                                entityId = "batch_${year}_$month",
-                                newSummary = "Generadas $createdInChunk cuotas $monthLabel $year (S/ $finalAmount)"
-                            )
-                        )
+                }
+            } else {
+                distinctStudents.chunked(500).forEach { chunk ->
+                    val itemsPayload = chunk.map { stu ->
+                        mutableMapOf<String, Any?>(
+                            "studentUid" to stu.userId,
+                            "periodKey" to periodKey,
+                            "concept" to baseConcept,
+                            "amountPen" to apiAmountPen,
+                            "dueDate" to dueDate
+                        ).apply {
+                            if (stu.groupId.isNotBlank()) put("groupId", stu.groupId)
+                        }
                     }
-                    createdInChunk
-                }.await()
-                totalCreated += chunkCreated
+                    val resp = FirestoreRepoHelpers.callApi("finance", "payments") {
+                        apiProvider().createFeesBatch(mapOf("items" to itemsPayload))
+                    }
+                    totalCreated += BackendMappers.lng(resp, "created", default = 0L).toInt()
+                }
             }
+
+            if (totalCreated > 0) {
+                val notifyUids = distinctStudents.flatMap { stu ->
+                    listOf(stu.userId) + linkedGuardianUidsByStudent[stu.userId].orEmpty()
+                }.filter { it.isNotBlank() }.distinct().take(200)
+                if (notifyUids.isNotEmpty()) {
+                    runCatching {
+                        FirestoreRepoHelpers.callApi("notifications", "inbox") {
+                            apiProvider().dispatchNotifications(
+                                mapOf(
+                                    "targetUids" to notifyUids,
+                                    "category" to "FINANCE",
+                                    "title" to "Nueva cuota $monthLabel $year",
+                                    "body" to if (isScholarshipExempt) {
+                                        "Se registró tu beca/exoneración para $monthLabel $year."
+                                    } else {
+                                        "Cuota de S/ ${"%.2f".format(finalAmount)} con vencimiento el $dueDate."
+                                    },
+                                    "referenceType" to "studentFees"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
             Result.success(totalCreated)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "studentFees")
             Result.failure(e)
         }
     }
@@ -568,43 +482,32 @@ class FinanceRepository(
     ): Result<Unit> {
         val finalAmount = FinanceCalculators.computeFinalAmountPen(originalAmountPen, discountAmountPen, isScholarshipExempt)
         return try {
-            val adminUid = requireUid()
-            val batch = db.batch()
-            val updates = mutableMapOf<String, Any>(
-                "originalAmountPen" to originalAmountPen.coerceAtLeast(0.0),
-                "discountAmountPen" to discountAmountPen.coerceIn(0.0, originalAmountPen.coerceAtLeast(0.0)),
-                "discountReason" to discountReason.trim().take(200),
-                "isScholarshipExempt" to isScholarshipExempt,
-                "finalAmountPen" to finalAmount,
-                "dueDate" to dueDate.trim(),
-                "updatedAt" to FieldValue.serverTimestamp()
+            requireUid()
+            val body = mutableMapOf<String, Any?>(
+                "amountPen" to finalAmount.coerceAtLeast(0.01),
+                "dueDate" to dueDate.trim().take(10)
             )
-            if (isScholarshipExempt || finalAmount == 0.0) {
-                updates["status"] = FeeStatus.PAGADO.name
-                updates["paymentMethod"] = PaymentMethodType.SCHOLARSHIP_EXEMPT.name
-                updates["paidAtLabel"] = FinanceCalculators.todayLimaIso()
-                updates["confirmedByUid"] = adminUid
+            if (discountReason.isNotBlank()) {
+                body["concept"] = discountReason.trim().take(160)
             }
-            batch.update(db.collection("studentFees").document(fee.id), updates)
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                mapOf(
-                    "actorUid" to adminUid,
-                    "actorEmail" to auth.currentUser?.email.orEmpty().trim().lowercase(),
-                    "action" to "UPDATE_FEE_TERMS",
-                    "entityType" to "studentFees",
-                    "entityId" to fee.id,
-                    "newSummary" to "${fee.studentName}: S/ $finalAmount (beca=$isScholarshipExempt, vence=$dueDate)",
-                    "outcome" to "SUCCESS",
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
+            FirestoreRepoHelpers.callApi("finance", "payments") {
+                apiProvider().updateFeeTerms(fee.id, body)
+            }
+            if (isScholarshipExempt || finalAmount == 0.0) {
+                FirestoreRepoHelpers.callApi("finance", "payments") {
+                    apiProvider().decideFeePayment(
+                        fee.id,
+                        mapOf(
+                            "decision" to "APPROVE",
+                            "idempotencyKey" to "exempt_${fee.id}"
+                        )
+                    )
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "studentFees/${fee.id}")
             Result.failure(e)
         }
     }
@@ -613,8 +516,8 @@ class FinanceRepository(
         fee: StudentFee,
         approveAsPaid: Boolean,
         paymentMethod: PaymentMethodType,
-        transactionRef: String,
-        adminName: String,
+        @Suppress("unused") transactionRef: String,
+        @Suppress("unused") adminName: String,
         rejectionReason: String = "",
         linkedGuardianUids: List<String> = emptyList()
     ): Result<Unit> {
@@ -628,109 +531,55 @@ class FinanceRepository(
         if (!approveAsPaid && rejectionReason.trim().length < 3) {
             return Result.failure(IllegalArgumentException("Indica el motivo del rechazo para notificar al alumno."))
         }
-        val today = FinanceCalculators.todayLimaIso()
-        val targetStatus = if (approveAsPaid) FeeStatus.PAGADO.name else FeeStatus.RECHAZADO.name
-        val recipients = (listOf(fee.studentUid) + linkedGuardianUids)
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(5)
-        val rejectionTag = System.currentTimeMillis().toString()
-        val monthLabel = FinanceCalculators.monthNameEs(fee.month)
         return try {
-            val adminUid = requireUid()
-            val feeRef = db.collection("studentFees").document(fee.id)
-            val auditRef = db.collection("auditLogs").document(newId("log"))
-            db.runTransaction { tx ->
-                val feeSnap = tx.get(feeRef)
-                if (!feeSnap.exists()) {
-                    throw IllegalStateException("La cuota seleccionada ya no existe.")
-                }
-                val currentStatus = feeSnap.getString("status").orEmpty()
-                if (approveAsPaid && currentStatus == FeeStatus.PAGADO.name) {
-                    throw com.example.util.DuplicateOperationException("Esta cuota ya se encuentra confirmada como pagada.")
-                }
-                val notifTargets = recipients.map { recipientUid ->
-                    val notifId = if (approveAsPaid) {
-                        FirestoreRepoHelpers.safeDocId("notif_pay", fee.id, targetStatus, recipientUid)
-                    } else {
-                        FirestoreRepoHelpers.safeDocId("notif_pay", fee.id, targetStatus, recipientUid, rejectionTag)
-                    }
-                    val notifRef = db.collection("userNotifications").document(notifId)
-                    Triple(recipientUid, notifId, notifRef)
-                }
-                val existingNotifs = notifTargets.associate { (_, notifId, ref) ->
-                    notifId to tx.get(ref).exists()
-                }
-                tx.update(
-                    feeRef,
-                    mapOf(
-                        "status" to targetStatus,
-                        "paymentMethod" to paymentMethod.name,
-                        "transactionRef" to transactionRef.trim().take(120),
-                        "paidAtLabel" to if (approveAsPaid) today else "",
-                        "confirmedByUid" to adminUid,
-                        "confirmedByName" to adminName.trim().take(140),
-                        "rejectionReason" to if (approveAsPaid) "" else rejectionReason.trim().take(400),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                notifTargets.forEach { (recipientUid, notifId, notifRef) ->
-                    if (existingNotifs[notifId] != true) {
-                        val isGuardian = recipientUid != fee.studentUid
-                        val msg = when {
-                            approveAsPaid && isGuardian ->
-                                "La cuota de ${fee.studentName.ifBlank { "tu vinculado" }} de $monthLabel ${fee.year} (S/ ${"%.2f".format(fee.finalAmountPen)}) fue confirmada."
-                            approveAsPaid ->
-                                "Tu cuota de $monthLabel ${fee.year} (S/ ${"%.2f".format(fee.finalAmountPen)}) fue confirmada."
-                            isGuardian ->
-                                "El comprobante de ${fee.studentName.ifBlank { "tu vinculado" }} ($monthLabel ${fee.year}) fue observado: ${rejectionReason.trim()}"
-                            else ->
-                                "Tu comprobante de $monthLabel ${fee.year} fue observado: ${rejectionReason.trim()}"
-                        }
-                        tx.set(
-                            notifRef,
+            requireUid()
+            // Strict schema on backend: ONLY { decision, reason?, idempotencyKey? }
+            val body = linkedMapOf<String, Any?>(
+                "decision" to if (approveAsPaid) "APPROVE" else "REJECT",
+                "idempotencyKey" to "dec_${fee.id}_${if (approveAsPaid) "app" else "rej_${System.currentTimeMillis()}"}"
+            )
+            if (!approveAsPaid) {
+                body["reason"] = rejectionReason.trim().take(240)
+            }
+            FirestoreRepoHelpers.callApi("finance", "payments") {
+                apiProvider().decideFeePayment(fee.id, body)
+            }
+            val recipients = (listOf(fee.studentUid) + linkedGuardianUids)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(5)
+            if (recipients.isNotEmpty()) {
+                val monthLabel = FinanceCalculators.monthNameEs(fee.month)
+                runCatching {
+                    FirestoreRepoHelpers.callApi("notifications", "inbox") {
+                        apiProvider().dispatchNotifications(
                             mapOf(
-                                "recipientUid" to recipientUid,
+                                "targetUids" to recipients,
+                                "category" to "FINANCE",
                                 "title" to if (approveAsPaid) "Pago confirmado" else "Comprobante rechazado",
-                                "message" to msg,
-                                "category" to if (approveAsPaid) NotificationCategory.PAYMENT_CONFIRMATION.name else NotificationCategory.FINANCIAL.name,
-                                "isRead" to false,
-                                "relatedEntityType" to "studentFees",
-                                "relatedEntityId" to fee.id,
-                                "eventDateLabel" to today,
-                                "dedupeKey" to notifId,
-                                "targetTab" to "payments",
-                                "deepLinkEntityId" to fee.id,
-                                "createdAt" to FieldValue.serverTimestamp()
+                                "body" to if (approveAsPaid) {
+                                    "La cuota de ${fee.studentName.ifBlank { "deportista" }} de $monthLabel ${fee.year} (S/ ${"%.2f".format(fee.finalAmountPen)}) fue confirmada."
+                                } else {
+                                    "El comprobante de $monthLabel ${fee.year} fue observado: ${rejectionReason.trim()}"
+                                },
+                                "referenceType" to "studentFees",
+                                "referenceId" to fee.id
                             )
                         )
                     }
                 }
-                tx.set(
-                    auditRef,
-                    FirestoreRepoHelpers.auditPayload(
-                        auth = auth,
-                        actorUid = adminUid,
-                        action = if (approveAsPaid) "APPROVE_STUDENT_FEE" else "REJECT_STUDENT_FEE",
-                        entityType = "studentFees",
-                        entityId = fee.id,
-                        previousSummary = currentStatus,
-                        newSummary = "${fee.studentName} (${fee.month}/${fee.year}) -> $targetStatus"
-                    )
-                )
-            }.await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "studentFees/${fee.id}")
             Result.failure(e)
         }
     }
 
     /**
-     * Student-only receipt submission. Transitions ONLY to EN_REVISION (never PAGADO).
+     * Student/Parent receipt submission. Transitions ONLY to EN_REVISION (never PAGADO).
      */
     suspend fun submitStudentPaymentReceipt(
         fee: StudentFee,
@@ -749,54 +598,24 @@ class FinanceRepository(
             return Result.failure(IllegalArgumentException("Ingresa el número de operación y una nota del comprobante."))
         }
         return try {
-            val uid = requireUid()
-            val feeRef = db.collection("studentFees").document(fee.id)
-            val auditRef = db.collection("auditLogs").document(newId("log"))
-            db.runTransaction { tx ->
-                val feeSnap = tx.get(feeRef)
-                if (!feeSnap.exists()) {
-                    throw IllegalStateException("La cuota seleccionada ya no existe.")
-                }
-                val currentStatus = feeSnap.getString("status").orEmpty()
-                if (currentStatus !in setOf(FeeStatus.PENDIENTE.name, FeeStatus.VENCIDO.name, FeeStatus.RECHAZADO.name)) {
-                    throw IllegalStateException("La cuota en estado $currentStatus no admite envío de comprobante.")
-                }
-                tx.update(
-                    feeRef,
-                    mapOf(
-                        "status" to FeeStatus.EN_REVISION.name,
-                        "paymentMethod" to paymentMethod.name,
-                        "transactionRef" to transactionRef.trim().take(120),
-                        "receiptNote" to receiptNote.trim().take(500),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                tx.set(
-                    auditRef,
-                    FirestoreRepoHelpers.auditPayload(
-                        auth = auth,
-                        actorUid = uid,
-                        action = "SUBMIT_FEE_RECEIPT",
-                        entityType = "studentFees",
-                        entityId = fee.id,
-                        previousSummary = currentStatus,
-                        newSummary = "Comprobante enviado por alumno (${transactionRef.trim().take(40)}) -> EN_REVISION"
-                    )
-                )
-            }.await()
+            requireUid()
+            // Strict schema on backend: ONLY { paymentMethod, receiptReference, receiptUrl?, idempotencyKey? }
+            val body = mapOf<String, Any?>(
+                "paymentMethod" to paymentMethod.name,
+                "receiptReference" to transactionRef.trim().take(120),
+                "idempotencyKey" to "rcpt_${fee.id}_${transactionRef.trim().take(40)}"
+            )
+            FirestoreRepoHelpers.callApi("finance", "payments") {
+                apiProvider().submitFeeReceipt(fee.id, body)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "studentFees/${fee.id}")
             Result.failure(e)
         }
     }
 
-    /**
-     * Non-mutating validation hook delegating backend-verified Izipay confirmations to
-     * [com.example.security.PaymentReconciliationValidator]. Never writes to Firestore.
-     */
     fun validateBackendPaymentConfirmation(
         confirmation: com.example.security.ProviderPaymentConfirmation,
         expectedFeeAmountCents: Long,

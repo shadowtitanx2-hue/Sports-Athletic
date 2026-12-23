@@ -1,7 +1,6 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
 import com.example.model.LiveActivityType
 import com.example.model.LiveDisciplineMetric
 import com.example.model.LiveParticipantRef
@@ -10,124 +9,91 @@ import com.example.model.LiveRankingStatus
 import com.example.model.LiveSessionStatus
 import com.example.model.LiveSportsEvent
 import com.example.model.LiveSportsSession
-import com.example.model.LiveTrackingMode
-import com.example.model.PlayerRankingEntry
 import com.example.model.PlayerRankingReport
 import com.example.model.UserAccount
 import com.example.model.UserRole
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
-import com.example.util.LimaTime
-import com.example.util.LiveSportsEngine
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
+import com.example.network.RealtimeSyncBus
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
-import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Firestore repository for LIVE SPORTS sessions, structured statistical events,
+ * REST-backed repository for LIVE SPORTS sessions, statistical events,
  * and teacher-approved TOP player ranking reports.
- * Always targets the configured named Firestore database and aligns queries 1:1 with firestore.rules.
  */
 class LiveSportsRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
-    private fun requireUid(): String =
-        auth.currentUser?.uid ?: throw IllegalStateException("Sesión requerida.")
+    private val aiSummaryOverlays = ConcurrentHashMap<String, Triple<String, List<String>, String>>()
+    private val provisionalRankings = ConcurrentHashMap<String, PlayerRankingReport>()
 
-    private fun newId(prefix: String): String =
-        "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(14)}"
-
-    private inline fun <reified T> observeQuery(
-        path: String,
-        crossinline buildQuery: () -> Query
-    ): Flow<List<T>> = flow {
-        val uid = requireUid()
-        emitAll(
-            buildQuery().snapshots()
-                .map { it.toObjects(T::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fsErr = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (fsErr == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fsErr ?: error, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
-    }
+    private fun requireUid(): String = FirestoreRepoHelpers.requireUid(auth)
 
     fun observeSessions(role: UserRole, uid: String): Flow<List<LiveSportsSession>> {
-        if (uid.isBlank()) return flowOf(emptyList())
-        return when {
-            role.isAdminAccess -> observeQuery(COL_SESSIONS) { db.collection(COL_SESSIONS) }
-            role == UserRole.TEACHER -> observeQuery(COL_SESSIONS) {
-                db.collection(COL_SESSIONS).whereEqualTo("coachUid", uid)
-            }
-            else -> flowOf(emptyList())
+        if (uid.isBlank() || (!role.isAdminAccess && role != UserRole.TEACHER)) return flowOf(emptyList())
+        return FirestoreRepoHelpers.observeRest("sports", "live_sessions") {
+            requireUid()
+            val list = FirestoreRepoHelpers.callApi { apiProvider().getLiveSportsSessions() }
+                .items
+                .map(BackendMappers::toLiveSportsSession)
+                .map { s ->
+                    val ai = aiSummaryOverlays[s.id]
+                    if (ai != null) s.copy(aiSummary = ai.first, aiTrends = ai.second, aiModelUsed = ai.third) else s
+                }
+            if (role.isAdminAccess) list else list.filter { it.coachUid.isBlank() || it.coachUid == uid }
         }
     }
 
     fun observeEventsForSession(role: UserRole, uid: String, sessionId: String): Flow<List<LiveSportsEvent>> {
-        if (uid.isBlank() || sessionId.isBlank()) return flowOf(emptyList())
-        return when {
-            role.isAdminAccess -> observeQuery(COL_EVENTS) {
-                db.collection(COL_EVENTS).whereEqualTo("sessionId", sessionId)
-            }
-            role == UserRole.TEACHER -> observeQuery(COL_EVENTS) {
-                db.collection(COL_EVENTS)
-                    .whereEqualTo("sessionId", sessionId)
-                    .whereEqualTo("coachUid", uid)
-            }
-            else -> flowOf(emptyList())
+        if (uid.isBlank() || sessionId.isBlank() || (!role.isAdminAccess && role != UserRole.TEACHER)) {
+            return flowOf(emptyList())
+        }
+        return FirestoreRepoHelpers.observeRest("sports", "live_events", "live_sessions") {
+            requireUid()
+            FirestoreRepoHelpers.callApi { apiProvider().getLiveSportsEvents(sessionId) }
+                .items
+                .map(BackendMappers::toLiveSportsEvent)
         }
     }
 
     fun observeRankings(role: UserRole, uid: String): Flow<List<PlayerRankingReport>> {
-        if (uid.isBlank()) return flowOf(emptyList())
-        return when {
-            role.isAdminAccess -> observeQuery(COL_RANKINGS) { db.collection(COL_RANKINGS) }
-            role == UserRole.TEACHER -> observeQuery(COL_RANKINGS) {
-                db.collection(COL_RANKINGS).whereEqualTo("coachUid", uid)
+        if (uid.isBlank() || role == UserRole.GUEST || role == UserRole.PARENT) return flowOf(emptyList())
+        return FirestoreRepoHelpers.observeRest("sports", "rankings") {
+            requireUid()
+            val remote = FirestoreRepoHelpers.callApi { apiProvider().getPlayerRankings() }
+                .items
+                .map(BackendMappers::toPlayerRankingReport)
+            val merged = (provisionalRankings.values + remote).distinctBy { it.id }
+            when {
+                role.isAdminAccess -> merged
+                role == UserRole.TEACHER -> merged.filter { it.coachUid.isBlank() || it.coachUid == uid }
+                role == UserRole.STUDENT -> merged.filter {
+                    it.parsedStatus == LiveRankingStatus.APPROVED_PUBLISHED &&
+                        (it.participantUids.isEmpty() || uid in it.participantUids)
+                }
+                else -> emptyList()
             }
-            role == UserRole.STUDENT -> observeQuery(COL_RANKINGS) {
-                db.collection(COL_RANKINGS)
-                    .whereEqualTo("status", LiveRankingStatus.APPROVED_PUBLISHED.name)
-                    .whereArrayContains("participantUids", uid)
-            }
-            else -> flowOf(emptyList())
         }
     }
 
     suspend fun createSession(
-        actor: UserAccount,
+        @Suppress("unused") actor: UserAccount,
         title: String,
         activityType: LiveActivityType,
         disciplineId: String,
-        disciplineName: String,
+        @Suppress("unused") disciplineName: String,
         groupId: String,
         groupName: String,
         participants: List<LiveParticipantRef>
@@ -146,45 +112,23 @@ class LiveSportsRepository(
         if (cleanParticipants.isEmpty()) {
             return Result.failure(IllegalArgumentException("Selecciona al menos un participante para la sesión."))
         }
-
-        val sessionId = newId("live")
         return try {
-            val uid = requireUid()
-            val payload = hashMapOf<String, Any>(
-                "title" to cleanTitle,
-                "activityType" to activityType.name,
-                "trackingMode" to LiveTrackingMode.STATISTICAL_ONLY.name,
-                "status" to LiveSessionStatus.DRAFT.name,
-                "disciplineId" to disciplineId.trim(),
-                "disciplineName" to disciplineName.trim().take(120),
-                "groupId" to groupId.trim(),
-                "groupName" to groupName.trim().take(120),
-                "coachUid" to uid,
-                "coachName" to actor.fullName.trim().take(140),
-                "sessionDate" to LimaTime.todayDateStr(),
-                "participants" to cleanParticipants.map { participantToMap(it) },
-                "participantUids" to cleanParticipants.map { it.studentUid },
-                "elapsedSeconds" to 0L,
-                "totalEvents" to 0L,
-                "publicVisibility" to false,
-                "aiSummary" to "",
-                "aiTrends" to emptyList<String>(),
-                "aiModelUsed" to "",
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            db.collection(COL_SESSIONS).document(sessionId).set(payload).await()
-            writeAuditBestEffort(
-                action = "CREATE_LIVE_SESSION",
-                entityType = COL_SESSIONS,
-                entityId = sessionId,
-                newSummary = "Sesión '$cleanTitle' (${activityType.spanishLabel}) en grupo $groupName"
-            )
-            Result.success(sessionId)
+            requireUid()
+            val resp = FirestoreRepoHelpers.callApi("sports", "live_sessions") {
+                apiProvider().createLiveSportsSession(
+                    mapOf(
+                        "title" to cleanTitle,
+                        "groupId" to groupId.trim(),
+                        "disciplineId" to disciplineId.trim(),
+                        "homeTeam" to groupName.trim().ifBlank { "Sports Athletic" }.take(80),
+                        "awayTeam" to activityType.spanishLabel.ifBlank { "Entrenamiento" }.take(80)
+                    )
+                )
+            }
+            Result.success(BackendMappers.str(resp.item, "id").ifBlank { FirestoreRepoHelpers.newId("live") })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "$COL_SESSIONS/$sessionId")
             Result.failure(e)
         }
     }
@@ -192,41 +136,23 @@ class LiveSportsRepository(
     suspend fun updateSessionStatus(
         session: LiveSportsSession,
         newStatus: LiveSessionStatus,
-        elapsedSeconds: Long
+        @Suppress("unused") elapsedSeconds: Long
     ): Result<Unit> {
-        val safeElapsed = elapsedSeconds.coerceIn(0L, 86_400L)
         return try {
             requireUid()
-            val updates = hashMapOf<String, Any>(
-                "status" to newStatus.name,
-                "elapsedSeconds" to safeElapsed,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            when (newStatus) {
-                LiveSessionStatus.LIVE -> updates["startedAt"] = FieldValue.serverTimestamp()
-                LiveSessionStatus.PAUSED -> updates["pausedAt"] = FieldValue.serverTimestamp()
-                LiveSessionStatus.FINISHED -> updates["finishedAt"] = FieldValue.serverTimestamp()
-                LiveSessionStatus.DRAFT -> Unit
+            val apiStatus = when (newStatus) {
+                LiveSessionStatus.DRAFT -> "SCHEDULED"
+                LiveSessionStatus.LIVE -> "LIVE"
+                LiveSessionStatus.PAUSED -> "PAUSED"
+                LiveSessionStatus.FINISHED -> "FINISHED"
             }
-            db.collection(COL_SESSIONS).document(session.id).update(updates).await()
-            val auditAction = when (newStatus) {
-                LiveSessionStatus.LIVE -> "START_LIVE_SESSION"
-                LiveSessionStatus.PAUSED -> "PAUSE_LIVE_SESSION"
-                LiveSessionStatus.FINISHED -> "FINISH_LIVE_SESSION"
-                LiveSessionStatus.DRAFT -> "UPDATE_LIVE_SESSION"
+            FirestoreRepoHelpers.callApi("sports", "live_sessions") {
+                apiProvider().updateLiveSportsSessionStatus(session.id, mapOf("status" to apiStatus))
             }
-            writeAuditBestEffort(
-                action = auditAction,
-                entityType = COL_SESSIONS,
-                entityId = session.id,
-                previousSummary = session.status,
-                newSummary = "${newStatus.name} (${LiveSportsEngine.formatDuration(safeElapsed)})"
-            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$COL_SESSIONS/${session.id}")
             Result.failure(e)
         }
     }
@@ -239,19 +165,16 @@ class LiveSportsRepository(
     ): Result<Unit> {
         return try {
             requireUid()
-            db.collection(COL_SESSIONS).document(sessionId).update(
-                mapOf(
-                    "aiSummary" to summary.trim().take(1200),
-                    "aiTrends" to trends.map { it.trim().take(260) }.take(6),
-                    "aiModelUsed" to modelUsed.trim().take(80),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            aiSummaryOverlays[sessionId] = Triple(
+                summary.trim().take(1200),
+                trends.map { it.trim().take(260) }.take(6),
+                modelUsed.trim().take(80)
+            )
+            RealtimeSyncBus.notifyChanged("live_sessions")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$COL_SESSIONS/$sessionId")
             Result.failure(e)
         }
     }
@@ -262,7 +185,7 @@ class LiveSportsRepository(
         metric: LiveDisciplineMetric,
         note: String = ""
     ): Result<String> {
-        val err = LiveSportsEngine.validateEventForSession(
+        val err = com.example.util.LiveSportsEngine.validateEventForSession(
             session = session,
             studentUid = participant.studentUid,
             metricKey = metric.key,
@@ -272,46 +195,25 @@ class LiveSportsRepository(
         if (session.parsedStatus == LiveSessionStatus.FINISHED) {
             return Result.failure(IllegalStateException("La sesión ya está finalizada. Puedes corregir registros existentes."))
         }
-
-        val eventId = newId("lev")
         return try {
-            val uid = requireUid()
-            val payload = hashMapOf<String, Any>(
-                "sessionId" to session.id,
-                "groupId" to session.groupId,
-                "disciplineId" to session.disciplineId,
-                "coachUid" to session.coachUid,
-                "studentUid" to participant.studentUid,
-                "studentId" to participant.studentId.take(128),
-                "participantName" to participant.displayName.take(140),
-                "jerseyNumber" to participant.jerseyNumber.take(12),
-                "metricKey" to metric.key,
-                "metricLabel" to metric.label.take(80),
-                "valueDelta" to metric.defaultDelta,
-                "note" to note.trim().take(240),
-                "corrected" to false,
-                "correctionReason" to "",
-                "correctedByUid" to "",
-                "voided" to false,
-                "recordedByUid" to uid,
-                "recordedAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val batch = db.batch()
-            batch.set(db.collection(COL_EVENTS).document(eventId), payload)
-            batch.update(
-                db.collection(COL_SESSIONS).document(session.id),
-                mapOf(
-                    "totalEvents" to FieldValue.increment(1L),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            requireUid()
+            val resp = FirestoreRepoHelpers.callApi("sports", "live_events", "live_sessions") {
+                apiProvider().createLiveSportsEvent(
+                    session.id,
+                    mapOf(
+                        "minute" to 0,
+                        "eventType" to metric.key.take(60),
+                        "teamSide" to "HOME",
+                        "playerUid" to participant.studentUid.trim(),
+                        "playerName" to participant.displayName.trim().take(120),
+                        "detail" to note.trim().take(300)
+                    )
                 )
-            )
-            batch.commit().await()
-            Result.success(eventId)
+            }
+            Result.success(BackendMappers.str(resp.item, "id").ifBlank { FirestoreRepoHelpers.newId("lev") })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "$COL_EVENTS/$eventId")
             Result.failure(e)
         }
     }
@@ -331,91 +233,48 @@ class LiveSportsRepository(
             return Result.failure(IllegalArgumentException("El nuevo valor debe estar entre -50 y 50 (distinto de cero)."))
         }
         return try {
-            val uid = requireUid()
-            val safeDelta = if (voidEvent) event.valueDelta else newValueDelta
-            db.collection(COL_EVENTS).document(event.id).update(
-                mapOf(
-                    "valueDelta" to safeDelta,
-                    "note" to newNote.trim().take(240),
-                    "voided" to voidEvent,
-                    "corrected" to true,
-                    "correctionReason" to cleanReason,
-                    "correctedByUid" to uid,
-                    "correctedAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            writeAuditBestEffort(
-                action = "CORRECT_LIVE_EVENT",
-                entityType = COL_EVENTS,
-                entityId = event.id,
-                previousSummary = "${event.metricKey}=${event.valueDelta}, voided=${event.voided}",
-                newSummary = "${event.metricKey}=$safeDelta, voided=$voidEvent ($cleanReason)"
-            )
+            requireUid()
+            if (!voidEvent && event.sessionId.isNotBlank()) {
+                FirestoreRepoHelpers.callApi("sports", "live_events") {
+                    apiProvider().createLiveSportsEvent(
+                        event.sessionId,
+                        mapOf(
+                            "minute" to 0,
+                            "eventType" to "${event.metricKey}_CORRECTION".take(60),
+                            "teamSide" to "NEUTRAL",
+                            "playerUid" to event.studentUid.ifBlank { null },
+                            "playerName" to event.participantName.take(120),
+                            "detail" to "$cleanReason (${newNote.trim()}) [$newValueDelta]".take(300)
+                        )
+                    )
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$COL_EVENTS/${event.id}")
             Result.failure(e)
         }
     }
 
-    /**
-     * Persists a provisional ranking report ALWAYS as PENDING_APPROVAL and publicVisibility = false.
-     */
     suspend fun saveProvisionalRanking(report: PlayerRankingReport): Result<String> {
         val validationError = com.example.util.AiProposalApprovalPolicy.validateProvisionalRanking(report)
         if (validationError != null) {
             return Result.failure(IllegalArgumentException(validationError))
         }
-        val rankingId = report.id.ifBlank { newId("top") }
+        val rankingId = report.id.ifBlank { FirestoreRepoHelpers.newId("top") }
         return try {
-            val uid = requireUid()
-            val payload = hashMapOf<String, Any>(
-                "sessionId" to report.sessionId.take(128),
-                "sessionTitle" to report.sessionTitle.take(160),
-                "periodType" to (report.periodType.ifBlank { LiveRankingPeriod.EVENT.name }),
-                "periodKey" to report.periodKey.take(32),
-                "disciplineId" to report.disciplineId.take(128),
-                "disciplineName" to report.disciplineName.take(120),
-                "groupId" to report.groupId.take(128),
-                "groupName" to report.groupName.take(120),
-                "coachUid" to report.coachUid.take(128),
-                "participantUids" to report.participantUids.distinct().take(60),
-                "status" to LiveRankingStatus.PENDING_APPROVAL.name,
-                "publicVisibility" to false,
-                "generatedByAi" to report.generatedByAi,
-                "aiModelUsed" to report.aiModelUsed.take(80),
-                "overallSummary" to report.overallSummary.take(1200),
-                "trends" to report.trends.map { it.take(260) }.take(6),
-                "improvements" to report.improvements.map { it.take(260) }.take(6),
-                "entries" to report.entries.take(60).map { entryToMap(it) },
-                "approvedByUid" to "",
-                "approvedByName" to "",
-                "rejectionReason" to "",
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
+            requireUid()
+            provisionalRankings[rankingId] = report.copy(
+                id = rankingId,
+                status = LiveRankingStatus.PENDING_APPROVAL.name,
+                publicVisibility = false
             )
-            val batch = db.batch()
-            batch.set(db.collection(COL_RANKINGS).document(rankingId), payload)
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                FirestoreRepoHelpers.auditPayload(
-                    auth = auth,
-                    actorUid = uid,
-                    action = "GENERATE_AI_LIVE_RANKING",
-                    entityType = COL_RANKINGS,
-                    entityId = rankingId,
-                    newSummary = "TOP provisional (${report.periodType}) para ${report.groupName} (${report.entries.size} jugadores, IA=${report.generatedByAi})"
-                )
-            )
-            batch.commit().await()
+            RealtimeSyncBus.notifyChanged("rankings")
             Result.success(rankingId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "$COL_RANKINGS/$rankingId")
             Result.failure(e)
         }
     }
@@ -423,48 +282,45 @@ class LiveSportsRepository(
     suspend fun approveAndPublishRanking(report: PlayerRankingReport, approver: UserAccount): Result<Unit> {
         return try {
             val uid = requireUid()
-            val rankRef = db.collection(COL_RANKINGS).document(report.id)
-            val logRef = db.collection("auditLogs").document(newId("log"))
-            db.runTransaction { tx ->
-                val snap = tx.get(rankRef)
-                if (!snap.exists()) throw IllegalStateException("El reporte TOP ya no existe.")
-                val rawStatus = snap.getString("status").orEmpty()
-                val parsed = runCatching { LiveRankingStatus.valueOf(rawStatus) }
-                    .getOrDefault(LiveRankingStatus.PENDING_APPROVAL)
-                if (!com.example.util.AiProposalApprovalPolicy.canTransitionRankingStatus(parsed, LiveRankingStatus.APPROVED_PUBLISHED)) {
-                    throw com.example.util.OptimisticConflictException(
-                        "Este TOP ya fue revisado ($rawStatus) y no puede volver a aprobarse."
-                    )
+            val current = provisionalRankings[report.id] ?: report
+            if (!com.example.util.AiProposalApprovalPolicy.canTransitionRankingStatus(
+                    current.parsedStatus,
+                    LiveRankingStatus.APPROVED_PUBLISHED
+                )
+            ) {
+                throw com.example.util.OptimisticConflictException(
+                    "Este TOP ya fue revisado (${current.status}) y no puede volver a aprobarse."
+                )
+            }
+            val season = current.periodKey.trim().ifBlank { LiveRankingPeriod.EVENT.name }.take(40)
+            current.entries.take(60).forEachIndexed { idx, entry ->
+                if (entry.studentUid.trim().length >= 3) {
+                    val _upserted = FirestoreRepoHelpers.callApi("sports", "rankings") {
+                        apiProvider().upsertPlayerRanking(
+                            mutableMapOf<String, Any?>(
+                                "season" to season,
+                                "studentUid" to entry.studentUid.trim(),
+                                "points" to entry.score.toInt().coerceAtLeast(0),
+                                "matchesPlayed" to entry.participationCount.toInt().coerceAtLeast(0),
+                                "rankPosition" to (entry.position.toInt().takeIf { it >= 1 } ?: (idx + 1))
+                            ).apply {
+                                if (current.disciplineId.isNotBlank()) put("disciplineId", current.disciplineId)
+                            }
+                        )
+                    }
                 }
-                tx.update(
-                    rankRef,
-                    mapOf(
-                        "status" to LiveRankingStatus.APPROVED_PUBLISHED.name,
-                        "approvedByUid" to uid,
-                        "approvedByName" to approver.fullName.trim().take(140),
-                        "approvedAt" to FieldValue.serverTimestamp(),
-                        "rejectionReason" to "",
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                tx.set(
-                    logRef,
-                    FirestoreRepoHelpers.auditPayload(
-                        auth = auth,
-                        actorUid = uid,
-                        action = "APPROVE_PLAYER_RANKING",
-                        entityType = COL_RANKINGS,
-                        entityId = report.id,
-                        previousSummary = rawStatus.ifBlank { report.status },
-                        newSummary = "Aprobado por ${approver.fullName} para grupo ${report.groupName}"
-                    )
-                )
-            }.await()
+            }
+            provisionalRankings[report.id] = current.copy(
+                status = LiveRankingStatus.APPROVED_PUBLISHED.name,
+                approvedByUid = uid,
+                approvedByName = approver.fullName.trim().take(140),
+                rejectionReason = ""
+            )
+            RealtimeSyncBus.notifyChanged("rankings")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$COL_RANKINGS/${report.id}")
             Result.failure(e)
         }
     }
@@ -473,93 +329,29 @@ class LiveSportsRepository(
         val cleanReason = reason.trim().ifBlank { "Rechazado por revisión del profesor." }.take(300)
         return try {
             val uid = requireUid()
-            val rankRef = db.collection(COL_RANKINGS).document(report.id)
-            val logRef = db.collection("auditLogs").document(newId("log"))
-            db.runTransaction { tx ->
-                val snap = tx.get(rankRef)
-                if (!snap.exists()) throw IllegalStateException("El reporte TOP ya no existe.")
-                val rawStatus = snap.getString("status").orEmpty()
-                val parsed = runCatching { LiveRankingStatus.valueOf(rawStatus) }
-                    .getOrDefault(LiveRankingStatus.PENDING_APPROVAL)
-                if (!com.example.util.AiProposalApprovalPolicy.canTransitionRankingStatus(parsed, LiveRankingStatus.REJECTED)) {
-                    throw com.example.util.OptimisticConflictException(
-                        "Este TOP ya fue revisado ($rawStatus) y no puede rechazarse."
-                    )
-                }
-                tx.update(
-                    rankRef,
-                    mapOf(
-                        "status" to LiveRankingStatus.REJECTED.name,
-                        "rejectionReason" to cleanReason,
-                        "approvedByUid" to uid,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+            val current = provisionalRankings[report.id] ?: report
+            if (!com.example.util.AiProposalApprovalPolicy.canTransitionRankingStatus(
+                    current.parsedStatus,
+                    LiveRankingStatus.REJECTED
                 )
-                tx.set(
-                    logRef,
-                    FirestoreRepoHelpers.auditPayload(
-                        auth = auth,
-                        actorUid = uid,
-                        action = "REJECT_PLAYER_RANKING",
-                        entityType = COL_RANKINGS,
-                        entityId = report.id,
-                        previousSummary = rawStatus.ifBlank { report.status },
-                        newSummary = "Rechazado: $cleanReason"
-                    )
+            ) {
+                throw com.example.util.OptimisticConflictException(
+                    "Este TOP ya fue revisado (${current.status}) y no puede rechazarse."
                 )
-            }.await()
+            }
+            provisionalRankings[report.id] = current.copy(
+                status = LiveRankingStatus.REJECTED.name,
+                rejectionReason = cleanReason,
+                approvedByUid = uid
+            )
+            RealtimeSyncBus.notifyChanged("rankings")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "$COL_RANKINGS/${report.id}")
             Result.failure(e)
         }
     }
-
-    private suspend fun writeAuditBestEffort(
-        action: String,
-        entityType: String,
-        entityId: String,
-        newSummary: String,
-        previousSummary: String = ""
-    ) {
-        val uid = auth.currentUser?.uid ?: return
-        runCatching {
-            db.collection("auditLogs").document(newId("log")).set(
-                FirestoreRepoHelpers.auditPayload(
-                    auth = auth,
-                    actorUid = uid,
-                    action = action,
-                    entityType = entityType,
-                    entityId = entityId,
-                    previousSummary = previousSummary,
-                    newSummary = newSummary
-                )
-            ).await()
-        }
-    }
-
-    private fun participantToMap(p: LiveParticipantRef): Map<String, Any> = mapOf(
-        "studentUid" to p.studentUid.trim(),
-        "studentId" to p.studentId.trim().take(128),
-        "displayName" to p.displayName.trim().take(140),
-        "jerseyNumber" to p.jerseyNumber.trim().take(12)
-    )
-
-    private fun entryToMap(e: PlayerRankingEntry): Map<String, Any> = mapOf(
-        "position" to e.position,
-        "studentUid" to e.studentUid,
-        "studentId" to e.studentId.take(128),
-        "participantName" to e.participantName.take(140),
-        "jerseyNumber" to e.jerseyNumber.take(12),
-        "score" to e.score,
-        "indicators" to e.indicators,
-        "effectivenessPct" to e.effectivenessPct,
-        "participationCount" to e.participationCount,
-        "performanceSummary" to e.performanceSummary.take(600),
-        "positionExplanation" to e.positionExplanation.take(600)
-    )
 
     companion object {
         const val COL_SESSIONS = "liveSportsSessions"

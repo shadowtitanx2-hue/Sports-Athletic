@@ -7,10 +7,12 @@ import com.example.model.PlayerRankingReport
 import com.example.model.VideoAnalysisResult
 import com.example.model.VideoAnalysisReviewStatus
 import com.example.model.VideoAnalysisSafetyGuard
+import com.example.network.BackendApiException
 import com.example.security.PaymentOrderStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import java.io.IOException
 import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.Locale
@@ -112,6 +114,14 @@ object SyncAndConflictPolicy {
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
 
+    fun unwrapBackendException(error: Throwable): BackendApiException? =
+        generateSequence(error) { it.cause }
+            .filterIsInstance<BackendApiException>()
+            .firstOrNull()
+
+    fun isTransientBackendHttpCode(httpStatus: Int): Boolean =
+        httpStatus == 408 || httpStatus == 429 || httpStatus == 502 || httpStatus == 503 || httpStatus == 504
+
     fun isTransientFirestoreCode(code: FirebaseFirestoreException.Code): Boolean = when (code) {
         FirebaseFirestoreException.Code.UNAVAILABLE,
         FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
@@ -121,6 +131,8 @@ object SyncAndConflictPolicy {
     }
 
     fun isAuthExpiredError(error: Throwable): Boolean {
+        val be = unwrapBackendException(error)
+        if (be != null && be.httpStatus == 401) return true
         val fs = unwrapFirestoreException(error)
         if (fs != null && fs.code == FirebaseFirestoreException.Code.UNAUTHENTICATED) return true
         val msg = error.message.orEmpty().lowercase(Locale.ROOT)
@@ -132,6 +144,9 @@ object SyncAndConflictPolicy {
     }
 
     fun isOfflineError(error: Throwable): Boolean {
+        val be = unwrapBackendException(error)
+        if (be != null && (be.httpStatus == 502 || be.httpStatus == 503 || be.httpStatus == 504)) return true
+        if (error is IOException && be == null) return true
         val fs = unwrapFirestoreException(error)
         if (fs != null && (
                 fs.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
@@ -143,9 +158,8 @@ object SyncAndConflictPolicy {
     }
 
     /**
-     * Retries ONLY transient Firestore failures with bounded exponential backoff.
-     * Always re-throws coroutine [CancellationException] (when not wrapping a Firestore exception)
-     * and never retries conflicts, duplicates, or permission/validation errors.
+     * Retries ONLY transient network / REST / Firestore failures with bounded exponential backoff.
+     * Always re-throws coroutine [CancellationException] and never retries conflicts or 4xx denials.
      */
     suspend fun <T> runWithSafeRetry(
         maxAttempts: Int = 3,
@@ -159,10 +173,13 @@ object SyncAndConflictPolicy {
                 return block(attempt)
             } catch (e: Throwable) {
                 val fs = unwrapFirestoreException(e)
-                if (fs == null && e is CancellationException) throw e
+                val be = unwrapBackendException(e)
+                if (fs == null && be == null && e is CancellationException) throw e
                 if (e is OptimisticConflictException || e is DuplicateOperationException) throw e
                 lastError = e
-                val retryable = fs != null && isTransientFirestoreCode(fs.code)
+                val retryable = (fs != null && isTransientFirestoreCode(fs.code)) ||
+                    (be != null && isTransientBackendHttpCode(be.httpStatus)) ||
+                    (be == null && e is IOException)
                 if (!retryable || attempt >= attempts) throw e
                 val backoff = initialDelayMs * (1L shl (attempt - 1))
                 delay(backoff.coerceAtMost(2000L))

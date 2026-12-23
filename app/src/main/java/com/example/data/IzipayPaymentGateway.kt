@@ -1,68 +1,53 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
 import com.example.model.IzipayCheckoutSession
 import com.example.model.IzipayPaymentResult
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
 
 class IzipayPaymentGateway(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
-
-    private val functions = com.google.firebase.functions.FirebaseFunctions.getInstance("us-central1")
+    constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
     /**
-     * Calls Cloud Function `createIzipayPaymentSession` securely on the backend,
-     * returning the Krypton V4 formToken for card payments or Yape code authorization.
+     * Requests a checkout session from the backend REST API (`/api/v1/finance/izipay/sessions`).
+     * The backend strictly blocks checkout when `IZIPAY_LIVE_ENABLED=false` (returning HTTP 503 IZIPAY_DISABLED).
      */
     suspend fun createPaymentSession(feeId: String): Result<IzipayCheckoutSession> {
-        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Debes iniciar sesión para realizar un pago."))
+        if (auth.currentUser == null) {
+            return Result.failure(IllegalStateException("Debes iniciar sesión para realizar un pago."))
+        }
         return try {
-            val data = mapOf("feeId" to feeId)
-            val result = functions
-                .getHttpsCallable("createIzipayPaymentSession")
-                .call(data)
-                .await()
-            val map = result.data as? Map<*, *> ?: throw IllegalStateException("Respuesta inválida del servidor de pagos.")
-            val session = IzipayCheckoutSession(
-                orderId = map["orderId"] as? String ?: "",
-                feeId = map["feeId"] as? String ?: feeId,
-                formToken = map["formToken"] as? String ?: "",
-                publicKey = map["publicKey"] as? String ?: "",
-                checkoutUrl = map["checkoutUrl"] as? String ?: "",
-                amountPen = (map["amountPen"] as? Number)?.toDouble() ?: 0.0,
-                currency = map["currency"] as? String ?: "PEN",
-                merchantId = map["merchantId"] as? String ?: "",
-                environment = map["environment"] as? String ?: "TEST"
-            )
-            if (session.formToken.isBlank()) {
-                return Result.failure(IllegalStateException("No se pudo generar el token seguro de pago en Izipay."))
+            val dto = FirestoreRepoHelpers.callApi("finance") {
+                apiProvider().createIzipaySession(mapOf("feeId" to feeId.trim()))
             }
+            val session = IzipayCheckoutSession(
+                orderId = dto.orderId,
+                feeId = feeId.trim(),
+                formToken = dto.transactionId,
+                amountPen = dto.amountPen,
+                currency = dto.currency.ifBlank { "PEN" },
+                environment = "TEST"
+            )
             Result.success(session)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "izipayTransactions")
             Result.failure(e)
         }
     }
 
     /**
-     * Verifies kr-answer and kr-hash signature on the backend via Cloud Function `verifyIzipayPayment`.
+     * Verifies kr-answer and kr-hash signature exclusively on the backend (`/api/v1/finance/izipay/verify`).
      */
     suspend fun verifyPayment(
         feeId: String,
@@ -70,33 +55,34 @@ class IzipayPaymentGateway(
         krAnswer: String,
         krHash: String
     ): Result<IzipayPaymentResult> {
-        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Debes iniciar sesión."))
+        if (auth.currentUser == null) {
+            return Result.failure(IllegalStateException("Debes iniciar sesión."))
+        }
         return try {
-            val data = mapOf(
-                "feeId" to feeId,
-                "orderId" to orderId,
-                "krAnswer" to krAnswer,
-                "krHash" to krHash
+            val dto = FirestoreRepoHelpers.callApi("finance") {
+                apiProvider().verifyIzipayPayment(
+                    mapOf(
+                        "feeId" to feeId.trim(),
+                        "transactionId" to orderId.trim(),
+                        "krAnswer" to krAnswer,
+                        "krHash" to krHash
+                    )
+                )
+            }
+            Result.success(
+                IzipayPaymentResult(
+                    verified = dto.verified,
+                    orderStatus = if (dto.verified) "PAID" else "FAILED",
+                    feeId = feeId.trim(),
+                    transactionId = dto.transactionId,
+                    amountPen = 0.0,
+                    currency = "PEN",
+                    message = if (dto.verified) "Pago verificado en el servidor." else "Verificación rechazada."
+                )
             )
-            val result = functions
-                .getHttpsCallable("verifyIzipayPayment")
-                .call(data)
-                .await()
-            val map = result.data as? Map<*, *> ?: throw IllegalStateException("Respuesta inválida de verificación.")
-            val paymentResult = IzipayPaymentResult(
-                verified = map["verified"] as? Boolean == true,
-                orderStatus = map["orderStatus"] as? String ?: "",
-                feeId = map["feeId"] as? String ?: feeId,
-                transactionId = map["transactionId"] as? String ?: "",
-                amountPen = (map["amountPen"] as? Number)?.toDouble() ?: 0.0,
-                currency = map["currency"] as? String ?: "PEN",
-                message = map["message"] as? String ?: "Procesado correctamente."
-            )
-            Result.success(paymentResult)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "izipayTransactions")
             Result.failure(e)
         }
     }

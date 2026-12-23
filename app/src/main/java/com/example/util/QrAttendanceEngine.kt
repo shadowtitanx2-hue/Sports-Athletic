@@ -11,6 +11,7 @@ import java.security.SecureRandom
 object QrAttendanceEngine {
     const val PAYLOAD_PREFIX = "SALQR"
     const val PAYLOAD_VERSION = "v1"
+    const val PAYLOAD_VERSION_SIGNED = "v2"
     private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private val TOKEN_REGEX = Regex("^[A-Za-z0-9_\\-]{6,64}$")
     private val random = SecureRandom()
@@ -26,20 +27,38 @@ object QrAttendanceEngine {
     fun encodePayload(sessionId: String, tokenId: String): String =
         "$PAYLOAD_PREFIX|$PAYLOAD_VERSION|${sessionId.trim()}|${tokenId.trim()}"
 
+    fun encodeSignedPayload(sessionId: String, tokenId: String, nonce: String, signature: String): String =
+        "$PAYLOAD_PREFIX|$PAYLOAD_VERSION_SIGNED|${sessionId.trim()}|${tokenId.trim()}|${nonce.trim()}|${signature.trim()}"
+
     /**
-     * Accepts either a full `SALQR|v1|sessionId|tokenId` payload or a raw short `tokenId`.
+     * Accepts a signed `SALQR|v2|sessionId|tokenId|nonce|signature` payload,
+     * a `SALQR|v1|sessionId|tokenId` payload, or a raw short `tokenId`.
      */
     fun decodePayload(raw: String): QrCheckInPayload? {
         val clean = raw.trim()
         if (clean.isEmpty()) return null
         if (clean.contains("|")) {
             val parts = clean.split("|")
-            if (parts.size != 4) return null
-            if (parts[0] != PAYLOAD_PREFIX || parts[1] != PAYLOAD_VERSION) return null
-            val sessionId = parts[2].trim()
-            val tokenId = parts[3].trim()
-            if (sessionId.isBlank() || !TOKEN_REGEX.matches(tokenId)) return null
-            return QrCheckInPayload(PAYLOAD_VERSION, sessionId, tokenId)
+            if (parts[0] != PAYLOAD_PREFIX) return null
+            return when {
+                parts.size == 4 && parts[1] == PAYLOAD_VERSION -> {
+                    val sessionId = parts[2].trim()
+                    val tokenId = parts[3].trim()
+                    if (sessionId.isBlank() || !TOKEN_REGEX.matches(tokenId)) return null
+                    QrCheckInPayload(PAYLOAD_VERSION, sessionId, tokenId)
+                }
+                parts.size == 6 && parts[1] == PAYLOAD_VERSION_SIGNED -> {
+                    val sessionId = parts[2].trim()
+                    val tokenId = parts[3].trim()
+                    val nonce = parts[4].trim()
+                    val signature = parts[5].trim()
+                    if (sessionId.isBlank() || !TOKEN_REGEX.matches(tokenId) || nonce.isBlank() || signature.isBlank()) {
+                        return null
+                    }
+                    QrCheckInPayload(PAYLOAD_VERSION_SIGNED, sessionId, tokenId, nonce, signature)
+                }
+                else -> null
+            }
         }
         val normalized = clean.uppercase()
         if (!TOKEN_REGEX.matches(normalized)) return null

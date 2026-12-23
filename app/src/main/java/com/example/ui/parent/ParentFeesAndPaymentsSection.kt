@@ -263,6 +263,7 @@ private fun IzipayCheckoutDialog(
     methodChoice: PaymentMethodChoice,
     onDismiss: () -> Unit
 ) {
+    com.example.security.SecureWindowEffect(enabled = true)
     val context = LocalContext.current
     val gateway = remember(context) { IzipayPaymentGateway(context) }
     val scope = rememberCoroutineScope()

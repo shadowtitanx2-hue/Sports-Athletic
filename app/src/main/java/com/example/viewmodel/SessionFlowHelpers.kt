@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import android.util.Log
 import com.example.model.UiState
+import com.example.network.BackendApiException
 import com.example.util.SalErrorClassifier
 import com.example.util.SyncAndConflictPolicy
 import com.google.firebase.auth.FirebaseAuth
@@ -28,9 +29,9 @@ internal fun isSessionTeardownFor(expectedUid: String): Boolean {
 }
 
 /**
- * Converts a Firestore/repository [Flow] into a [StateFlow] of [UiState], unwrapping
- * [FirebaseFirestoreException] causes, translating errors via [SalErrorClassifier],
- * and dropping only `PERMISSION_DENIED` events emitted strictly after sign-out/switch
+ * Converts a repository [Flow] into a [StateFlow] of [UiState], unwrapping
+ * [BackendApiException] and legacy [FirebaseFirestoreException] causes, translating errors via [SalErrorClassifier],
+ * and dropping only `401/403` / `PERMISSION_DENIED` events emitted strictly after sign-out/switch
  * teardown for [expectedUid]. Active-session errors are always logged and surfaced.
  */
 internal fun <T> Flow<T>.toSafeSessionState(
@@ -42,18 +43,22 @@ internal fun <T> Flow<T>.toSafeSessionState(
 ): StateFlow<UiState<T>> =
     this.map<T, UiState<T>> { UiState.Success(it) }
         .catch { error ->
+            val apiErr = generateSequence(error) { it.cause }
+                .filterIsInstance<BackendApiException>()
+                .firstOrNull()
             val fsErr = SyncAndConflictPolicy.unwrapFirestoreException(error)
-            if (fsErr == null && error is CancellationException) throw error
-            if (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED &&
-                isSessionTeardownFor(expectedUid)
-            ) {
-                Log.d(tag, "Ignored post-teardown PERMISSION_DENIED observing $label")
+            if (apiErr == null && fsErr == null && error is CancellationException) throw error
+            val isAuthTeardownError =
+                (apiErr?.httpStatus == 401 || apiErr?.httpStatus == 403) ||
+                    (fsErr?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED)
+            if (isAuthTeardownError && isSessionTeardownFor(expectedUid)) {
+                Log.d(tag, "Ignored post-teardown auth rejection observing $label")
                 return@catch
             }
-            val root = fsErr ?: error
+            val root = apiErr ?: fsErr ?: error
             val diag = com.example.security.AuthAuditTracer.currentSessionContext()
             com.example.security.AuthAuditTracer.logStructuredFirestoreFailure(
-                operation = "LISTEN",
+                operation = "REST_OBSERVE",
                 collection = label,
                 path = label,
                 repository = tag,

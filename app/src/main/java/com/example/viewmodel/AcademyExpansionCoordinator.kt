@@ -38,7 +38,6 @@ import com.example.security.IzipayConfigValidator
 import com.example.security.SaveIzipayCredentialsRequest
 import com.example.security.VerifyIzipayPaymentRequest
 import com.example.security.VerifyIzipayPaymentResponse
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi

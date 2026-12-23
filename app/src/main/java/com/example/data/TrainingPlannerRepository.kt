@@ -1,43 +1,37 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
 import com.example.model.TrainingBlock
 import com.example.model.TrainingPlan
-import com.example.model.TrainingPlanApprovalStatus
 import com.example.model.TrainingPlanStatus
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
+import com.example.util.LimaTime
 import com.example.util.TrainingPlannerEngine
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
-import java.util.UUID
 
 /**
- * Focused write repository for Phase 1 TRAINING PLANNER targeting the existing
- * `trainingPlans` collection on the named Firestore database.
- * Reads reuse `SportsPerformanceRepository.observeTrainingPlans` so only one listener exists.
+ * REST-backed repository for TRAINING PLANNER (`/api/v1/sports/training-plans`).
  */
 class TrainingPlannerRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
+    constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
-    private fun requireUid(): String =
-        auth.currentUser?.uid ?: throw IllegalStateException("Sesión requerida.")
-
-    private fun newId(prefix: String): String =
-        "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+    private fun toBackendStatus(status: TrainingPlanStatus, isTemplate: Boolean): String = when {
+        isTemplate || status == TrainingPlanStatus.TEMPLATE || status == TrainingPlanStatus.DRAFT -> "DRAFT"
+        status == TrainingPlanStatus.ACTIVE -> "PUBLISHED"
+        status == TrainingPlanStatus.CANCELLED -> "ARCHIVED"
+        status == TrainingPlanStatus.COMPLETED -> "COMPLETED"
+        else -> "PUBLISHED"
+    }
 
     private fun blockToMap(block: TrainingBlock, index: Int): Map<String, Any> {
         val clean = TrainingPlannerEngine.sanitizeBlock(block, index)
@@ -51,32 +45,14 @@ class TrainingPlannerRepository(
             "durationMinutes" to clean.durationMinutes,
             "material" to clean.material,
             "instructions" to clean.instructions,
-            "difficulty" to clean.difficulty,
-            "imageKey" to clean.imageKey,
-            "imageUrl" to clean.imageUrl
+            "difficulty" to clean.difficulty
         )
     }
 
-    private fun auditPayload(
-        actorUid: String,
-        action: String,
-        entityId: String,
-        summary: String
-    ): Map<String, Any> = mapOf(
-        "actorUid" to actorUid,
-        "actorEmail" to auth.currentUser?.email.orEmpty().trim().lowercase(),
-        "action" to action,
-        "entityType" to "trainingPlans",
-        "entityId" to entityId,
-        "newSummary" to summary.trim().take(240),
-        "outcome" to "SUCCESS",
-        "createdAt" to FieldValue.serverTimestamp()
-    )
-
     suspend fun savePlan(
         plan: TrainingPlan,
-        auditAction: String = "SAVE_TRAINING_PLAN",
-        auditSummary: String = ""
+        @Suppress("UNUSED_PARAMETER") auditAction: String = "SAVE_TRAINING_PLAN",
+        @Suppress("UNUSED_PARAMETER") auditSummary: String = ""
     ): Result<String> {
         val validationError = TrainingPlannerEngine.validatePlanForSave(
             plan = plan,
@@ -86,107 +62,67 @@ class TrainingPlannerRepository(
         if (validationError != null) {
             return Result.failure(IllegalArgumentException(validationError))
         }
-        val isCreate = plan.id.isBlank()
-        val id = if (isCreate) newId("plan") else plan.id.trim()
         return try {
-            val actorUid = requireUid()
-            val coachUid = plan.coachUid.ifBlank { actorUid }
+            FirestoreRepoHelpers.requireUid(auth)
             val reindexed = TrainingPlannerEngine.reindexBlocks(plan.blocks)
-            val payload = mutableMapOf<String, Any>(
-                "groupId" to plan.groupId.trim(),
-                "groupName" to plan.groupName.trim().take(120),
-                "disciplineId" to plan.disciplineId.trim().take(120),
-                "disciplineName" to plan.disciplineName.trim().take(120),
-                "coachUid" to coachUid,
-                "coachName" to plan.coachName.trim().take(140),
-                "planDate" to plan.planDate.trim(),
-                "title" to plan.title.trim().take(160),
-                "objective" to plan.objective.trim().take(500),
-                "activitiesSummary" to TrainingPlannerEngine.buildActivitiesSummary(reindexed, plan.activitiesSummary),
-                "instructions" to plan.instructions.trim().take(1500),
-                "durationMinutes" to plan.durationMinutes.coerceIn(
-                    TrainingPlannerEngine.MIN_DURATION_MINUTES,
-                    TrainingPlannerEngine.MAX_DURATION_MINUTES
-                ),
-                "status" to plan.parsedStatus.name,
-                "blocks" to reindexed.mapIndexed { idx, blk -> blockToMap(blk, idx) },
-                "isTemplate" to plan.isTemplate,
-                "templateName" to plan.templateName.trim().take(120),
-                "sourcePlanId" to plan.sourcePlanId.trim().take(128),
-                "aiGenerated" to plan.aiGenerated,
-                "aiModelUsed" to plan.aiModelUsed.trim().take(80),
-                "approvalStatus" to plan.parsedApprovalStatus.name,
-                "approvedByUid" to plan.approvedByUid.trim().take(128),
-                "approvedByName" to plan.approvedByName.trim().take(140),
-                "cancelReason" to plan.cancelReason.trim().take(300),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val batch = db.batch()
-            val docRef = db.collection("trainingPlans").document(id)
-            if (isCreate) {
-                payload["createdAt"] = FieldValue.serverTimestamp()
-                batch.set(docRef, payload)
+            val sessionDate = plan.planDate.trim().take(10).ifBlank { LimaTime.todayDateStr() }
+            val backendStatus = toBackendStatus(plan.parsedStatus, plan.isTemplate)
+            val drills = reindexed.mapIndexed { idx, blk -> blockToMap(blk, idx) }
+
+            val item = if (plan.id.isBlank()) {
+                FirestoreRepoHelpers.callApi("training_plans") {
+                    apiProvider().createTrainingPlan(
+                        mapOf(
+                            "groupId" to plan.groupId.trim(),
+                            "title" to plan.title.trim().take(160),
+                            "objective" to plan.objective.trim().take(400),
+                            "microcycle" to plan.templateName.trim().take(80),
+                            "sessionDate" to sessionDate,
+                            "drills" to drills,
+                            "status" to backendStatus
+                        )
+                    )
+                }.item
             } else {
-                batch.update(docRef, payload)
+                FirestoreRepoHelpers.callApi("training_plans") {
+                    apiProvider().updateTrainingPlan(
+                        plan.id.trim(),
+                        mapOf(
+                            "title" to plan.title.trim().take(160),
+                            "objective" to plan.objective.trim().take(400),
+                            "microcycle" to plan.templateName.trim().take(80),
+                            "sessionDate" to sessionDate,
+                            "drills" to drills,
+                            "status" to backendStatus
+                        )
+                    )
+                }.item
             }
-            val label = auditSummary.ifBlank {
-                "${plan.title.trim()} · ${plan.groupName.trim()} [${plan.parsedStatus.name}]"
-            }
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                auditPayload(actorUid, auditAction, id, label)
-            )
-            batch.commit().await()
-            Result.success(id)
+            Result.success(BackendMappers.str(item, "id", default = plan.id.trim()))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, if (isCreate) OperationType.CREATE else OperationType.UPDATE, "trainingPlans/$id")
             Result.failure(e)
         }
     }
 
     suspend fun approvePlan(
         plan: TrainingPlan,
-        approverName: String,
+        @Suppress("UNUSED_PARAMETER") approverName: String,
         publishActive: Boolean = true
     ): Result<Unit> {
         val id = plan.id.trim()
         if (id.isBlank()) return Result.failure(IllegalArgumentException("Guarda el plan antes de aprobarlo."))
         return try {
-            val actorUid = requireUid()
-            val targetStatus = when {
-                plan.isTemplate -> TrainingPlanStatus.TEMPLATE.name
-                publishActive -> TrainingPlanStatus.ACTIVE.name
-                else -> TrainingPlanStatus.DRAFT.name
+            FirestoreRepoHelpers.requireUid(auth)
+            val targetStatus = if (!plan.isTemplate && publishActive) "PUBLISHED" else "DRAFT"
+            FirestoreRepoHelpers.callApi("training_plans") {
+                apiProvider().updateTrainingPlanStatus(id, mapOf("status" to targetStatus))
             }
-            val batch = db.batch()
-            batch.update(
-                db.collection("trainingPlans").document(id),
-                mapOf(
-                    "status" to targetStatus,
-                    "approvalStatus" to TrainingPlanApprovalStatus.APPROVED.name,
-                    "approvedByUid" to actorUid,
-                    "approvedByName" to approverName.trim().take(140),
-                    "cancelReason" to "",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                auditPayload(
-                    actorUid = actorUid,
-                    action = "APPROVE_TRAINING_PLAN",
-                    entityId = id,
-                    summary = "Aprobado (${targetStatus}): ${plan.title.trim()}"
-                )
-            )
-            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "trainingPlans/$id")
             Result.failure(e)
         }
     }
@@ -199,31 +135,14 @@ class TrainingPlannerRepository(
             return Result.failure(IllegalArgumentException("Indica el motivo de cancelación (mínimo 3 caracteres)."))
         }
         return try {
-            val actorUid = requireUid()
-            val batch = db.batch()
-            batch.update(
-                db.collection("trainingPlans").document(id),
-                mapOf(
-                    "status" to TrainingPlanStatus.CANCELLED.name,
-                    "cancelReason" to cleanReason,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                auditPayload(
-                    actorUid = actorUid,
-                    action = "CANCEL_TRAINING_PLAN",
-                    entityId = id,
-                    summary = "Cancelado: ${plan.title.trim()} · $cleanReason"
-                )
-            )
-            batch.commit().await()
+            FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.callApi("training_plans") {
+                apiProvider().updateTrainingPlanStatus(id, mapOf("status" to "ARCHIVED"))
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "trainingPlans/$id")
             Result.failure(e)
         }
     }
@@ -232,30 +151,14 @@ class TrainingPlannerRepository(
         val id = plan.id.trim()
         if (id.isBlank()) return Result.failure(IllegalArgumentException("Plan no guardado."))
         return try {
-            val actorUid = requireUid()
-            val batch = db.batch()
-            batch.update(
-                db.collection("trainingPlans").document(id),
-                mapOf(
-                    "status" to TrainingPlanStatus.COMPLETED.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                auditPayload(
-                    actorUid = actorUid,
-                    action = "COMPLETE_TRAINING_PLAN",
-                    entityId = id,
-                    summary = "Completado: ${plan.title.trim()} · ${plan.groupName.trim()}"
-                )
-            )
-            batch.commit().await()
+            FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.callApi("training_plans") {
+                apiProvider().updateTrainingPlanStatus(id, mapOf("status" to "COMPLETED"))
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "trainingPlans/$id")
             Result.failure(e)
         }
     }
@@ -264,24 +167,14 @@ class TrainingPlannerRepository(
         val id = plan.id.trim()
         if (id.isBlank()) return Result.failure(IllegalArgumentException("Plan no guardado."))
         return try {
-            val actorUid = requireUid()
-            val batch = db.batch()
-            batch.delete(db.collection("trainingPlans").document(id))
-            batch.set(
-                db.collection("auditLogs").document(newId("log")),
-                auditPayload(
-                    actorUid = actorUid,
-                    action = "DELETE_TRAINING_PLAN",
-                    entityId = id,
-                    summary = "Eliminado: ${plan.title.trim()} (${plan.parsedStatus.name})"
-                )
-            )
-            batch.commit().await()
+            FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.callApi("training_plans") {
+                apiProvider().deleteTrainingPlan(id)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, "trainingPlans/$id")
             Result.failure(e)
         }
     }

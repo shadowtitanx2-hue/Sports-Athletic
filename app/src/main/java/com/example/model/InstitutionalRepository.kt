@@ -2,155 +2,157 @@ package com.example.model
 
 import android.content.Context
 import com.example.data.FirestoreRepoHelpers
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
 
 class InstitutionalRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
     constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
     // --- REVIEWS ---
     fun observeApprovedReviews(): Flow<List<Review>> =
-        FirestoreRepoHelpers.observeQuery<Review>(
-            db.collection("reviews").whereEqualTo("status", ReviewStatus.APPROVED.name)
-        ).map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        FirestoreRepoHelpers.observeRest("institutional", "public") {
+            runCatching {
+                val res = FirestoreRepoHelpers.callApi {
+                    if (auth.currentUser == null) apiProvider().getPublicReviews()
+                    else apiProvider().getReviews()
+                }
+                res.items.map(BackendMappers::toReview)
+                    .filter { it.parsedStatus == ReviewStatus.APPROVED }
+                    .sortedByDescending { it.createdAt?.seconds ?: 0L }
+            }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                emptyList()
+            }
+        }
 
     fun observeAllReviews(): Flow<List<Review>> =
-        FirestoreRepoHelpers.observeQuery<Review>(db.collection("reviews"))
-            .map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        FirestoreRepoHelpers.observeRest("institutional") {
+            val res = FirestoreRepoHelpers.callApi {
+                if (auth.currentUser == null) apiProvider().getPublicReviews()
+                else apiProvider().getReviews()
+            }
+            res.items.map(BackendMappers::toReview)
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
+        }
 
-    suspend fun publishReview(rating: Int, title: String, comment: String, role: String): Result<String> {
-        val id = FirestoreRepoHelpers.newId("rev")
-        return try {
-            val actorUid = FirestoreRepoHelpers.requireUid(auth)
-            val email = auth.currentUser?.email.orEmpty()
-            val batch = db.batch()
-            batch.set(
-                db.collection("reviews").document(id),
+    suspend fun publishReview(
+        rating: Int,
+        title: String,
+        comment: String,
+        @Suppress("UNUSED_PARAMETER") role: String
+    ): Result<String> = try {
+        FirestoreRepoHelpers.requireUid(auth)
+        val combinedComment = listOf(title.trim(), comment.trim())
+            .filter { it.isNotBlank() }
+            .joinToString(" — ")
+            .let { if (it.length < 3) it.padEnd(3, '.') else it }
+            .take(1000)
+        val res = FirestoreRepoHelpers.callApi("institutional", "public") {
+            apiProvider().createReview(
                 mapOf(
-                    "authorUid" to actorUid,
-                    "authorName" to email.substringBefore('@').ifBlank { "Usuario" },
-                    "authorRole" to role.take(32),
                     "rating" to rating.coerceIn(1, 5),
-                    "title" to title.trim().take(120),
-                    "comment" to comment.trim().take(500),
-                    "status" to ReviewStatus.PENDING_MODERATION.name,
-                    "moderationReason" to "",
-                    "moderatedByUid" to "",
-                    "moderatedByName" to "",
-                    "deleteRequested" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+                    "comment" to combinedComment
                 )
             )
-            batch.set(
-                db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-                FirestoreRepoHelpers.auditPayload(auth, actorUid, "PUBLISH_REVIEW", "reviews", id, "Reseña publicada para moderación")
-            )
-            batch.commit().await()
-            Result.success(id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "reviews/$id")
-            Result.failure(e)
         }
+        Result.success(BackendMappers.str(res.item, "id").ifBlank { FirestoreRepoHelpers.newId("rev") })
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
-    suspend fun setReviewStatus(reviewId: String, status: ReviewStatus, reason: String, adminName: String): Result<Unit> = try {
-        val actorUid = FirestoreRepoHelpers.requireUid(auth)
-        val batch = db.batch()
-        batch.update(
-            db.collection("reviews").document(reviewId),
-            mapOf(
-                "status" to status.name,
-                "moderationReason" to reason.trim().take(300),
-                "moderatedByUid" to actorUid,
-                "moderatedByName" to adminName.trim().take(140),
-                "updatedAt" to FieldValue.serverTimestamp()
+    suspend fun setReviewStatus(
+        reviewId: String,
+        status: ReviewStatus,
+        @Suppress("UNUSED_PARAMETER") reason: String,
+        @Suppress("UNUSED_PARAMETER") adminName: String
+    ): Result<Unit> = try {
+        FirestoreRepoHelpers.requireUid(auth)
+        FirestoreRepoHelpers.callApi("institutional", "public") {
+            apiProvider().moderateReview(
+                reviewId.trim(),
+                mapOf("published" to (status == ReviewStatus.APPROVED))
             )
-        )
-        batch.set(
-            db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-            FirestoreRepoHelpers.auditPayload(auth, actorUid, "MODERATE_REVIEW", "reviews", reviewId, "Estado: ${status.name}")
-        )
-        batch.commit().await()
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "reviews/$reviewId")
         Result.failure(e)
     }
 
     // --- COMPLAINTS (LIBRO DE RECLAMACIONES) ---
     fun observeAllComplaints(): Flow<List<Complaint>> =
-        FirestoreRepoHelpers.observeQuery<Complaint>(db.collection("complaints"))
-            .map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        FirestoreRepoHelpers.observeRest("institutional") {
+            FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.callApi { apiProvider().getComplaints() }
+                .items
+                .map(BackendMappers::toComplaint)
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
+        }
 
     fun observeComplaintsForUser(uid: String): Flow<List<Complaint>> =
-        if (uid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery<Complaint>(
-            db.collection("complaints").whereEqualTo("authorUid", uid)
-        ).map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        if (uid.isBlank()) {
+            flowOf(emptyList())
+        } else {
+            FirestoreRepoHelpers.observeRest("institutional") {
+                FirestoreRepoHelpers.requireUid(auth)
+                FirestoreRepoHelpers.callApi { apiProvider().getComplaints() }
+                    .items
+                    .map(BackendMappers::toComplaint)
+                    .filter { it.authorUid == uid }
+                    .sortedByDescending { it.createdAt?.seconds ?: 0L }
+            }
+        }
 
     suspend fun submitComplaint(
-        authorName: String,
-        contactMedium: String,
+        @Suppress("UNUSED_PARAMETER") authorName: String,
+        @Suppress("UNUSED_PARAMETER") contactMedium: String,
         complaintType: ComplaintType,
         incidentDate: String,
         relatedService: String,
         problemDescription: String,
         requestedSolution: String
     ): Result<String> {
-        val id = FirestoreRepoHelpers.newId("cmp")
         val trackingCode = "SAL-REC-${System.currentTimeMillis().toString().takeLast(6)}"
         return try {
-            val actorUid = FirestoreRepoHelpers.requireUid(auth)
-            val batch = db.batch()
-            batch.set(
-                db.collection("complaints").document(id),
-                mapOf(
-                    "trackingCode" to trackingCode,
-                    "authorUid" to actorUid,
-                    "authorName" to authorName.trim().take(140),
-                    "contactMedium" to contactMedium.trim().take(160),
-                    "complaintType" to complaintType.name,
-                    "incidentDate" to incidentDate.trim().take(32),
-                    "relatedService" to relatedService.trim().take(120),
-                    "problemDescription" to problemDescription.trim().take(800),
-                    "requestedSolution" to requestedSolution.trim().take(500),
-                    "status" to ComplaintStatus.RECEIVED.name,
-                    "assignedAdminUid" to "",
-                    "assignedAdminName" to "",
-                    "internalNotes" to "",
-                    "officialResponse" to "",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            FirestoreRepoHelpers.requireUid(auth)
+            val category = when (complaintType) {
+                ComplaintType.CLAIM -> "RECLAMO"
+                ComplaintType.COMPLAINT -> "QUEJA"
+            }
+            val detail = listOfNotNull(
+                relatedService.trim().takeIf { it.isNotBlank() }?.let { "Servicio: $it" },
+                incidentDate.trim().takeIf { it.isNotBlank() }?.let { "Fecha: $it" },
+                problemDescription.trim().takeIf { it.isNotBlank() },
+                requestedSolution.trim().takeIf { it.isNotBlank() }?.let { "Solicitud: $it" }
+            ).joinToString(" | ").let { if (it.length < 5) it.padEnd(5, '.') else it }.take(2000)
+
+            FirestoreRepoHelpers.callApi("institutional") {
+                apiProvider().createComplaint(
+                    mapOf(
+                        "category" to category,
+                        "detail" to detail
+                    )
                 )
-            )
-            batch.set(
-                db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-                FirestoreRepoHelpers.auditPayload(auth, actorUid, "SUBMIT_COMPLAINT", "complaints", id, "Código: $trackingCode")
-            )
-            batch.commit().await()
+            }
             Result.success(trackingCode)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "complaints/$id")
             Result.failure(e)
         }
     }
@@ -160,106 +162,107 @@ class InstitutionalRepository(
         status: ComplaintStatus,
         internalNotes: String,
         officialResponse: String,
-        adminName: String
+        @Suppress("UNUSED_PARAMETER") adminName: String
     ): Result<Unit> = try {
-        val actorUid = FirestoreRepoHelpers.requireUid(auth)
-        val batch = db.batch()
-        batch.update(
-            db.collection("complaints").document(complaintId),
-            mapOf(
-                "status" to status.name,
-                "internalNotes" to internalNotes.trim().take(600),
-                "officialResponse" to officialResponse.trim().take(800),
-                "assignedAdminUid" to actorUid,
-                "assignedAdminName" to adminName.trim().take(140),
-                "updatedAt" to FieldValue.serverTimestamp()
+        FirestoreRepoHelpers.requireUid(auth)
+        val backendStatus = when (status) {
+            ComplaintStatus.RECEIVED, ComplaintStatus.UNDER_REVIEW -> "OPEN"
+            ComplaintStatus.UNDER_INVESTIGATION -> "IN_PROGRESS"
+            ComplaintStatus.ANSWERED, ComplaintStatus.RESOLVED -> "RESOLVED"
+            ComplaintStatus.CLOSED -> "CLOSED"
+        }
+        val notes = listOfNotNull(
+            officialResponse.trim().takeIf { it.isNotBlank() },
+            internalNotes.trim().takeIf { it.isNotBlank() }?.let { "[Interno] $it" }
+        ).joinToString("\n").take(1000)
+
+        FirestoreRepoHelpers.callApi("institutional") {
+            apiProvider().updateComplaint(
+                complaintId.trim(),
+                mapOf(
+                    "status" to backendStatus,
+                    "resolutionNotes" to notes
+                )
             )
-        )
-        batch.set(
-            db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-            FirestoreRepoHelpers.auditPayload(auth, actorUid, "UPDATE_COMPLAINT", "complaints", complaintId, "Estado: ${status.name}")
-        )
-        batch.commit().await()
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "complaints/$complaintId")
         Result.failure(e)
     }
 
     // --- PRIVACY & ACCOUNT REQUESTS ---
     fun observeAllPrivacyRequests(): Flow<List<PrivacyRequest>> =
-        FirestoreRepoHelpers.observeQuery<PrivacyRequest>(db.collection("privacyRequests"))
-            .map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        FirestoreRepoHelpers.observeRest("institutional") {
+            FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.callApi { apiProvider().getPrivacyRequests() }
+                .items
+                .map(BackendMappers::toPrivacyRequest)
+                .sortedByDescending { it.createdAt?.seconds ?: 0L }
+        }
 
     fun observePrivacyRequestsForUser(uid: String): Flow<List<PrivacyRequest>> =
-        if (uid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery<PrivacyRequest>(
-            db.collection("privacyRequests").whereEqualTo("userUid", uid)
-        ).map { list -> list.sortedByDescending { it.createdAt?.seconds ?: 0L } }
+        if (uid.isBlank()) {
+            flowOf(emptyList())
+        } else {
+            FirestoreRepoHelpers.observeRest("institutional") {
+                FirestoreRepoHelpers.requireUid(auth)
+                FirestoreRepoHelpers.callApi { apiProvider().getPrivacyRequests() }
+                    .items
+                    .map(BackendMappers::toPrivacyRequest)
+                    .filter { it.userUid == uid }
+                    .sortedByDescending { it.createdAt?.seconds ?: 0L }
+            }
+        }
 
-    suspend fun submitPrivacyRequest(type: PrivacyRequestType, details: String, user: UserAccount): Result<String> {
-        val id = FirestoreRepoHelpers.newId("prv")
+    suspend fun submitPrivacyRequest(
+        type: PrivacyRequestType,
+        details: String,
+        @Suppress("UNUSED_PARAMETER") user: UserAccount
+    ): Result<String> {
         val trackingCode = "SAL-PRV-${System.currentTimeMillis().toString().takeLast(6)}"
         return try {
-            val actorUid = FirestoreRepoHelpers.requireUid(auth)
-            val batch = db.batch()
-            batch.set(
-                db.collection("privacyRequests").document(id),
-                mapOf(
-                    "trackingCode" to trackingCode,
-                    "userUid" to actorUid,
-                    "userEmail" to user.email.trim().lowercase().take(160),
-                    "userName" to user.fullName.trim().take(140),
-                    "userRole" to user.role.take(32),
-                    "requestType" to type.name,
-                    "status" to PrivacyRequestStatus.PENDING.name,
-                    "details" to details.trim().take(600),
-                    "adminNotes" to "",
-                    "handledByUid" to "",
-                    "handledByName" to "",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+            FirestoreRepoHelpers.requireUid(auth)
+            val backendType = when (type) {
+                PrivacyRequestType.DELETE_DATA,
+                PrivacyRequestType.DELETE_ACCOUNT,
+                PrivacyRequestType.SUSPEND_ACCOUNT -> "DELETION"
+                PrivacyRequestType.REACTIVATE_ACCOUNT -> "CORRECTION"
+            }
+            FirestoreRepoHelpers.callApi("institutional") {
+                apiProvider().createPrivacyRequest(
+                    mapOf(
+                        "requestType" to backendType,
+                        "reason" to "[${type.name}] ${details.trim()}".take(600)
+                    )
                 )
-            )
-            batch.set(
-                db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-                FirestoreRepoHelpers.auditPayload(auth, actorUid, "SUBMIT_PRIVACY_REQUEST", "privacyRequests", id, "Tipo: ${type.name}")
-            )
-            batch.commit().await()
+            }
             Result.success(trackingCode)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "privacyRequests/$id")
             Result.failure(e)
         }
     }
 
-    suspend fun updatePrivacyRequestStatus(requestId: String, status: PrivacyRequestStatus, adminNotes: String, adminName: String): Result<Unit> = try {
-        val actorUid = FirestoreRepoHelpers.requireUid(auth)
-        val batch = db.batch()
-        batch.update(
-            db.collection("privacyRequests").document(requestId),
-            mapOf(
-                "status" to status.name,
-                "adminNotes" to adminNotes.trim().take(600),
-                "handledByUid" to actorUid,
-                "handledByName" to adminName.trim().take(140),
-                "updatedAt" to FieldValue.serverTimestamp()
+    suspend fun updatePrivacyRequestStatus(
+        requestId: String,
+        status: PrivacyRequestStatus,
+        @Suppress("UNUSED_PARAMETER") adminNotes: String,
+        @Suppress("UNUSED_PARAMETER") adminName: String
+    ): Result<Unit> = try {
+        FirestoreRepoHelpers.requireUid(auth)
+        FirestoreRepoHelpers.callApi("institutional") {
+            apiProvider().updatePrivacyRequest(
+                requestId.trim(),
+                mapOf("status" to status.name)
             )
-        )
-        batch.set(
-            db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-            FirestoreRepoHelpers.auditPayload(auth, actorUid, "UPDATE_PRIVACY_REQUEST", "privacyRequests", requestId, "Estado: ${status.name}")
-        )
-        batch.commit().await()
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "privacyRequests/$requestId")
         Result.failure(e)
     }
 }

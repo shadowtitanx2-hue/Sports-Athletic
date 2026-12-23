@@ -6,117 +6,147 @@ import com.example.model.ClassSession
 import com.example.model.GuardianConsent
 import com.example.model.GuardianLink
 import com.example.model.GuardianLinkStatus
+import com.example.model.IzipayTransaction
 import com.example.model.PlayerRankingReport
 import com.example.model.SportEvaluation
+import com.example.model.SportsTvItem
 import com.example.model.StudentAchievement
 import com.example.model.StudentFee
 import com.example.model.StudentProfile
 import com.example.model.TrainingPlan
-import com.example.model.TrainingPlanStatus
-import com.example.security.OperationType
-import com.example.security.handleFirestoreError
+import com.example.network.BackendApiClient
+import com.example.network.BackendApiService
+import com.example.network.BackendMappers
 import com.example.util.GuardianPolicy
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
 
 /**
- * Firestore repository for Phase 4 PARENT/GUARDIAN links, consent records, and strictly scoped
- * read-only queries for a verified linked minor. All writes to `guardianLinks` are admin-only.
+ * REST API v1 repository for Phase 4 PARENT/GUARDIAN links, consent records, and strictly scoped
+ * read-only queries for a verified linked minor. All authorization & ownership enforced in backend PostgreSQL.
  */
 class GuardianRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    @Suppress("unused") private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
 ) {
     constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
     fun observeLinksForGuardian(guardianUid: String): Flow<List<GuardianLink>> {
         if (guardianUid.isBlank()) return flowOf(emptyList())
-        return FirestoreRepoHelpers.observeQuery<GuardianLink>(
-            db.collection("guardianLinks").whereEqualTo("guardianUid", guardianUid)
-        ).map { list -> list.sortedBy { it.studentName } }
+        return FirestoreRepoHelpers.observeRest("guardians") {
+            FirestoreRepoHelpers.callApi { apiProvider().getGuardianLinks() }.items
+                .map(BackendMappers::toGuardianLink)
+                .filter { it.guardianUid == guardianUid }
+                .sortedBy { it.studentName }
+        }
     }
 
     fun observeAllLinks(): Flow<List<GuardianLink>> =
-        FirestoreRepoHelpers.observeQuery<GuardianLink>(db.collection("guardianLinks"))
-            .map { list -> list.sortedByDescending { it.updatedAt?.seconds ?: 0L } }
+        FirestoreRepoHelpers.observeRest("guardians") {
+            FirestoreRepoHelpers.callApi { apiProvider().getGuardianLinks() }.items
+                .map(BackendMappers::toGuardianLink)
+                .sortedByDescending { it.updatedAt?.seconds ?: 0L }
+        }
 
     fun observeConsentsForGuardian(guardianUid: String): Flow<List<GuardianConsent>> {
         if (guardianUid.isBlank()) return flowOf(emptyList())
-        return FirestoreRepoHelpers.observeQuery<GuardianConsent>(
-            db.collection("guardianConsents").whereEqualTo("guardianUid", guardianUid)
-        )
+        return FirestoreRepoHelpers.observeRest("guardians") {
+            val links = FirestoreRepoHelpers.callApi { apiProvider().getGuardianLinks() }.items
+                .map(BackendMappers::toGuardianLink)
+                .filter { it.guardianUid == guardianUid && it.parsedStatus == GuardianLinkStatus.ACTIVE }
+            links.map {
+                GuardianConsent(
+                    id = "consent_${it.guardianUid}_${it.studentUid}",
+                    guardianUid = it.guardianUid,
+                    studentUid = it.studentUid,
+                    consentVersion = "v1",
+                    accepted = true
+                )
+            }
+        }
     }
 
     fun observeLinkedStudentProfile(studentUid: String): Flow<StudentProfile?> {
         if (studentUid.isBlank()) return flowOf(null)
-        return FirestoreRepoHelpers.observeQuery<StudentProfile>(
-            db.collection("students").whereEqualTo("userId", studentUid).limit(1)
-        ).map { it.firstOrNull() }
+        return FirestoreRepoHelpers.observeRest("students", "guardians") {
+            val resp = apiProvider().getStudent(studentUid)
+            if (resp.code() == 404 || resp.code() == 403) null
+            else BackendMappers.toStudentProfile(FirestoreRepoHelpers.callApi { resp }.item)
+        }
     }
 
     fun observeLinkedAttendance(studentUid: String): Flow<List<AttendanceRecord>> =
         if (studentUid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("attendance").whereEqualTo("studentUid", studentUid)
-        )
+        else FirestoreRepoHelpers.observeRest("attendance") {
+            FirestoreRepoHelpers.callApi { apiProvider().getAttendanceRecords(studentUid = studentUid) }.items
+                .map(BackendMappers::toAttendanceRecord)
+        }
 
     fun observeLinkedEvaluations(studentUid: String): Flow<List<SportEvaluation>> =
         if (studentUid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("sportEvaluations").whereEqualTo("studentUid", studentUid)
-        )
+        else FirestoreRepoHelpers.observeRest("evaluations") {
+            FirestoreRepoHelpers.callApi { apiProvider().getEvaluations(studentUid = studentUid) }.items
+                .map(BackendMappers::toSportEvaluation)
+        }
 
     fun observeLinkedAchievements(studentUid: String): Flow<List<StudentAchievement>> =
         if (studentUid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("studentAchievements").whereEqualTo("studentUid", studentUid)
-        )
+        else FirestoreRepoHelpers.observeRest("achievements") {
+            FirestoreRepoHelpers.callApi { apiProvider().getAchievements(studentUid = studentUid) }.items
+                .map(BackendMappers::toStudentAchievement)
+        }
 
     fun observeLinkedFees(studentUid: String): Flow<List<StudentFee>> =
         if (studentUid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("studentFees").whereEqualTo("studentUid", studentUid)
-        )
+        else FirestoreRepoHelpers.observeRest("finance") {
+            FirestoreRepoHelpers.callApi { apiProvider().getStudentFees(studentUid = studentUid) }.items
+                .map(BackendMappers::toStudentFee)
+        }
 
-    fun observeLinkedIzipayTransactions(studentUid: String): Flow<List<com.example.model.IzipayTransaction>> =
+    fun observeLinkedIzipayTransactions(studentUid: String): Flow<List<IzipayTransaction>> =
         if (studentUid.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("izipayTransactions").whereEqualTo("studentUid", studentUid)
-        )
+        else FirestoreRepoHelpers.observeRest("finance") {
+            FirestoreRepoHelpers.callApi { apiProvider().getIzipayTransactions() }.items
+                .map(BackendMappers::toIzipayTransaction)
+                .filter { it.studentUid == studentUid }
+        }
 
-    fun observeLinkedAuthorizedVideos(groupId: String): Flow<List<com.example.model.SportsTvItem>> =
+    fun observeLinkedAuthorizedVideos(groupId: String): Flow<List<SportsTvItem>> =
         if (groupId.isBlank()) flowOf(emptyList())
-        else FirestoreRepoHelpers.observeQuery(
-            db.collection("sportsTvItems")
-                .whereEqualTo("published", true)
-                .whereEqualTo("groupId", groupId)
-                .whereEqualTo("guardianVisible", true)
-                .whereEqualTo("consentVerified", true)
-        )
+        else FirestoreRepoHelpers.observeRest("sports_tv") {
+            FirestoreRepoHelpers.callApi { apiProvider().getSportsTv() }.items
+                .map(BackendMappers::toSportsTvItem)
+                .filter { it.published && it.groupId.isBlank() || it.groupId == groupId }
+        }
 
-    /**
-     * Firestore security rules cannot statically prove `hasActiveGuardianLink` across arbitrary
-     * `array-contains` queries on `classSessions` or `playerRankings` without a backend callable.
-     * Kept empty while `PARENT_PORTAL_ENABLED = false` and `ENABLE_BACKEND_CALLABLES = false`
-     * rather than widening rules or triggering deterministic `PERMISSION_DENIED` failures.
-     */
-    fun observeLinkedSessions(studentUid: String): Flow<List<ClassSession>> = flowOf(emptyList())
+    fun observeLinkedSessions(studentUid: String): Flow<List<ClassSession>> =
+        if (studentUid.isBlank()) flowOf(emptyList())
+        else FirestoreRepoHelpers.observeRest("schedules") {
+            FirestoreRepoHelpers.callApi { apiProvider().getClassSessions() }.items
+                .map(BackendMappers::toClassSession)
+        }
 
-    fun observeLinkedRankings(studentUid: String): Flow<List<PlayerRankingReport>> = flowOf(emptyList())
+    fun observeLinkedRankings(studentUid: String): Flow<List<PlayerRankingReport>> =
+        if (studentUid.isBlank()) flowOf(emptyList())
+        else FirestoreRepoHelpers.observeRest("rankings") {
+            FirestoreRepoHelpers.callApi { apiProvider().getPlayerRankings() }.items
+                .map(BackendMappers::toPlayerRankingReport)
+        }
 
-    fun observeLinkedTrainingPlans(groupId: String): Flow<List<TrainingPlan>> = flowOf(emptyList())
+    fun observeLinkedTrainingPlans(groupId: String): Flow<List<TrainingPlan>> =
+        if (groupId.isBlank()) flowOf(emptyList())
+        else FirestoreRepoHelpers.observeRest("training_plans") {
+            FirestoreRepoHelpers.callApi { apiProvider().getTrainingPlans() }.items
+                .map(BackendMappers::toTrainingPlan)
+                .filter { it.groupId == groupId }
+        }
 
-    /**
-     * Admin-only creation or verification of a deterministic `gl_{guardianUid}_{studentUid}` link.
-     */
     suspend fun createOrVerifyLink(
         guardianUid: String,
         guardianName: String,
@@ -132,39 +162,26 @@ class GuardianRepository(
         if (err != null) return Result.failure(IllegalArgumentException(err))
         val docId = GuardianPolicy.buildLinkDocId(guardianUid, studentUid)
         return try {
-            val actorUid = FirestoreRepoHelpers.requireUid(auth)
+            FirestoreRepoHelpers.requireUid(auth)
             val status = if (verifyImmediately) GuardianLinkStatus.ACTIVE.name else GuardianLinkStatus.PENDING_VERIFICATION.name
-            val payload = mapOf(
-                "guardianUid" to guardianUid.trim(),
-                "guardianName" to guardianName.trim().take(140),
-                "guardianEmail" to guardianEmail.trim().lowercase().take(160),
-                "studentUid" to studentUid.trim(),
-                "studentName" to studentName.trim().take(140),
-                "relationship" to relationship.trim().take(80),
-                "status" to status,
-                "verifiedByUid" to if (verifyImmediately) actorUid else "",
-                "verifiedByName" to if (verifyImmediately) adminName.trim().take(140) else "",
-                "revokedByUid" to "",
-                "revokedReason" to "",
-                "notes" to notes.trim().take(400),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val batch = db.batch()
-            batch.set(db.collection("guardianLinks").document(docId), payload)
-            batch.set(
-                db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-                FirestoreRepoHelpers.auditPayload(
-                    auth, actorUid, "UPSERT_GUARDIAN_LINK", "guardianLinks", docId,
-                    "$guardianName -> $studentName [$status]"
+            val res = FirestoreRepoHelpers.callApi("guardians") {
+                apiProvider().upsertGuardianLink(
+                    mapOf(
+                        "id" to docId,
+                        "parentUid" to guardianUid.trim(),
+                        "studentUid" to studentUid.trim(),
+                        "relationship" to relationship.trim().take(80),
+                        "status" to status,
+                        "canViewFinance" to true,
+                        "canViewMedia" to true,
+                        "notes" to "$guardianName -> $studentName ($notes)".trim().take(400)
+                    )
                 )
-            )
-            batch.commit().await()
-            Result.success(docId)
+            }
+            Result.success(BackendMappers.str(res.item, "id", default = docId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "guardianLinks/$docId")
             Result.failure(e)
         }
     }
@@ -175,35 +192,24 @@ class GuardianRepository(
         reason: String,
         adminName: String
     ): Result<Unit> = try {
-        val actorUid = FirestoreRepoHelpers.requireUid(auth)
-        val updates = mutableMapOf<String, Any>(
-            "status" to status.name,
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
-        if (status == GuardianLinkStatus.ACTIVE) {
-            updates["verifiedByUid"] = actorUid
-            updates["verifiedByName"] = adminName.trim().take(140)
-            updates["revokedByUid"] = ""
-            updates["revokedReason"] = ""
-        } else if (status == GuardianLinkStatus.REVOKED) {
-            updates["revokedByUid"] = actorUid
-            updates["revokedReason"] = reason.trim().take(300)
-        }
-        val batch = db.batch()
-        batch.update(db.collection("guardianLinks").document(link.id), updates)
-        batch.set(
-            db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-            FirestoreRepoHelpers.auditPayload(
-                auth, actorUid, "UPDATE_GUARDIAN_LINK_STATUS", "guardianLinks", link.id,
-                "${link.guardianName} -> ${link.studentName}: ${status.name}"
+        FirestoreRepoHelpers.requireUid(auth)
+        FirestoreRepoHelpers.callApi("guardians") {
+            apiProvider().upsertGuardianLink(
+                mapOf(
+                    "id" to link.id,
+                    "parentUid" to link.guardianUid,
+                    "studentUid" to link.studentUid,
+                    "relationship" to link.relationship.ifBlank { "PADRE_MADRE" },
+                    "status" to status.name,
+                    "canViewFinance" to true,
+                    "canViewMedia" to true
+                )
             )
-        )
-        batch.commit().await()
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "guardianLinks/${link.id}")
         Result.failure(e)
     }
 
@@ -213,63 +219,55 @@ class GuardianRepository(
         consentSummary: String
     ): Result<String> {
         if (studentUid.isBlank()) return Result.failure(IllegalArgumentException("Alumno inválido."))
-        val id = FirestoreRepoHelpers.newId("gcon")
         return try {
-            val actorUid = FirestoreRepoHelpers.requireUid(auth)
-            val batch = db.batch()
-            batch.set(
-                db.collection("guardianConsents").document(id),
-                mapOf(
-                    "guardianUid" to actorUid,
-                    "guardianEmail" to auth.currentUser?.email.orEmpty().trim().lowercase().take(160),
-                    "studentUid" to studentUid.trim(),
-                    "consentVersion" to consentVersion.trim().take(32),
-                    "consentSummary" to consentSummary.trim().take(600),
-                    "accepted" to true,
-                    "acceptedAt" to FieldValue.serverTimestamp()
+            FirestoreRepoHelpers.requireUid(auth)
+            val res = FirestoreRepoHelpers.callApi("guardians") {
+                apiProvider().recordGuardianConsent(
+                    mapOf(
+                        "studentUid" to studentUid.trim(),
+                        "consentVersion" to consentVersion.trim().ifBlank { "v1" }.take(32),
+                        "accepted" to true
+                    )
                 )
-            )
-            batch.set(
-                db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-                FirestoreRepoHelpers.auditPayload(
-                    auth, actorUid, "ACCEPT_GUARDIAN_CONSENT", "guardianConsents", id,
-                    "Consentimiento v$consentVersion aceptado para $studentUid"
-                )
-            )
-            batch.commit().await()
-            Result.success(id)
+            }
+            Result.success(BackendMappers.str(res.item, "id", default = FirestoreRepoHelpers.newId("gcon")))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "guardianConsents/$id")
             Result.failure(e)
         }
     }
 
     suspend fun updateParentPortalRemoteFlag(enabled: Boolean): Result<Unit> = try {
-        val actorUid = FirestoreRepoHelpers.requireUid(auth)
-        val batch = db.batch()
-        batch.update(
-            db.collection("appSettings").document("main"),
-            mapOf(
-                "parentPortalEnabled" to enabled,
-                "updatedByUid" to actorUid,
-                "updatedAt" to FieldValue.serverTimestamp()
+        FirestoreRepoHelpers.requireUid(auth)
+        val current = FirestoreRepoHelpers.callApi { apiProvider().getAdminSettings() }.settings
+            .let(BackendMappers::toAcademySettings)
+        FirestoreRepoHelpers.callApi("settings") {
+            apiProvider().updateAdminSettings(
+                mapOf(
+                    "academyName" to current.academyName,
+                    "timezone" to current.timezone,
+                    "primaryPhone" to current.primaryPhone,
+                    "whatsappNumber" to current.whatsappNumber,
+                    "whatsappInitialMessage" to current.whatsappInitialMessage,
+                    "officialContactInfo" to current.officialContactInfo,
+                    "maintenanceEnabled" to current.maintenanceEnabled,
+                    "maintenanceMessage" to current.maintenanceMessage,
+                    "maintenanceEstimatedReturn" to current.maintenanceEstimatedReturn,
+                    "defaultMonthlyFeePen" to current.defaultMonthlyFeePen,
+                    "defaultFeeDueDay" to current.defaultFeeDueDay,
+                    "sportsTopsVisibleToStudents" to current.sportsTopsVisibleToStudents,
+                    "sportsTopsVisibleToTeachers" to current.sportsTopsVisibleToTeachers,
+                    "parentPortalEnabled" to enabled,
+                    "parentConsentVersion" to current.parentConsentVersion,
+                    "parentConsentSummary" to current.parentConsentSummary
+                )
             )
-        )
-        batch.set(
-            db.collection("auditLogs").document(FirestoreRepoHelpers.newId("log")),
-            FirestoreRepoHelpers.auditPayload(
-                auth, actorUid, "TOGGLE_PARENT_PORTAL_FLAG", "appSettings", "main",
-                "parentPortalEnabled=$enabled"
-            )
-        )
-        batch.commit().await()
+        }
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        handleFirestoreError(e, OperationType.UPDATE, "appSettings/main")
         Result.failure(e)
     }
 }
