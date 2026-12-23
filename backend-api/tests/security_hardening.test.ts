@@ -1210,3 +1210,256 @@ test('TRUST_PROXY seguro, rate limiter por identidad verificada, cobertura estri
   }
 });
 
+test('Recuperación segura de acceso por SUPER_ADMIN: revocación, max_uses=1, expiración, preservación de rol/UID/status, anti-escalación y auditoría sin secreto', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('sa_rec', 'sa.rec@example.invalid', 'Super Admin Rec', 'SUPER_ADMIN', 'ACTIVE', TRUE),
+            ('adm_rec', 'adm.rec@example.invalid', 'Admin Rec', 'ADMIN', 'ACTIVE', TRUE),
+            ('tea_rec', 'tea.rec@example.invalid', 'Teacher Rec', 'TEACHER', 'ACTIVE', TRUE),
+            ('stu_rec', 'stu.rec@example.invalid', 'Student Rec', 'STUDENT', 'ACTIVE', TRUE),
+            ('par_rec', 'par.rec@example.invalid', 'Parent Rec', 'PARENT', 'ACTIVE', TRUE),
+            ('gst_rec', 'gst.rec@example.invalid', 'Guest Rec', 'GUEST', 'ACTIVE', TRUE),
+            ('other_stu', 'other.stu@example.invalid', 'Other Student', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+
+  // Pre-seed two ACTIVE codes for tea_rec + one ACTIVE code for other_stu (must remain untouched!)
+  const oldTeaCode1 = generateSecureAccessCode();
+  const oldTeaCode2 = generateSecureAccessCode();
+  const otherStuCode = generateSecureAccessCode();
+  await db.query(
+    `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+     VALUES ('ac_old_t1', $1, $2, 'TEACHER', 'tea.rec@example.invalid', 'ACTIVE', 5, 0, NOW() + INTERVAL '7 days', 'sa_rec'),
+            ('ac_old_t2', $3, $4, 'TEACHER', 'tea.rec@example.invalid', 'ACTIVE', 5, 0, NOW() + INTERVAL '7 days', 'sa_rec'),
+            ('ac_other_stu', $5, $6, 'STUDENT', 'other.stu@example.invalid', 'ACTIVE', 1, 0, NOW() + INTERVAL '7 days', 'sa_rec')`,
+    [
+      sha256Hex(oldTeaCode1),
+      oldTeaCode1.slice(0, 8),
+      sha256Hex(oldTeaCode2),
+      oldTeaCode2.slice(0, 8),
+      sha256Hex(otherStuCode),
+      otherStuCode.slice(0, 8),
+    ]
+  );
+
+  const actors: Array<[string, string, string, string]> = [
+    ['tok_sa_rec', 'sa_rec', 'sa.rec@example.invalid', 'Super Admin Rec'],
+    ['tok_adm_rec', 'adm_rec', 'adm.rec@example.invalid', 'Admin Rec'],
+    ['tok_tea_rec', 'tea_rec', 'tea.rec@example.invalid', 'Teacher Rec'],
+    ['tok_stu_rec', 'stu_rec', 'stu.rec@example.invalid', 'Student Rec'],
+    ['tok_par_rec', 'par_rec', 'par.rec@example.invalid', 'Parent Rec'],
+    ['tok_gst_rec', 'gst_rec', 'gst.rec@example.invalid', 'Guest Rec'],
+    ['tok_other_stu', 'other_stu', 'other.stu@example.invalid', 'Other Student'],
+  ];
+  for (const [tok, uid, email, displayName] of actors) {
+    verifier.registerToken(tok, {
+      uid,
+      email,
+      emailVerified: true,
+      displayName,
+      tokenIssuedAtSec: 1,
+      expiresAtSec: 9999999999,
+    });
+  }
+
+  const srv = await startServer(db, verifier, {
+    RATE_LIMIT_MAX_REQUESTS: '200',
+    AUTH_RATE_LIMIT_MAX_REQUESTS: '100',
+  });
+  const issuedCodes: string[] = [];
+
+  try {
+    // 1. Only SUPER_ADMIN can invoke POST /users/:uid/reset-access
+    for (const callerTok of ['tok_adm_rec', 'tok_tea_rec', 'tok_stu_rec', 'tok_par_rec']) {
+      const denied = await srv.req('POST', '/api/v1/users/stu_rec/reset-access', callerTok);
+      assert.equal(denied.status, 403);
+    }
+
+    // GUEST cannot be reset
+    const guestReset = await srv.req('POST', '/api/v1/users/gst_rec/reset-access', 'tok_sa_rec');
+    assert.equal(guestReset.status, 400);
+    assert.equal((guestReset.body.error as { code: string }).code, 'GUEST_RESET_NOT_APPLICABLE');
+
+    // 2. SUPER_ADMIN resets TEACHER -> revokes all 2 previous ACTIVE codes, returns CSPRNG code once, max_uses=1, ~24h exp
+    const beforeMs = Date.now();
+    const resetTea = await srv.req('POST', '/api/v1/users/tea_rec/reset-access', 'tok_sa_rec');
+    assert.equal(resetTea.status, 200);
+    assert.equal(resetTea.body.userId, 'tea_rec');
+    assert.equal(resetTea.body.email, 'tea.rec@example.invalid');
+    assert.equal(resetTea.body.role, 'TEACHER');
+    assert.equal(resetTea.body.status, 'ACTIVE');
+    assert.equal(resetTea.body.maxUses, 1);
+    assert.equal(resetTea.body.revokedPreviousCodesCount, 2);
+    const teaNewCode = String(resetTea.body.temporaryAccessCode || '');
+    assert.ok(teaNewCode.length >= 16);
+    issuedCodes.push(teaNewCode);
+    const expDeltaMs = new Date(String(resetTea.body.expiresAt)).getTime() - beforeMs;
+    assert.ok(expDeltaMs > 23 * 3600_000 && expDeltaMs <= 24 * 3600_000 + 60_000);
+
+    // Other users' codes and accounts were NOT touched
+    const otherCodeRow = await db.query<{ status: string }>(
+      "SELECT status FROM admin_access_codes WHERE id = 'ac_other_stu'"
+    );
+    assert.equal(otherCodeRow.rows[0]?.status, 'ACTIVE');
+    const otherUserRow = await db.query<{ must_reset_access_code: boolean; role: string }>(
+      "SELECT must_reset_access_code, role FROM users WHERE uid = 'other_stu'"
+    );
+    assert.equal(otherUserRow.rows[0]?.must_reset_access_code, false);
+    assert.equal(otherUserRow.rows[0]?.role, 'STUDENT');
+
+    // Previous codes for tea_rec are REVOKED and rejected
+    const oldCodesRows = await db.query<{ id: string; status: string }>(
+      "SELECT id, status FROM admin_access_codes WHERE id IN ('ac_old_t1', 'ac_old_t2')"
+    );
+    assert.ok(oldCodesRows.rows.every((r) => r.status === 'REVOKED'));
+    const oldFail = await srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_tea_rec', {
+      code: oldTeaCode1,
+    });
+    assert.equal(oldFail.status, 403);
+    assert.equal((oldFail.body.error as { code: string }).code, 'INVALID_ACCESS_CODE');
+
+    // Session ensure reflects mustResetAccessCode=true until verified
+    const ensureBefore = await srv.req('POST', '/api/v1/auth/session/ensure', 'tok_tea_rec');
+    assert.equal(ensureBefore.status, 200);
+    assert.equal(ensureBefore.body.mustResetAccessCode, true);
+    assert.equal(ensureBefore.body.role, 'TEACHER');
+
+    // 3. TEACHER verifies with /auth/recovery-code/verify concurrently -> strictly 1 success, others fail
+    const concTea = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_tea_rec', { code: teaNewCode })
+      )
+    );
+    assert.equal(concTea.filter((r) => r.status === 200).length, 1);
+    assert.equal(concTea.filter((r) => r.status === 403).length, 3);
+
+    // Explicit reuse after single use fails
+    const reuseTea = await srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_tea_rec', {
+      code: teaNewCode,
+    });
+    assert.equal(reuseTea.status, 403);
+
+    // Teacher uid, email, role, status remain intact and mustResetAccessCode is now false
+    const ensureAfterTea = await srv.req('POST', '/api/v1/auth/session/ensure', 'tok_tea_rec');
+    assert.equal(ensureAfterTea.status, 200);
+    assert.equal(ensureAfterTea.body.mustResetAccessCode, false);
+    assert.equal(ensureAfterTea.body.role, 'TEACHER');
+    assert.equal(ensureAfterTea.body.status, 'ACTIVE');
+
+    // 4. STUDENT verifies via /auth/first-access-setup when reset
+    const resetStu = await srv.req('POST', '/api/v1/users/stu_rec/reset-access', 'tok_sa_rec');
+    assert.equal(resetStu.status, 200);
+    const stuCode = String(resetStu.body.temporaryAccessCode);
+    issuedCodes.push(stuCode);
+
+    const stuVerify = await srv.req('POST', '/api/v1/auth/first-access-setup', 'tok_stu_rec', {
+      code: stuCode,
+    });
+    assert.equal(stuVerify.status, 200);
+    assert.equal(stuVerify.body.role, 'STUDENT');
+    assert.equal(stuVerify.body.mustResetAccessCode, false);
+
+    // Reuse via first-access-setup with clean must_reset_access_code -> cannot re-elevate; cannot claim ADMIN invite either
+    const createTeaInvite = await srv.req('POST', '/api/v1/auth/invites', 'tok_sa_rec', {
+      email: 'stu.rec@example.invalid',
+      invitedName: 'Teacher Escalation Attempt',
+      role: 'TEACHER',
+    });
+    assert.equal(createTeaInvite.status, 201);
+    const escInviteCode = String(createTeaInvite.body.oneTimeAccessCode);
+    const escClaim = await srv.req('POST', '/api/v1/auth/invites/claim', 'tok_stu_rec', {
+      code: escInviteCode,
+    });
+    assert.equal(escClaim.status, 409);
+    assert.equal((escClaim.body.error as { code: string }).code, 'USER_ALREADY_EXISTS');
+
+    // 5. PARENT reset & expired code check
+    const resetPar = await srv.req('POST', '/api/v1/users/par_rec/reset-access', 'tok_sa_rec');
+    assert.equal(resetPar.status, 200);
+    const parCode = String(resetPar.body.temporaryAccessCode);
+    const parCodeId = String(resetPar.body.codeId);
+    issuedCodes.push(parCode);
+
+    await db.query("UPDATE admin_access_codes SET expires_at = NOW() - INTERVAL '5 minutes' WHERE id = $1", [
+      parCodeId,
+    ]);
+    const parExpired = await srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_par_rec', {
+      code: parCode,
+    });
+    assert.equal(parExpired.status, 403);
+    assert.equal((parExpired.body.error as { code: string }).code, 'INVALID_ACCESS_CODE');
+
+    // Regenerate for parent & succeed
+    const resetPar2 = await srv.req('POST', '/api/v1/users/par_rec/reset-access', 'tok_sa_rec');
+    assert.equal(resetPar2.status, 200);
+    const parCode2 = String(resetPar2.body.temporaryAccessCode);
+    issuedCodes.push(parCode2);
+    const parOk = await srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_par_rec', {
+      code: parCode2,
+    });
+    assert.equal(parOk.status, 200);
+    assert.equal(parOk.body.role, 'PARENT');
+
+    // 6. ADMIN reset -> verified via /auth/admin-access-codes/verify; non-admin cannot use ADMIN code
+    const resetAdm = await srv.req('POST', '/api/v1/users/adm_rec/reset-access', 'tok_sa_rec');
+    assert.equal(resetAdm.status, 200);
+    const admCode = String(resetAdm.body.temporaryAccessCode);
+    issuedCodes.push(admCode);
+
+    // TEACHER attempting to verify ADMIN's code via either endpoint fails
+    const teaUsingAdmCode = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_tea_rec', {
+      code: admCode,
+    });
+    assert.equal(teaUsingAdmCode.status, 403);
+    const teaUsingAdmRec = await srv.req('POST', '/api/v1/auth/recovery-code/verify', 'tok_tea_rec', {
+      code: admCode,
+    });
+    assert.equal(teaUsingAdmRec.status, 403);
+
+    const admOk = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_rec', {
+      code: admCode,
+    });
+    assert.equal(admOk.status, 200);
+    assert.equal(admOk.body.consumed, true);
+
+    const admReuse = await srv.req('POST', '/api/v1/auth/admin-access-codes/verify', 'tok_adm_rec', {
+      code: admCode,
+    });
+    assert.equal(admReuse.status, 403);
+
+    const admProfile = await srv.req('GET', '/api/v1/auth/profile', 'tok_adm_rec');
+    assert.equal(admProfile.status, 200);
+    assert.equal((admProfile.body.user as { must_reset_access_code: boolean }).must_reset_access_code, false);
+    assert.equal((admProfile.body.user as { role: string }).role, 'ADMIN');
+
+    // 7. Audit logs contain reset, verify, failed recovery, and ZERO plaintext codes
+    const auditRows = await db.query<{
+      actor_uid: string;
+      action: string;
+      entity_id: string;
+      outcome: string;
+      previous_summary: string;
+      new_summary: string;
+    }>('SELECT actor_uid, action, entity_id, outcome, previous_summary, new_summary FROM audit_logs');
+    const actionOutcomes = new Set(auditRows.rows.map((r) => `${r.action}:${r.outcome}`));
+    assert.ok(actionOutcomes.has('RESET_USER_ACCESS:SUCCESS'));
+    assert.ok(actionOutcomes.has('VERIFY_RECOVERY_CODE:SUCCESS'));
+    assert.ok(actionOutcomes.has('FAILED_RECOVERY_CODE:DENIED'));
+    assert.ok(actionOutcomes.has('VERIFY_ADMIN_ACCESS_CODE:SUCCESS'));
+
+    for (const row of auditRows.rows) {
+      for (const secret of [...issuedCodes, oldTeaCode1, oldTeaCode2, otherStuCode]) {
+        assert.ok(!row.new_summary.includes(secret), 'Plaintext recovery code leaked in new_summary');
+        assert.ok(!row.previous_summary.includes(secret), 'Plaintext recovery code leaked in previous_summary');
+      }
+    }
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+

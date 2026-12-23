@@ -92,6 +92,7 @@ export function createApp(deps: AppDependencies): Express {
     const p = req.path;
     if (p === '/auth/session/ensure' && req.method === 'POST') return true;
     if (p === '/auth/first-access-setup' && req.method === 'POST') return true;
+    if (p === '/auth/recovery-code/verify' && req.method === 'POST') return true;
     if (p === '/auth/invites' && req.method === 'POST') return true;
     if (/^\/auth\/invites\/(validate|claim)$/.test(p) && req.method === 'POST') return true;
     if (/^\/auth\/invites\/[^/]+\/(regenerate|revoke)$/.test(p) && req.method === 'POST') return true;

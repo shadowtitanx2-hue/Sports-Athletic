@@ -763,31 +763,61 @@ export function createExtendedRoutes(
     }
   });
 
-  router.post('/users/:uid/reset-access', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res, next) => {
+  router.post('/users/:uid/reset-access', requireActiveUser, requireRoles('SUPER_ADMIN'), async (req, res, next) => {
     try {
       const targetUid = String(req.params.uid);
       const responsePayload = await db.transaction(async (tx) => {
-        const { rows } = await tx.query<{ uid: string; email: string; display_name: string; role: string }>(
-          'SELECT uid, email, display_name, role FROM users WHERE uid = $1 FOR UPDATE',
-          [targetUid]
-        );
+        const { rows } = await tx.query<{
+          uid: string;
+          email: string;
+          display_name: string;
+          role: string;
+          status: string;
+        }>('SELECT uid, email, display_name, role, status FROM users WHERE uid = $1 FOR UPDATE', [targetUid]);
         const target = rows[0];
         if (!target) throw Errors.notFound('Usuario no encontrado.');
-        if (target.role === 'SUPER_ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
-          throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'Solo SUPER_ADMIN puede restablecer su propio acceso.');
+        if (target.role === 'GUEST') {
+          throw Errors.badRequest(
+            'GUEST_RESET_NOT_APPLICABLE',
+            'Las cuentas GUEST no cuentan con acceso institucional asignado para restablecer.'
+          );
         }
-        if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN' && targetUid !== req.userCtx!.uid) {
-          throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede restablecer accesos de otros administradores.');
-        }
+
+        const revokeRes = await tx.query(
+          `UPDATE admin_access_codes
+           SET status = 'REVOKED'
+           WHERE LOWER(target_email) = LOWER($1)
+             AND status = 'ACTIVE'`,
+          [target.email]
+        );
+        const revokedPreviousCodesCount = revokeRes.rowCount ?? 0;
+
+        await tx.query(
+          'UPDATE users SET must_reset_access_code = TRUE, updated_at = NOW() WHERE uid = $1',
+          [targetUid]
+        );
+
         const tempCode = generateSecureAccessCode();
         const id = newId('ac');
         const roleForCode = target.role === 'SUPER_ADMIN' ? 'ADMIN' : target.role;
-        const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+        const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
         await tx.query(
-          `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, target_name, max_uses, expires_at, created_by_uid)
-           VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8)`,
-          [id, sha256Hex(tempCode), tempCode.slice(0, 8), roleForCode, target.email.toLowerCase(), target.display_name, expiresAt, req.userCtx!.uid]
+          `INSERT INTO admin_access_codes (
+             id, code_hash, code_prefix, role, target_email, target_name,
+             max_uses, uses_count, status, expires_at, created_by_uid
+           ) VALUES ($1, $2, $3, $4, $5, $6, 1, 0, 'ACTIVE', $7, $8)`,
+          [
+            id,
+            sha256Hex(tempCode),
+            tempCode.slice(0, 8),
+            roleForCode,
+            target.email.toLowerCase(),
+            target.display_name,
+            expiresAt,
+            req.userCtx!.uid,
+          ]
         );
+
         await recordAuditLog(tx, {
           actorUid: req.userCtx!.uid,
           actorEmail: req.userCtx!.email,
@@ -795,10 +825,24 @@ export function createExtendedRoutes(
           action: 'RESET_USER_ACCESS',
           entityType: 'USER',
           entityId: targetUid,
-          newSummary: `Código temporal generado id=${id} para ${target.email}`,
+          outcome: 'SUCCESS',
+          previousSummary: `role=${target.role} status=${target.status} revokedCodes=${revokedPreviousCodesCount}`,
+          newSummary: `Código único de recuperación id=${id} emitido para ${target.email} maxUses=1 expira=${expiresAt}`,
           correlationId: req.correlationId,
         });
-        return { userId: targetUid, email: target.email, fullName: target.display_name, temporaryAccessCode: tempCode };
+
+        return {
+          userId: targetUid,
+          email: target.email,
+          fullName: target.display_name,
+          role: target.role,
+          status: target.status,
+          codeId: id,
+          temporaryAccessCode: tempCode,
+          maxUses: 1,
+          expiresAt,
+          revokedPreviousCodesCount,
+        };
       });
       res.json(responsePayload);
     } catch (err) {

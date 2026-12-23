@@ -115,7 +115,7 @@ internal object BackendMappers {
             groupId = str(m, "group_id", "groupId"),
             disciplineId = str(m, "discipline_id", "disciplineId"),
             categoryId = str(m, "category_id", "categoryId"),
-            mustResetAccessCode = bool(m, "mustResetAccessCode"),
+            mustResetAccessCode = bool(m, "mustResetAccessCode", "must_reset_access_code"),
             lastLoginAt = ts(m, "last_login_at", "lastLoginAt"),
             createdAt = ts(m, "created_at", "createdAt"),
             updatedAt = ts(m, "updated_at", "updatedAt")

@@ -344,6 +344,16 @@ fun UserAccountManagementCard(
                                 Text("Editar")
                             }
                         }
+                        if (callerIsSuperAdmin && user.parsedRole != UserRole.GUEST) {
+                            TextButton(
+                                onClick = onResetAccess,
+                                modifier = Modifier.testTag("reset_access_button_${user.userId}")
+                            ) {
+                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Restablecer acceso y generar nuevo código")
+                            }
+                        }
                     }
                 }
                 isTargetAdminProtected -> {
@@ -390,10 +400,15 @@ fun UserAccountManagementCard(
                                 }
                             }
                         }
-                        TextButton(onClick = onResetAccess) {
-                            Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Restablecer acceso")
+                        if (callerIsSuperAdmin && user.parsedRole != UserRole.GUEST) {
+                            TextButton(
+                                onClick = onResetAccess,
+                                modifier = Modifier.testTag("reset_access_button_${user.userId}")
+                            ) {
+                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Restablecer acceso y generar nuevo código")
+                            }
                         }
                     }
                 }

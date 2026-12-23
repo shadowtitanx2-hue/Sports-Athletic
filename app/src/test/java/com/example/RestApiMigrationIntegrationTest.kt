@@ -21,9 +21,22 @@ import com.example.network.IdTokenProvider
 import com.example.network.RealtimeSyncBus
 import com.example.network.isPublicApiPath
 import com.example.network.isSecureTransport
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.AuthProfileRepository
+import com.example.security.ActiveSessionGuard
+import com.example.security.ActiveSessionSnapshot
 import com.example.security.AuthAuditTracer
 import com.example.security.AuthSecurityHelpers
+import com.example.security.CloudFunctionsConfig
+import com.example.security.FeatureFlags
 import com.example.security.PortalDestination
+import com.example.security.SessionAction
+import com.example.security.SessionProfileLoadState
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -63,6 +76,30 @@ class RestApiMigrationIntegrationTest {
     fun tearDown() {
         BackendApiClient.setTestConfiguration(null, null)
         server.shutdown()
+    }
+
+    private fun buildTestRepo(
+        uid: String,
+        tokenProvider: IdTokenProvider
+    ): AuthProfileRepository {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(
+                context,
+                FirebaseOptions.Builder()
+                    .setApplicationId("1:123456789012:android:testappid")
+                    .setApiKey("test-api-key-only")
+                    .setProjectId("test-sports-project")
+                    .build()
+            )
+        }
+        return AuthProfileRepository(
+            db = FirebaseFirestore.getInstance(),
+            auth = FirebaseAuth.getInstance(),
+            apiProvider = { buildService(tokenProvider = tokenProvider) },
+            currentUidProvider = { uid },
+            currentDisplayNameProvider = { "Usuario Test" }
+        )
     }
 
     private fun buildService(
@@ -592,5 +629,182 @@ class RestApiMigrationIntegrationTest {
         } catch (ex: IllegalArgumentException) {
             assertTrue(ex.message.orEmpty().contains("HTTPS"))
         }
+    }
+
+    @Test
+    fun accessRecoveryReset_requiresSuperAdminGuard_andParsesResponse() = runBlocking {
+        val superAdminUser = UserAccount(
+            userId = "sa_1",
+            email = "eltails9000@gmail.com",
+            role = UserRole.SUPER_ADMIN.name,
+            status = AccountStatus.ACTIVE.name
+        )
+        val regularAdmin = UserAccount(
+            userId = "adm_1",
+            email = "adm@example.invalid",
+            role = UserRole.ADMIN.name,
+            status = AccountStatus.ACTIVE.name
+        )
+        val teacher = UserAccount(
+            userId = "tea_1",
+            email = "tea@example.invalid",
+            role = UserRole.TEACHER.name,
+            status = AccountStatus.ACTIVE.name
+        )
+        val superSnap = ActiveSessionSnapshot(
+            authUid = "sa_1",
+            authEmail = "eltails9000@gmail.com",
+            emailVerified = true,
+            isSessionTransitioning = false,
+            profileLoadState = SessionProfileLoadState.LOADED,
+            loadedAccount = superAdminUser
+        )
+        assertTrue(ActiveSessionGuard.authorize(superSnap, SessionAction.MANAGE_SUPER_ADMIN_ONLY, false).isAllowed)
+        assertFalse(
+            ActiveSessionGuard.authorize(
+                superSnap.copy(authUid = "adm_1", authEmail = "adm@example.invalid", loadedAccount = regularAdmin),
+                SessionAction.MANAGE_SUPER_ADMIN_ONLY,
+                false
+            ).isAllowed
+        )
+        assertFalse(
+            ActiveSessionGuard.authorize(
+                superSnap.copy(authUid = "tea_1", authEmail = "tea@example.invalid", loadedAccount = teacher),
+                SessionAction.MANAGE_SUPER_ADMIN_ONLY,
+                false
+            ).isAllowed
+        )
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "userId": "tea_1",
+                      "email": "tea@example.invalid",
+                      "fullName": "Coach Prueba",
+                      "role": "TEACHER",
+                      "status": "ACTIVE",
+                      "codeId": "ac_rec_1",
+                      "temporaryAccessCode": "SAL-REC1-TEST",
+                      "maxUses": 1,
+                      "expiresAt": "2026-12-24T12:00:00.000Z",
+                      "revokedPreviousCodesCount": 2
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = buildTestRepo(uid = "sa_1") { "jwt_super_admin" }
+
+        val res = repo.resetUserAccess("tea_1")
+        assertTrue(res.isSuccess)
+        val data = res.getOrThrow()
+        assertEquals("tea_1", data.userId)
+        assertEquals("TEACHER", data.role)
+        assertEquals("SAL-REC1-TEST", data.temporaryAccessCode)
+        assertEquals(2, data.revokedPreviousCodesCount)
+
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/v1/users/tea_1/reset-access", req.path)
+    }
+
+    @Test
+    fun recoveryVerification_routesNonAdminToRecoveryEndpoint_adminToAdminVerify_andMapsSnakeCaseFlag() = runBlocking {
+        val mapped = BackendMappers.toUserAccount(
+            mapOf(
+                "uid" to "stu_rec",
+                "email" to "stu@example.invalid",
+                "role" to "STUDENT",
+                "status" to "ACTIVE",
+                "must_reset_access_code" to true
+            )
+        )
+        assertTrue(mapped.mustResetAccessCode)
+        assertEquals(UserRole.STUDENT, mapped.parsedRole)
+
+        // 1. Existing TEACHER with must_reset_access_code = true -> /auth/recovery-code/verify (never /auth/invites/claim)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "user": {
+                        "uid": "tea_rec",
+                        "email": "tea@example.invalid",
+                        "display_name": "Profesor Uno",
+                        "role": "TEACHER",
+                        "status": "ACTIVE",
+                        "must_reset_access_code": true
+                      }
+                    }
+                    """.trimIndent()
+                )
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"verified":true,"codeId":"ac_rec_2","uid":"tea_rec","role":"TEACHER","mustResetAccessCode":false}""")
+        )
+
+        val teacherRepo = buildTestRepo(uid = "tea_rec") { "jwt_teacher" }
+        val teaRes = teacherRepo.completeFirstAccessSetup("SAL-TEACH-9988")
+        assertTrue(teaRes.isSuccess)
+
+        assertEquals("/api/v1/auth/profile", server.takeRequest().path)
+        val teaVerifyReq = server.takeRequest()
+        assertEquals("POST", teaVerifyReq.method)
+        assertEquals("/api/v1/auth/recovery-code/verify", teaVerifyReq.path)
+
+        // 2. Existing ADMIN -> routes strictly to /auth/admin-access-codes/verify
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "user": {
+                        "uid": "adm_rec",
+                        "email": "adm@example.invalid",
+                        "display_name": "Admin Uno",
+                        "role": "ADMIN",
+                        "status": "ACTIVE",
+                        "must_reset_access_code": true
+                      }
+                    }
+                    """.trimIndent()
+                )
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"verified":true,"codeId":"ac_adm_2","role":"ADMIN","consumed":true}""")
+        )
+
+        val adminRepo = buildTestRepo(uid = "adm_rec") { "jwt_admin" }
+        val admRes = adminRepo.completeFirstAccessSetup("SAL-ADMIN-7744")
+        assertTrue(admRes.isSuccess)
+
+        assertEquals("/api/v1/auth/profile", server.takeRequest().path)
+        val admVerifyReq = server.takeRequest()
+        assertEquals("POST", admVerifyReq.method)
+        assertEquals("/api/v1/auth/admin-access-codes/verify", admVerifyReq.path)
+    }
+
+    @Test
+    fun featureFlags_remainStrictlyDisabled() {
+        assertFalse(FeatureFlags.PARENT_PORTAL_ENABLED)
+        assertFalse(FeatureFlags.IZIPAY_LIVE_ENABLED)
+        assertFalse(FeatureFlags.AI_VIDEO_ANALYSIS_ENABLED)
+        assertFalse(FeatureFlags.ADVANCED_RANKINGS_ENABLED)
+        assertFalse(CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES)
     }
 }

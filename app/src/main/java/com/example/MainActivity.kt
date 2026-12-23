@@ -1505,8 +1505,8 @@ private fun AuthenticatedPortalShell(
         }
     }
 
-    // First-access activation gate for newly provisioned or reset accounts
-    if (liveAccount.mustResetAccessCode && !liveAccount.isSuperAdminAccount) {
+    // First-access / recovery verification gate for non-admin institutional accounts
+    if (liveAccount.mustResetAccessCode && !liveAccount.isSuperAdminAccount && !liveAccount.parsedRole.isAdminAccess) {
         FirstAccessSetupModal(
             user = liveAccount,
             onComplete = { code, onErr, onDone ->

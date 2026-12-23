@@ -1114,11 +1114,11 @@ class AcademySessionViewModel(
 
     fun resetUserAccess(targetUid: String) {
         viewModelScope.launch {
-            if (!requireAuthorized(SessionAction.MANAGE_USERS)) return@launch
+            if (!requireAuthorized(SessionAction.MANAGE_SUPER_ADMIN_ONLY)) return@launch
             authRepo.resetUserAccess(targetUid).fold(
                 onSuccess = { result ->
                     _lastResetAccess.value = result
-                    _feedbackBanner.value = "Código temporal seguro generado para ${result.email}."
+                    _feedbackBanner.value = "Nuevo código único generado para ${result.email}."
                 },
                 onFailure = { _feedbackBanner.value = it.localizedMessage }
             )

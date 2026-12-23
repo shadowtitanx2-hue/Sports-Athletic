@@ -46,6 +46,7 @@ data class ApiPublicAppStatusDto(
 @JsonClass(generateAdapter = false)
 data class ApiAuthSessionResponse(
     val needsActivation: Boolean = false,
+    val mustResetAccessCode: Boolean = false,
     val uid: String = "",
     val email: String = "",
     val displayName: String = "",
@@ -143,6 +144,9 @@ interface BackendApiService {
 
     @POST("api/v1/auth/first-access-setup")
     suspend fun activateWithAccessCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
+
+    @POST("api/v1/auth/recovery-code/verify")
+    suspend fun verifyRecoveryCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
 
     @GET("api/v1/auth/profile")
     suspend fun getOwnProfile(): Response<ApiUserWrapper>

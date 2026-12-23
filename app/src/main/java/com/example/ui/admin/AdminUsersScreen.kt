@@ -241,9 +241,12 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
 
         lastResetAccess?.let { reset ->
             item {
+                val revokedNote = if (reset.revokedPreviousCodesCount > 0) {
+                    " Se revocaron ${reset.revokedPreviousCodesCount} código(s) activos anteriores."
+                } else ""
                 OneTimeSecurityCodeCard(
-                    title = "Acceso restablecido: ${reset.fullName}",
-                    subtitle = "Entrega este código temporal a ${reset.email}. Al ingresar deberá establecer su clave de confirmación:",
+                    title = "Código único generado: ${reset.fullName} (${reset.role.ifBlank { "Cuenta" }})",
+                    subtitle = "Entrega este código de 1 solo uso (expira en 24 h) a ${reset.email}. Solo se muestra una vez y únicamente su hash SHA-256 queda almacenado en el servidor.$revokedNote",
                     code = reset.temporaryAccessCode,
                     onCopy = {
                         copyToClipboard(context, "Código de restablecimiento", reset.temporaryAccessCode)
@@ -426,10 +429,12 @@ fun AdminUsersTab(vm: AcademySessionViewModel) {
                         ) { vm.toggleUserStatus(user.userId, AccountStatus.ACTIVE, "") }
                     },
                     onResetAccess = {
-                        requestSensitiveAction(
-                            title = "Restablecer acceso de usuario",
-                            description = "Se generará un nuevo código temporal para ${user.email} y se marcará como pendiente de activación."
-                        ) { vm.resetUserAccess(user.userId) }
+                        if (callerIsActiveSuperAdmin) {
+                            requestSensitiveAction(
+                                title = "Restablecer acceso y generar nuevo código",
+                                description = "Se revocarán todos los códigos activos previos de ${user.email}, se conservarán su rol (${user.parsedRole.spanishLabel}) y estado, y se generará un nuevo código único válido por 24 horas (1 solo uso)."
+                            ) { vm.resetUserAccess(user.userId) }
+                        }
                     },
                     onConfigureAdminCode = if (canManageUserAdminCode) {
                         {

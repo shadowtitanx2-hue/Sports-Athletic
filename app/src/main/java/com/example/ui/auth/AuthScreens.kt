@@ -458,8 +458,8 @@ fun FirstAccessSetupModal(
     onComplete: (newPersonalCode: String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit,
     onSignOut: () -> Unit
 ) {
-    var personalCode by remember { mutableStateOf("") }
-    var confirmCode by remember { mutableStateOf("") }
+    com.example.security.SecureWindowEffect(enabled = true)
+    var recoveryCode by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
@@ -478,44 +478,30 @@ fun FirstAccessSetupModal(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.Key, contentDescription = null, tint = WelcomeElectricCyan)
-                    Text("Activación de Primer Acceso", style = MaterialTheme.typography.titleLarge)
+                    Text("Verificación de Acceso Restablecido", style = MaterialTheme.typography.titleLarge)
                 }
                 Text(
-                    "Bienvenido ${user.fullName}. Para completar la activación de tu cuenta (${user.parsedRole.spanishLabel}), define una clave personal de confirmación (mínimo 8 caracteres).",
+                    "Hola ${user.fullName}. Tu acceso (${user.parsedRole.spanishLabel}) requiere validar el código temporal de recuperación entregado por el Administrador Principal (validez limitada de 24 h y 1 solo uso).",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 OutlinedTextField(
-                    value = personalCode,
+                    value = recoveryCode,
                     onValueChange = {
-                        personalCode = it
+                        recoveryCode = it
                         errorMsg = null
                     },
-                    label = { Text("Nueva clave personal (>=8 caracteres)") },
+                    label = { Text("Código temporal de recuperación") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("first_access_code_input")
-                )
-                OutlinedTextField(
-                    value = confirmCode,
-                    onValueChange = {
-                        confirmCode = it
-                        errorMsg = null
-                    },
-                    label = { Text("Confirmar clave personal") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("first_access_confirm_input")
                 )
                 if (!errorMsg.isNullOrBlank()) {
                     Text(errorMsg.orEmpty(), color = StatusCancelledFg, style = MaterialTheme.typography.bodySmall)
                 }
                 Button(
                     onClick = {
-                        val trimmed = personalCode.trim()
+                        val trimmed = recoveryCode.trim()
                         if (trimmed.length < 8) {
-                            errorMsg = "La clave debe tener al menos 8 caracteres."
-                            return@Button
-                        }
-                        if (trimmed != confirmCode.trim()) {
-                            errorMsg = "Las claves no coinciden."
+                            errorMsg = "Ingresa el código temporal válido (mínimo 8 caracteres)."
                             return@Button
                         }
                         busy = true
@@ -532,9 +518,9 @@ fun FirstAccessSetupModal(
                     colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("complete_first_access_button")
                 ) {
-                    Text(if (busy) "Activando..." else "Completar Activación")
+                    Text(if (busy) "Verificando..." else "Validar Código y Continuar")
                 }
-                    OutlinedButton(
+                OutlinedButton(
                     onClick = onSignOut,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().height(48.dp)

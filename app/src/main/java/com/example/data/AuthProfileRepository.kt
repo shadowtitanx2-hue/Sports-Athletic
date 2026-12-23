@@ -40,7 +40,11 @@ data class ResetAccessResult(
     val userId: String,
     val email: String,
     val fullName: String,
-    val temporaryAccessCode: String
+    val temporaryAccessCode: String,
+    val role: String = "",
+    val codeId: String = "",
+    val expiresAt: String = "",
+    val revokedPreviousCodesCount: Int = 0
 )
 
 data class AdminAccessCodeConfigResult(
@@ -98,16 +102,18 @@ sealed interface AdminAccessCodeVerifyResult {
 class AuthProfileRepository(
     @Suppress("unused") private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth,
-    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() }
+    private val apiProvider: () -> BackendApiService = { BackendApiClient.service() },
+    private val currentUidProvider: () -> String? = { auth.currentUser?.uid },
+    private val currentDisplayNameProvider: () -> String = { auth.currentUser?.displayName.orEmpty() }
 ) {
     constructor(context: Context) : this(FirestoreRepoHelpers.openNamedDb(context))
 
     private fun requireUid(): String =
-        auth.currentUser?.uid ?: throw IllegalStateException("Debes iniciar sesión para continuar.")
+        currentUidProvider() ?: throw IllegalStateException("Debes iniciar sesión para continuar.")
 
     suspend fun fetchExistingUserProfile(uid: String): UserAccount? {
         return try {
-            val currentUid = auth.currentUser?.uid
+            val currentUid = currentUidProvider()
             val resp = if (currentUid == uid) apiProvider().getOwnProfile() else apiProvider().getUser(uid)
             if (resp.code() == 404 || resp.code() == 403) {
                 if (currentUid == uid && resp.code() == 403) {
@@ -120,7 +126,7 @@ class AuthProfileRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: BackendApiException) {
-            if (auth.currentUser?.uid == uid && e.httpStatus !in setOf(404)) throw e
+            if (currentUidProvider() == uid && e.httpStatus !in setOf(404)) throw e
             null
         } catch (_: Exception) {
             null
@@ -166,6 +172,16 @@ class AuthProfileRepository(
                     }
                     session = FirestoreRepoHelpers.callApi("profile") { apiProvider().ensureSession() }
                 }
+            } else if (
+                !session.needsActivation &&
+                session.mustResetAccessCode &&
+                cleanCode.length >= 8 &&
+                session.role !in setOf(UserRole.ADMIN.name, UserRole.SUPER_ADMIN.name)
+            ) {
+                FirestoreRepoHelpers.callApi("profile", "users", "admin_codes", "audit") {
+                    apiProvider().verifyRecoveryCode(mapOf("code" to cleanCode))
+                }
+                session = FirestoreRepoHelpers.callApi("profile") { apiProvider().ensureSession() }
             }
 
             val (nom, ape) = BackendMappers.splitFullName(
@@ -182,7 +198,7 @@ class AuthProfileRepository(
                     role = session.role,
                     status = if (session.needsActivation) AccountStatus.ACTIVE.name else session.status,
                     activationStatus = if (session.needsActivation) "PENDING_ACTIVATION" else "ACTIVATED",
-                    mustResetAccessCode = session.needsActivation
+                    mustResetAccessCode = session.mustResetAccessCode || session.needsActivation
                 )
             )
         } catch (e: CancellationException) {
@@ -562,7 +578,11 @@ class AuthProfileRepository(
                     userId = BackendMappers.str(body, "userId", default = targetUid),
                     email = BackendMappers.str(body, "email"),
                     fullName = BackendMappers.str(body, "fullName"),
-                    temporaryAccessCode = BackendMappers.str(body, "temporaryAccessCode")
+                    temporaryAccessCode = BackendMappers.str(body, "temporaryAccessCode"),
+                    role = BackendMappers.str(body, "role"),
+                    codeId = BackendMappers.str(body, "codeId"),
+                    expiresAt = BackendMappers.str(body, "expiresAt"),
+                    revokedPreviousCodesCount = BackendMappers.lng(body, "revokedPreviousCodesCount").toInt()
                 )
             )
         } catch (e: CancellationException) {
@@ -573,29 +593,60 @@ class AuthProfileRepository(
     }
 
     suspend fun completeFirstAccessSetup(newPersonalCode: String): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Sesión no iniciada."))
+        val uid = currentUidProvider() ?: return Result.failure(IllegalStateException("Sesión no iniciada."))
         val trimmed = newPersonalCode.trim()
         if (trimmed.length < 8) {
-            return Result.failure(IllegalArgumentException("Tu clave personal de confirmación debe tener al menos 8 caracteres."))
+            return Result.failure(IllegalArgumentException("El código temporal debe tener al menos 8 caracteres."))
         }
         return try {
-            val claimResp = apiProvider().claimInvite(
-                mapOf(
-                    "code" to trimmed,
-                    "displayName" to (auth.currentUser?.displayName ?: "")
-                )
-            )
-            if (claimResp.isSuccessful) {
-                com.example.network.RealtimeSyncBus.notifyChanged("profile")
-                com.example.network.RealtimeSyncBus.notifyChanged("users")
+            val existingProfile = fetchExistingUserProfile(uid)
+            if (existingProfile != null && existingProfile.parsedRole != UserRole.GUEST) {
+                if (existingProfile.parsedRole.isAdminAccess || existingProfile.isSuperAdminAccount) {
+                    when (verifyAdminAccessCode(trimmed, preliminary = false)) {
+                        is AdminAccessCodeVerifyResult.Verified -> {
+                            com.example.network.RealtimeSyncBus.notifyChanged("profile")
+                            com.example.network.RealtimeSyncBus.notifyChanged("users")
+                            com.example.network.RealtimeSyncBus.notifyChanged("admin_codes")
+                            com.example.network.RealtimeSyncBus.notifyChanged("audit")
+                        }
+                        AdminAccessCodeVerifyResult.Invalid -> {
+                            return Result.failure(IllegalArgumentException("El código de acceso administrativo no es válido o expiró."))
+                        }
+                        AdminAccessCodeVerifyResult.PermissionDenied -> {
+                            return Result.failure(SecurityException("No cuentas con permisos administrativos vigentes para validar este código."))
+                        }
+                        AdminAccessCodeVerifyResult.NetworkError -> {
+                            return Result.failure(IllegalStateException("Error de red al validar el código administrativo. Intenta nuevamente."))
+                        }
+                        AdminAccessCodeVerifyResult.UnknownError -> {
+                            return Result.failure(IllegalStateException("No se pudo validar el código administrativo."))
+                        }
+                    }
+                } else {
+                    FirestoreRepoHelpers.callApi("profile", "users", "admin_codes", "audit") {
+                        apiProvider().verifyRecoveryCode(mapOf("code" to trimmed))
+                    }
+                }
             } else {
-                FirestoreRepoHelpers.callApi("profile", "users") {
-                    apiProvider().activateWithAccessCode(
-                        mapOf(
-                            "code" to trimmed,
-                            "displayName" to (auth.currentUser?.displayName ?: "")
-                        )
+                val claimResp = apiProvider().claimInvite(
+                    mapOf(
+                        "code" to trimmed,
+                        "displayName" to currentDisplayNameProvider()
                     )
+                )
+                if (claimResp.isSuccessful) {
+                    com.example.network.RealtimeSyncBus.notifyChanged("profile")
+                    com.example.network.RealtimeSyncBus.notifyChanged("users")
+                    com.example.network.RealtimeSyncBus.notifyChanged("invites")
+                } else {
+                    FirestoreRepoHelpers.callApi("profile", "users", "admin_codes") {
+                        apiProvider().activateWithAccessCode(
+                            mapOf(
+                                "code" to trimmed,
+                                "displayName" to currentDisplayNameProvider()
+                            )
+                        )
+                    }
                 }
             }
             Result.success(Unit)

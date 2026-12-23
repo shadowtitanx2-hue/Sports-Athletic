@@ -88,13 +88,16 @@ export function createAuthUsersRoutes(
         role: UserRole;
         status: string;
         email_verified: boolean;
-      }>('SELECT uid, email, display_name, phone, photo_url, role, status, email_verified FROM users WHERE uid = $1', [
-        identity.uid,
-      ]);
+        must_reset_access_code: boolean;
+      }>(
+        'SELECT uid, email, display_name, phone, photo_url, role, status, email_verified, must_reset_access_code FROM users WHERE uid = $1',
+        [identity.uid]
+      );
       const user = rows[0];
       if (!user) {
         res.status(200).json({
           needsActivation: true,
+          mustResetAccessCode: false,
           uid: identity.uid,
           email: identity.email,
           emailVerified: true,
@@ -127,6 +130,7 @@ export function createAuthUsersRoutes(
       );
       res.json({
         needsActivation: false,
+        mustResetAccessCode: Boolean(user.must_reset_access_code),
         uid: user.uid,
         email: user.email,
         displayName: user.display_name || identity.displayName,
@@ -141,7 +145,205 @@ export function createAuthUsersRoutes(
     }
   });
 
-  // First-access / activation via valid admin access code. Client NEVER picks role directly.
+  type RecoveryOutcome =
+    | { outcome: 'PROFILE_NOT_FOUND' }
+    | { outcome: 'SUSPENDED'; status: string }
+    | { outcome: 'ROLE_FORBIDDEN'; role: UserRole }
+    | { outcome: 'INVALID'; codeId: string }
+    | { outcome: 'EXHAUSTED'; codeId: string }
+    | { outcome: 'EMAIL_MISMATCH'; codeId: string }
+    | { outcome: 'ROLE_MISMATCH'; codeId: string }
+    | { outcome: 'VERIFIED'; codeId: string; uid: string; email: string; role: UserRole; status: string };
+
+  async function redeemRecoveryCodeForExistingUser(
+    tx: DbClient,
+    identity: { uid: string; email: string },
+    user: { uid: string; email: string; role: UserRole; status: string },
+    rawCode: string,
+    correlationId?: string
+  ): Promise<RecoveryOutcome> {
+    if (user.status !== 'ACTIVE') {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: 'inactive_account',
+        outcome: 'DENIED',
+        newSummary: `Recuperación rechazada por cuenta en estado ${user.status}`,
+        correlationId,
+      });
+      return { outcome: 'SUSPENDED', status: user.status };
+    }
+    if (user.role === 'GUEST') {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: 'guest_role',
+        outcome: 'DENIED',
+        newSummary: 'Cuenta GUEST no tiene flujo de recuperación institucional',
+        correlationId,
+      });
+      return { outcome: 'ROLE_FORBIDDEN', role: user.role };
+    }
+
+    const expectedCodeRole = user.role === 'SUPER_ADMIN' ? 'ADMIN' : user.role;
+    const codeHash = sha256Hex(rawCode);
+    const { rows: codes } = await tx.query<{
+      id: string;
+      code_hash: string;
+      role: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT';
+      target_email: string;
+      max_uses: number;
+      uses_count: number;
+      status: string;
+      expires_at: string;
+    }>('SELECT * FROM admin_access_codes WHERE code_hash = $1 FOR UPDATE', [codeHash]);
+
+    const code = codes[0];
+    if (
+      !code ||
+      !constantTimeEqualHex(codeHash, code.code_hash) ||
+      code.status !== 'ACTIVE' ||
+      new Date(code.expires_at).getTime() <= Date.now()
+    ) {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: code?.id ?? 'none',
+        outcome: 'DENIED',
+        newSummary: 'Código de recuperación inválido, revocado o expirado',
+        correlationId,
+      });
+      return { outcome: 'INVALID', codeId: code?.id ?? 'none' };
+    }
+    if (code.uses_count >= code.max_uses) {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: code.id,
+        outcome: 'DENIED',
+        newSummary: `Código de recuperación agotado id=${code.id}`,
+        correlationId,
+      });
+      return { outcome: 'EXHAUSTED', codeId: code.id };
+    }
+    if (code.target_email && code.target_email.toLowerCase() !== identity.email.toLowerCase()) {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: code.id,
+        outcome: 'DENIED',
+        newSummary: `Código de recuperación pertenece a otro correo id=${code.id}`,
+        correlationId,
+      });
+      return { outcome: 'EMAIL_MISMATCH', codeId: code.id };
+    }
+    if (code.role !== expectedCodeRole) {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: code.id,
+        outcome: 'DENIED',
+        newSummary: `Rol del código (${code.role}) no coincide con rol de cuenta (${user.role})`,
+        correlationId,
+      });
+      return { outcome: 'ROLE_MISMATCH', codeId: code.id };
+    }
+
+    const consume = await tx.query(
+      `UPDATE admin_access_codes
+       SET uses_count = uses_count + 1,
+           status = CASE WHEN uses_count + 1 >= max_uses THEN 'USED' ELSE 'ACTIVE' END,
+           used_by_uid = $1,
+           used_at = NOW()
+       WHERE id = $2
+         AND role = $3
+         AND status = 'ACTIVE'
+         AND uses_count < max_uses
+         AND expires_at > NOW()`,
+      [identity.uid, code.id, expectedCodeRole]
+    );
+    if ((consume.rowCount ?? 0) !== 1) {
+      await recordAuditLog(tx, {
+        actorUid: identity.uid,
+        actorEmail: identity.email,
+        actorRole: user.role,
+        action: 'FAILED_RECOVERY_CODE',
+        entityType: 'ACCESS_CODE',
+        entityId: code.id,
+        outcome: 'DENIED',
+        newSummary: `Código de recuperación agotado concurrentemente id=${code.id}`,
+        correlationId,
+      });
+      return { outcome: 'EXHAUSTED', codeId: code.id };
+    }
+
+    await tx.query(
+      'UPDATE users SET must_reset_access_code = FALSE, last_login_at = NOW(), updated_at = NOW() WHERE uid = $1',
+      [identity.uid]
+    );
+
+    await recordAuditLog(tx, {
+      actorUid: identity.uid,
+      actorEmail: identity.email,
+      actorRole: user.role,
+      action: 'VERIFY_RECOVERY_CODE',
+      entityType: 'ACCESS_CODE',
+      entityId: code.id,
+      outcome: 'SUCCESS',
+      newSummary: `Recuperación verificada id=${code.id} rol=${user.role} (sin cambio de rol/estado)`,
+      correlationId,
+    });
+
+    return {
+      outcome: 'VERIFIED',
+      codeId: code.id,
+      uid: user.uid,
+      email: user.email,
+      role: user.role,
+      status: user.status,
+    };
+  }
+
+  function throwOnRecoveryFailure(result: RecoveryOutcome): asserts result is Extract<RecoveryOutcome, { outcome: 'VERIFIED' }> {
+    switch (result.outcome) {
+      case 'VERIFIED':
+        return;
+      case 'PROFILE_NOT_FOUND':
+        throw Errors.forbidden('PROFILE_NOT_FOUND', 'Tu perfil institucional aún no está activado.');
+      case 'SUSPENDED':
+        throw Errors.forbidden('ACCOUNT_SUSPENDED', `Tu cuenta está en estado ${result.status}.`);
+      case 'ROLE_FORBIDDEN':
+        throw Errors.forbidden('ROLE_FORBIDDEN', `Rol ${result.role} no autorizado para códigos de recuperación.`);
+      case 'EXHAUSTED':
+        throw Errors.forbidden('ACCESS_CODE_EXHAUSTED', 'El código de acceso ya alcanzó su límite de usos.');
+      case 'EMAIL_MISMATCH':
+        throw Errors.forbidden('ACCESS_CODE_EMAIL_MISMATCH', 'Este código pertenece a otro correo autorizado.');
+      case 'ROLE_MISMATCH':
+        throw Errors.forbidden('ACCESS_CODE_ROLE_MISMATCH', 'Este código no corresponde al rol de tu cuenta.');
+      case 'INVALID':
+        throw Errors.forbidden('INVALID_ACCESS_CODE', 'El código de acceso no es válido, fue revocado o ha expirado.');
+    }
+  }
+
+  // First-access / activation via valid admin access code, or recovery verification for reset existing accounts.
   router.post('/auth/first-access-setup', verifyTokenOnly, async (req, res, next) => {
     try {
       const identity = req.authIdentity!;
@@ -154,16 +356,26 @@ export function createAuthUsersRoutes(
       }
       const codeHash = sha256Hex(parsed.data.code);
 
-      const profile = await db.transaction(async (tx) => {
-        const { rows: existing } = await tx.query<{ uid: string; role: UserRole; status: string }>(
-          'SELECT uid, role, status FROM users WHERE uid = $1 FOR UPDATE',
-          [identity.uid]
-        );
+      const txOutcome = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{
+          uid: string;
+          email: string;
+          role: UserRole;
+          status: string;
+          must_reset_access_code: boolean;
+        }>('SELECT uid, email, role, status, must_reset_access_code FROM users WHERE uid = $1 FOR UPDATE', [identity.uid]);
         if (existing[0]) {
           if (existing[0].status !== 'ACTIVE') {
-            throw Errors.forbidden('ACCOUNT_SUSPENDED', 'Tu cuenta no está activa.');
+            return { kind: 'RECOVERY' as const, recovery: { outcome: 'SUSPENDED' as const, status: existing[0].status } };
           }
-          return existing[0];
+          if (!existing[0].must_reset_access_code) {
+            return {
+              kind: 'ACTIVATED' as const,
+              profile: { uid: existing[0].uid, role: existing[0].role, status: existing[0].status, mustResetAccessCode: false },
+            };
+          }
+          const rec = await redeemRecoveryCodeForExistingUser(tx, identity, existing[0], parsed.data.code, req.correlationId);
+          return { kind: 'RECOVERY' as const, recovery: rec };
         }
 
         const { rows: codes } = await tx.query<{
@@ -203,8 +415,8 @@ export function createAuthUsersRoutes(
           parsed.data.displayName || code.target_name || identity.displayName || identity.email.split('@')[0] || 'Usuario';
 
         await tx.query(
-          `INSERT INTO users (uid, email, display_name, phone, role, status, email_verified, created_by_uid, created_via, last_login_at)
-           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', TRUE, $6, 'ACCESS_CODE', NOW())`,
+          `INSERT INTO users (uid, email, display_name, phone, role, status, email_verified, must_reset_access_code, created_by_uid, created_via, last_login_at)
+           VALUES ($1, $2, $3, $4, $5, 'ACTIVE', TRUE, FALSE, $6, 'ACCESS_CODE', NOW())`,
           [identity.uid, identity.email, displayName, parsed.data.phone || '', code.role, code.id]
         );
 
@@ -261,10 +473,66 @@ export function createAuthUsersRoutes(
           correlationId: req.correlationId,
         });
 
-        return { uid: identity.uid, role: code.role as UserRole, status: 'ACTIVE' };
+        return {
+          kind: 'ACTIVATED' as const,
+          profile: { uid: identity.uid, role: code.role as UserRole, status: 'ACTIVE', mustResetAccessCode: false },
+        };
       });
 
-      res.status(201).json(profile);
+      if (txOutcome.kind === 'RECOVERY') {
+        throwOnRecoveryFailure(txOutcome.recovery);
+        res.status(200).json({
+          uid: txOutcome.recovery.uid,
+          role: txOutcome.recovery.role,
+          status: txOutcome.recovery.status,
+          mustResetAccessCode: false,
+        });
+        return;
+      }
+
+      res.status(201).json(txOutcome.profile);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Dedicated verification of one-time recovery code for existing accounts (TEACHER/STUDENT/PARENT/ADMIN/SUPER_ADMIN).
+  // Preserves uid, email, role and status intact; never elevates privileges.
+  router.post('/auth/recovery-code/verify', verifyTokenOnly, async (req, res, next) => {
+    try {
+      const identity = req.authIdentity!;
+      if (!identity.emailVerified) {
+        throw Errors.forbidden('EMAIL_UNVERIFIED', 'Verifica tu correo electrónico antes de validar tu código de recuperación.');
+      }
+      const parsed = verifyAccessCodeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'El código de recuperación debe tener al menos 8 caracteres.', parsed.error.flatten());
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const { rows: userRows } = await tx.query<{
+          uid: string;
+          email: string;
+          role: UserRole;
+          status: string;
+        }>('SELECT uid, email, role, status FROM users WHERE uid = $1 FOR UPDATE', [identity.uid]);
+        const existingUser = userRows[0];
+        if (!existingUser) {
+          return { outcome: 'PROFILE_NOT_FOUND' as const };
+        }
+        return redeemRecoveryCodeForExistingUser(tx, identity, existingUser, parsed.data.code, req.correlationId);
+      });
+
+      throwOnRecoveryFailure(result);
+      res.json({
+        verified: true,
+        codeId: result.codeId,
+        uid: result.uid,
+        email: result.email,
+        role: result.role,
+        status: result.status,
+        mustResetAccessCode: false,
+      });
     } catch (err) {
       next(err);
     }
@@ -273,7 +541,7 @@ export function createAuthUsersRoutes(
   router.get('/auth/profile', requireActiveUser, async (req, res, next) => {
     try {
       const { rows } = await db.query(
-        'SELECT uid, email, display_name, phone, photo_url, role, status, email_verified, created_at FROM users WHERE uid = $1',
+        'SELECT uid, email, display_name, phone, photo_url, role, status, email_verified, must_reset_access_code, created_at FROM users WHERE uid = $1',
         [req.userCtx!.uid]
       );
       res.json({ user: rows[0] });
@@ -492,6 +760,10 @@ export function createAuthUsersRoutes(
             });
             return { outcome: 'EXHAUSTED' as const };
           }
+          await tx.query(
+            'UPDATE users SET must_reset_access_code = FALSE, updated_at = NOW() WHERE uid = $1 AND must_reset_access_code = TRUE',
+            [identity.uid]
+          );
         }
 
         await recordAuditLog(tx, {
@@ -542,7 +814,7 @@ export function createAuthUsersRoutes(
   router.get('/users', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res, next) => {
     try {
       const { rows } = await db.query(
-        'SELECT uid, email, display_name, phone, role, status, email_verified, created_at FROM users ORDER BY created_at DESC LIMIT 500'
+        'SELECT uid, email, display_name, phone, role, status, email_verified, must_reset_access_code, created_at FROM users ORDER BY created_at DESC LIMIT 500'
       );
       res.json({ items: rows });
     } catch (err) {
@@ -728,7 +1000,7 @@ export function createAuthUsersRoutes(
         throw Errors.forbidden('CROSS_USER_DENIED', 'No puedes consultar el perfil de otro usuario.');
       }
       const { rows } = await db.query(
-        'SELECT uid, email, display_name, phone, photo_url, role, status, email_verified, created_at FROM users WHERE uid = $1',
+        'SELECT uid, email, display_name, phone, photo_url, role, status, email_verified, must_reset_access_code, created_at FROM users WHERE uid = $1',
         [targetUid]
       );
       if (!rows[0]) throw Errors.notFound('Usuario no encontrado.');

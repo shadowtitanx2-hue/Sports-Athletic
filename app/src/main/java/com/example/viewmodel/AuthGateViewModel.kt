@@ -508,6 +508,12 @@ class AuthGateViewModel(
                             return@launch
                         }
                     }
+                    if (configuredCode == null && existingAccount?.mustResetAccessCode == true) {
+                        _profileState.value = UiState.Error(
+                            "Tu acceso administrativo fue restablecido y requiere un código temporal activo. Solicita al Administrador Principal que genere un nuevo código."
+                        )
+                        return@launch
+                    }
                     if (configuredCode != null && (configuredCode.requireOnLogin || !enteredCode.isNullOrBlank())) {
                         val verifyError: String? = if (enteredCode.isNullOrBlank()) {
                             null
