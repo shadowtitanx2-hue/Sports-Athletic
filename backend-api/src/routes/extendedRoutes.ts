@@ -4,10 +4,13 @@ import type { DbClient } from '../db/pool.js';
 import { Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
 import {
+  activeGuardianConsentExistsSql,
+  assertTeacherCanAccessStudent,
   assertTeacherOwnsGroup,
   enforceAndIncrementQuota,
   generateSecureAccessCode,
   isAdminRole,
+  isParentPortalEnabled,
   newId,
   sha256Hex,
 } from '../auth/ownership.js';
@@ -58,12 +61,18 @@ export function createExtendedRoutes(
   const router = Router();
 
   // ---------------- AUTH / INVITES / QUOTAS ----------------
+  const INVITE_SAFE_COLUMNS =
+    'id, code_preview, role, invited_email, invited_name, group_id, discipline_id, category_id, status, expires_at, created_by_uid, created_at, accepted_by_uid, accepted_at';
+
   router.get('/auth/invites', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER'), async (req, res, next) => {
     try {
       const ctx = req.userCtx!;
       const { rows } = isAdminRole(ctx.role)
-        ? await db.query('SELECT * FROM invites ORDER BY created_at DESC LIMIT 200')
-        : await db.query('SELECT * FROM invites WHERE created_by_uid = $1 ORDER BY created_at DESC', [ctx.uid]);
+        ? await db.query(`SELECT ${INVITE_SAFE_COLUMNS} FROM invites ORDER BY created_at DESC LIMIT 200`)
+        : await db.query(
+            `SELECT ${INVITE_SAFE_COLUMNS} FROM invites WHERE created_by_uid = $1 ORDER BY created_at DESC LIMIT 200`,
+            [ctx.uid]
+          );
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -159,9 +168,24 @@ export function createExtendedRoutes(
   router.get('/auth/admin-access-codes', requireActiveUser, async (req, res, next) => {
     try {
       const ctx = req.userCtx!;
-      const { rows } = isAdminRole(ctx.role)
-        ? await db.query('SELECT id, code_prefix, role, target_email, target_name, status, expires_at, created_at FROM admin_access_codes ORDER BY created_at DESC LIMIT 100')
-        : await db.query('SELECT id, code_prefix, role, target_email, target_name, status, expires_at, created_at FROM admin_access_codes WHERE LOWER(target_email) = LOWER($1)', [ctx.email]);
+      const cols = 'id, code_prefix, role, target_email, target_name, status, expires_at, created_at';
+      const { rows } =
+        ctx.role === 'SUPER_ADMIN'
+          ? await db.query(`SELECT ${cols} FROM admin_access_codes ORDER BY created_at DESC LIMIT 100`)
+          : ctx.role === 'ADMIN'
+          ? await db.query(
+              `SELECT ${cols} FROM admin_access_codes
+               WHERE LOWER(TRIM(target_email)) = LOWER(TRIM($1))
+                  OR (created_by_uid = $2 AND role <> 'ADMIN')
+               ORDER BY created_at DESC LIMIT 100`,
+              [ctx.email, ctx.uid]
+            )
+          : await db.query(
+              `SELECT ${cols} FROM admin_access_codes
+               WHERE LOWER(TRIM(target_email)) = LOWER(TRIM($1))
+               ORDER BY created_at DESC LIMIT 50`,
+              [ctx.email]
+            );
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -171,7 +195,7 @@ export function createExtendedRoutes(
   // ---------------- ACADEMY CATALOG & EVENTS ----------------
   router.get('/academy/categories', requireActiveUser, async (_req, res, next) => {
     try {
-      const { rows } = await db.query('SELECT * FROM categories ORDER BY min_age ASC, name ASC');
+      const { rows } = await db.query('SELECT * FROM categories ORDER BY min_age ASC, name ASC LIMIT 200');
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -180,7 +204,7 @@ export function createExtendedRoutes(
 
   router.get('/academy/facilities', requireActiveUser, async (_req, res, next) => {
     try {
-      const { rows } = await db.query('SELECT * FROM facilities ORDER BY name ASC');
+      const { rows } = await db.query('SELECT * FROM facilities ORDER BY name ASC LIMIT 200');
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -245,14 +269,14 @@ export function createExtendedRoutes(
     try {
       const ctx = req.userCtx!;
       const { rows } = isAdminRole(ctx.role)
-        ? await db.query('SELECT * FROM schedule_templates ORDER BY day_of_week ASC, start_time ASC')
+        ? await db.query('SELECT * FROM schedule_templates ORDER BY day_of_week ASC, start_time ASC LIMIT 300')
         : ctx.role === 'TEACHER'
         ? await db.query(
-            `SELECT st.* FROM schedule_templates st INNER JOIN training_groups tg ON tg.id = st.group_id WHERE tg.teacher_uid = $1`,
+            `SELECT st.* FROM schedule_templates st INNER JOIN training_groups tg ON tg.id = st.group_id WHERE tg.teacher_uid = $1 LIMIT 200`,
             [ctx.uid]
           )
         : await db.query(
-            `SELECT st.* FROM schedule_templates st INNER JOIN student_profiles sp ON sp.group_id = st.group_id WHERE sp.uid = $1`,
+            `SELECT st.* FROM schedule_templates st INNER JOIN student_profiles sp ON sp.group_id = st.group_id WHERE sp.uid = $1 LIMIT 100`,
             [ctx.uid]
           );
       res.json({ items: rows });
@@ -351,16 +375,34 @@ export function createExtendedRoutes(
     try {
       const ctx = req.userCtx!;
       if (ctx.role === 'TEACHER') throw Errors.forbidden('TEACHER_FINANCE_FORBIDDEN', 'Docentes sin acceso financiero.');
-      const { rows } = isAdminRole(ctx.role)
-        ? await db.query('SELECT * FROM izipay_transactions ORDER BY created_at DESC LIMIT 200')
-        : ctx.role === 'STUDENT'
-        ? await db.query('SELECT * FROM izipay_transactions WHERE student_uid = $1 ORDER BY created_at DESC', [ctx.uid])
-        : await db.query(
-            `SELECT it.* FROM izipay_transactions it INNER JOIN guardian_links gl ON gl.student_uid = it.student_uid
-             WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE' AND gl.can_view_finance = TRUE`,
-            [ctx.uid]
-          );
-      res.json({ items: rows });
+      if (isAdminRole(ctx.role)) {
+        const { rows } = await db.query('SELECT * FROM izipay_transactions ORDER BY created_at DESC LIMIT 200');
+        return res.json({ items: rows });
+      }
+      if (ctx.role === 'STUDENT') {
+        const { rows } = await db.query(
+          'SELECT * FROM izipay_transactions WHERE student_uid = $1 ORDER BY created_at DESC LIMIT 200',
+          [ctx.uid]
+        );
+        return res.json({ items: rows });
+      }
+      if (ctx.role === 'PARENT') {
+        if (!(await isParentPortalEnabled(db))) {
+          throw Errors.serviceDisabled('PARENT_PORTAL_DISABLED', 'El portal para padres está deshabilitado.');
+        }
+        const { rows } = await db.query(
+          `SELECT it.* FROM izipay_transactions it
+           INNER JOIN guardian_links gl ON gl.student_uid = it.student_uid
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND gl.can_view_finance = TRUE
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
+           ORDER BY it.created_at DESC LIMIT 200`,
+          [ctx.uid]
+        );
+        return res.json({ items: rows });
+      }
+      throw Errors.forbidden();
     } catch (err) {
       next(err);
     }
@@ -714,6 +756,14 @@ export function createExtendedRoutes(
         if (target.role === 'SUPER_ADMIN' && (req.userCtx!.role !== 'SUPER_ADMIN' || Boolean(d.role))) {
           throw Errors.forbidden('SUPER_ADMIN_PROTECTED', 'No está permitido degradar o modificar al SUPER_ADMIN.');
         }
+        if (target.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
+          if (targetUid !== req.userCtx!.uid) {
+            throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede modificar otras cuentas ADMIN.');
+          }
+          if (d.role && d.role !== 'ADMIN') {
+            throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede cambiar el rol de una cuenta ADMIN.');
+          }
+        }
         if (d.role === 'ADMIN' && req.userCtx!.role !== 'SUPER_ADMIN') {
           throw Errors.forbidden('SUPER_ADMIN_ONLY', 'Solo SUPER_ADMIN puede asignar el rol ADMIN.');
         }
@@ -721,7 +771,7 @@ export function createExtendedRoutes(
         const { rows: updated } = await tx.query(
           `UPDATE users SET display_name = $1, phone = COALESCE($2, phone), role = $3, updated_at = NOW()
            WHERE uid = $4 RETURNING *`,
-          [d.displayName, d.phone ?? '', nextRole, targetUid]
+          [d.displayName, d.phone ?? null, nextRole, targetUid]
         );
         if (nextRole === 'STUDENT') {
           await tx.query(
@@ -782,6 +832,12 @@ export function createExtendedRoutes(
             'Las cuentas GUEST no cuentan con acceso institucional asignado para restablecer.'
           );
         }
+        if (target.role === 'SUPER_ADMIN') {
+          throw Errors.forbidden(
+            'SUPER_ADMIN_RECOVERY_DEDICATED_REQUIRED',
+            'La cuenta SUPER_ADMIN no puede restablecerse por esta ruta ni convertirse en ADMIN; utiliza el procedimiento offline dedicado.'
+          );
+        }
 
         const revokeRes = await tx.query(
           `UPDATE admin_access_codes
@@ -799,7 +855,7 @@ export function createExtendedRoutes(
 
         const tempCode = generateSecureAccessCode();
         const id = newId('ac');
-        const roleForCode = target.role === 'SUPER_ADMIN' ? 'ADMIN' : target.role;
+        const roleForCode = target.role;
         const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
         await tx.query(
           `INSERT INTO admin_access_codes (
@@ -1023,16 +1079,22 @@ export function createExtendedRoutes(
     try {
       const sessionId = String(req.params.sessionId);
       const status = z.enum(['SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']).parse(req.body?.status);
-      const { rows } = await db.query<{ group_id: string }>('SELECT group_id FROM class_sessions WHERE id = $1', [sessionId]);
-      if (!rows[0]) throw Errors.notFound('Sesión no encontrada.');
-      if (req.userCtx!.role === 'TEACHER') {
-        await assertTeacherOwnsGroup(db, req.userCtx!.uid, rows[0].group_id);
-      }
-      const { rows: uRows } = await db.query(
-        'UPDATE class_sessions SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
-        [status, sessionId]
-      );
-      res.json({ item: uRows[0] });
+      const updated = await db.transaction(async (tx) => {
+        const { rows } = await tx.query<{ group_id: string }>(
+          'SELECT group_id FROM class_sessions WHERE id = $1 FOR UPDATE',
+          [sessionId]
+        );
+        if (!rows[0]) throw Errors.notFound('Sesión no encontrada.');
+        if (req.userCtx!.role === 'TEACHER') {
+          await assertTeacherOwnsGroup(tx, req.userCtx!.uid, rows[0].group_id);
+        }
+        const { rows: uRows } = await tx.query(
+          'UPDATE class_sessions SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
+          [status, sessionId]
+        );
+        return uRows[0];
+      });
+      res.json({ item: updated });
     } catch (err) {
       next(err);
     }
@@ -1132,18 +1194,24 @@ export function createExtendedRoutes(
         status: z.enum(['DRAFT', 'PUBLISHED', 'COMPLETED', 'ARCHIVED']).optional(),
       });
       const d = schema.parse(req.body);
-      const { rows: existing } = await db.query<{ teacher_uid: string }>('SELECT teacher_uid FROM training_plans WHERE id = $1', [id]);
-      if (!existing[0]) throw Errors.notFound('Plan no encontrado.');
-      if (req.userCtx!.role === 'TEACHER' && existing[0].teacher_uid !== req.userCtx!.uid) {
-        throw Errors.forbidden();
-      }
-      const { rows } = await db.query(
-        `UPDATE training_plans SET title = $1, objective = $2, microcycle = $3, session_date = $4::date,
-           drills_json = COALESCE($5::jsonb, drills_json), status = COALESCE($6, status), updated_at = NOW()
-         WHERE id = $7 RETURNING *`,
-        [d.title, d.objective || '', d.microcycle || '', d.sessionDate, d.drills ? JSON.stringify(d.drills) : null, d.status || null, id]
-      );
-      res.json({ item: rows[0] });
+      const updated = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ teacher_uid: string; group_id: string }>(
+          'SELECT teacher_uid, group_id FROM training_plans WHERE id = $1 FOR UPDATE',
+          [id]
+        );
+        if (!existing[0]) throw Errors.notFound('Plan no encontrado.');
+        if (req.userCtx!.role === 'TEACHER' && existing[0].teacher_uid !== req.userCtx!.uid) {
+          throw Errors.forbidden('PLAN_OWNERSHIP_REQUIRED', 'Solo puedes modificar tus propios planes de entrenamiento.');
+        }
+        const { rows } = await tx.query(
+          `UPDATE training_plans SET title = $1, objective = $2, microcycle = $3, session_date = $4::date,
+             drills_json = COALESCE($5::jsonb, drills_json), status = COALESCE($6, status), updated_at = NOW()
+           WHERE id = $7 RETURNING *`,
+          [d.title, d.objective || '', d.microcycle || '', d.sessionDate, d.drills ? JSON.stringify(d.drills) : null, d.status || null, id]
+        );
+        return rows[0];
+      });
+      res.json({ item: updated });
     } catch (err) {
       next(err);
     }
@@ -1153,9 +1221,22 @@ export function createExtendedRoutes(
     try {
       const id = String(req.params.id);
       const status = z.enum(['DRAFT', 'PUBLISHED', 'COMPLETED', 'ARCHIVED']).parse(req.body?.status);
-      const { rows } = await db.query('UPDATE training_plans SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *', [status, id]);
-      if (!rows[0]) throw Errors.notFound('Plan no encontrado.');
-      res.json({ item: rows[0] });
+      const updated = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ teacher_uid: string }>(
+          'SELECT teacher_uid FROM training_plans WHERE id = $1 FOR UPDATE',
+          [id]
+        );
+        if (!existing[0]) throw Errors.notFound('Plan no encontrado.');
+        if (req.userCtx!.role === 'TEACHER' && existing[0].teacher_uid !== req.userCtx!.uid) {
+          throw Errors.forbidden('PLAN_OWNERSHIP_REQUIRED', 'Solo puedes actualizar el estado de tus propios planes.');
+        }
+        const { rows } = await tx.query(
+          'UPDATE training_plans SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *',
+          [status, id]
+        );
+        return rows[0];
+      });
+      res.json({ item: updated });
     } catch (err) {
       next(err);
     }
@@ -1164,7 +1245,17 @@ export function createExtendedRoutes(
   router.delete('/sports/training-plans/:id', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER'), async (req, res, next) => {
     try {
       const id = String(req.params.id);
-      await db.query('DELETE FROM training_plans WHERE id = $1', [id]);
+      await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ teacher_uid: string }>(
+          'SELECT teacher_uid FROM training_plans WHERE id = $1 FOR UPDATE',
+          [id]
+        );
+        if (!existing[0]) throw Errors.notFound('Plan no encontrado.');
+        if (req.userCtx!.role === 'TEACHER' && existing[0].teacher_uid !== req.userCtx!.uid) {
+          throw Errors.forbidden('PLAN_OWNERSHIP_REQUIRED', 'Solo puedes eliminar tus propios planes de entrenamiento.');
+        }
+        await tx.query('DELETE FROM training_plans WHERE id = $1', [id]);
+      });
       res.json({ deleted: true });
     } catch (err) {
       next(err);
@@ -1175,17 +1266,30 @@ export function createExtendedRoutes(
     try {
       const id = String(req.params.id);
       const status = z.enum(['SCHEDULED', 'LIVE', 'PAUSED', 'FINISHED']).parse(req.body?.status);
-      const { rows } = await db.query(
-        `UPDATE live_sports_sessions
-         SET status = $1,
-             started_at = CASE WHEN $1 = 'LIVE' AND started_at IS NULL THEN NOW() ELSE started_at END,
-             ended_at = CASE WHEN $1 = 'FINISHED' THEN NOW() ELSE ended_at END,
-             updated_at = NOW()
-         WHERE id = $2 RETURNING *`,
-        [status, id]
-      );
-      if (!rows[0]) throw Errors.notFound('Sesión en vivo no encontrada.');
-      res.json({ item: rows[0] });
+      const updated = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ group_id: string | null; created_by_uid: string }>(
+          'SELECT group_id, created_by_uid FROM live_sports_sessions WHERE id = $1 FOR UPDATE',
+          [id]
+        );
+        if (!existing[0]) throw Errors.notFound('Sesión en vivo no encontrada.');
+        if (req.userCtx!.role === 'TEACHER' && existing[0].created_by_uid !== req.userCtx!.uid) {
+          if (!existing[0].group_id) {
+            throw Errors.forbidden('LIVE_SESSION_OWNERSHIP_REQUIRED', 'Solo puedes gestionar tus propias sesiones en vivo.');
+          }
+          await assertTeacherOwnsGroup(tx, req.userCtx!.uid, existing[0].group_id);
+        }
+        const { rows } = await tx.query(
+          `UPDATE live_sports_sessions
+           SET status = $1,
+               started_at = CASE WHEN $1 = 'LIVE' AND started_at IS NULL THEN NOW() ELSE started_at END,
+               ended_at = CASE WHEN $1 = 'FINISHED' THEN NOW() ELSE ended_at END,
+               updated_at = NOW()
+           WHERE id = $2 RETURNING *`,
+          [status, id]
+        );
+        return rows[0];
+      });
+      res.json({ item: updated });
     } catch (err) {
       next(err);
     }
@@ -1193,7 +1297,10 @@ export function createExtendedRoutes(
 
   router.get('/sports/live-sessions/:id/events', requireActiveUser, async (req, res, next) => {
     try {
-      const { rows } = await db.query('SELECT * FROM live_sports_events WHERE session_id = $1 ORDER BY created_at DESC', [String(req.params.id)]);
+      const { rows } = await db.query(
+        'SELECT * FROM live_sports_events WHERE session_id = $1 ORDER BY created_at DESC LIMIT 200',
+        [String(req.params.id)]
+      );
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -1212,12 +1319,31 @@ export function createExtendedRoutes(
         detail: z.string().trim().max(300).optional(),
       });
       const d = schema.parse(req.body);
-      const { rows } = await db.query(
-        `INSERT INTO live_sports_events (id, session_id, minute, event_type, team_side, player_uid, player_name, detail, created_by_uid)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-        [newId('lev'), sessionId, d.minute ?? 0, d.eventType, d.teamSide || 'HOME', d.playerUid || null, d.playerName || '', d.detail || '', req.userCtx!.uid]
-      );
-      res.status(201).json({ item: rows[0] });
+      const created = await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ group_id: string | null; created_by_uid: string }>(
+          'SELECT group_id, created_by_uid FROM live_sports_sessions WHERE id = $1 FOR UPDATE',
+          [sessionId]
+        );
+        if (!existing[0]) throw Errors.notFound('Sesión en vivo no encontrada.');
+        if (req.userCtx!.role === 'TEACHER') {
+          if (existing[0].created_by_uid !== req.userCtx!.uid) {
+            if (!existing[0].group_id) {
+              throw Errors.forbidden('LIVE_SESSION_OWNERSHIP_REQUIRED', 'Solo puedes registrar eventos en tus sesiones en vivo.');
+            }
+            await assertTeacherOwnsGroup(tx, req.userCtx!.uid, existing[0].group_id);
+          }
+          if (d.playerUid) {
+            await assertTeacherCanAccessStudent(tx, req.userCtx!.uid, d.playerUid);
+          }
+        }
+        const { rows } = await tx.query(
+          `INSERT INTO live_sports_events (id, session_id, minute, event_type, team_side, player_uid, player_name, detail, created_by_uid)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+          [newId('lev'), sessionId, d.minute ?? 0, d.eventType, d.teamSide || 'HOME', d.playerUid || null, d.playerName || '', d.detail || '', req.userCtx!.uid]
+        );
+        return rows[0];
+      });
+      res.status(201).json({ item: created });
     } catch (err) {
       next(err);
     }
@@ -1236,6 +1362,9 @@ export function createExtendedRoutes(
         rankPosition: z.number().int().min(1).max(1000).optional(),
       });
       const d = schema.parse(req.body);
+      if (req.userCtx!.role === 'TEACHER') {
+        await assertTeacherCanAccessStudent(db, req.userCtx!.uid, d.studentUid);
+      }
       const id = newId('rnk');
       const { rows } = await db.query(
         `INSERT INTO player_rankings (id, season, discipline_id, student_uid, points, matches_played, goals_or_scores, assists, rank_position)
@@ -1291,6 +1420,9 @@ export function createExtendedRoutes(
         points: z.number().int().min(0).max(1000).optional(),
       });
       const d = schema.parse(req.body);
+      if (req.userCtx!.role === 'TEACHER') {
+        await assertTeacherCanAccessStudent(db, req.userCtx!.uid, d.studentUid);
+      }
       const { rows } = await db.query(
         `INSERT INTO student_achievements (id, student_uid, title, description, badge_code, points, awarded_by_uid)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
@@ -1339,6 +1471,12 @@ export function createExtendedRoutes(
         coachName: z.string().trim().max(120).optional(),
       });
       const d = schema.parse(req.body);
+      if (req.userCtx!.role === 'TEACHER') {
+        if (!d.groupId) {
+          throw Errors.forbidden('GROUP_OWNERSHIP_REQUIRED', 'Debes especificar uno de tus grupos asignados.');
+        }
+        await assertTeacherOwnsGroup(db, req.userCtx!.uid, d.groupId);
+      }
       const { rows } = await db.query(
         `INSERT INTO tournament_teams (id, tournament_id, name, group_id, coach_name)
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
@@ -1398,16 +1536,33 @@ export function createExtendedRoutes(
         playerUids: z.array(z.string().trim()).max(50).optional(),
       });
       const d = schema.parse(req.body);
-      if (req.userCtx!.role === 'TEACHER') await assertTeacherOwnsGroup(db, req.userCtx!.uid, d.groupId);
       const id = d.id || newId('cup');
-      const { rows } = await db.query(
-        `INSERT INTO team_call_ups (id, match_id, group_id, title, event_date, location, player_uids, created_by_uid)
-         VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7::jsonb, $8)
-         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, location = EXCLUDED.location, player_uids = EXCLUDED.player_uids
-         RETURNING *`,
-        [id, d.matchId || null, d.groupId, d.title, d.eventDate, d.location || '', JSON.stringify(d.playerUids || []), req.userCtx!.uid]
-      );
-      res.status(201).json({ item: rows[0] });
+      const item = await db.transaction(async (tx) => {
+        if (req.userCtx!.role === 'TEACHER') {
+          await assertTeacherOwnsGroup(tx, req.userCtx!.uid, d.groupId);
+          if (d.id) {
+            const { rows: prev } = await tx.query<{ group_id: string }>(
+              'SELECT group_id FROM team_call_ups WHERE id = $1 FOR UPDATE',
+              [d.id]
+            );
+            if (prev[0] && prev[0].group_id !== d.groupId) {
+              throw Errors.forbidden('GROUP_OWNERSHIP_REQUIRED', 'No puedes sobrescribir convocatorias de otro grupo.');
+            }
+            if (prev[0]) {
+              await assertTeacherOwnsGroup(tx, req.userCtx!.uid, prev[0].group_id);
+            }
+          }
+        }
+        const { rows } = await tx.query(
+          `INSERT INTO team_call_ups (id, match_id, group_id, title, event_date, location, player_uids, created_by_uid)
+           VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7::jsonb, $8)
+           ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, location = EXCLUDED.location, player_uids = EXCLUDED.player_uids
+           RETURNING *`,
+          [id, d.matchId || null, d.groupId, d.title, d.eventDate, d.location || '', JSON.stringify(d.playerUids || []), req.userCtx!.uid]
+        );
+        return rows[0];
+      });
+      res.status(201).json({ item });
     } catch (err) {
       next(err);
     }
@@ -1425,17 +1580,34 @@ export function createExtendedRoutes(
         notes: z.string().trim().max(500).optional(),
       });
       const d = schema.parse(req.body);
-      if (req.userCtx!.role === 'TEACHER') await assertTeacherOwnsGroup(db, req.userCtx!.uid, d.groupId);
       const id = d.id || newId('lnp');
-      const { rows } = await db.query(
-        `INSERT INTO team_lineups (id, call_up_id, group_id, formation, starters_json, substitutes_json, notes, created_by_uid)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)
-         ON CONFLICT (id) DO UPDATE SET formation = EXCLUDED.formation, starters_json = EXCLUDED.starters_json,
-           substitutes_json = EXCLUDED.substitutes_json, notes = EXCLUDED.notes, updated_at = NOW()
-         RETURNING *`,
-        [id, d.callUpId || null, d.groupId, d.formation || '4-3-3', JSON.stringify(d.starters || []), JSON.stringify(d.substitutes || []), d.notes || '', req.userCtx!.uid]
-      );
-      res.status(201).json({ item: rows[0] });
+      const item = await db.transaction(async (tx) => {
+        if (req.userCtx!.role === 'TEACHER') {
+          await assertTeacherOwnsGroup(tx, req.userCtx!.uid, d.groupId);
+          if (d.id) {
+            const { rows: prev } = await tx.query<{ group_id: string }>(
+              'SELECT group_id FROM team_lineups WHERE id = $1 FOR UPDATE',
+              [d.id]
+            );
+            if (prev[0] && prev[0].group_id !== d.groupId) {
+              throw Errors.forbidden('GROUP_OWNERSHIP_REQUIRED', 'No puedes sobrescribir alineaciones de otro grupo.');
+            }
+            if (prev[0]) {
+              await assertTeacherOwnsGroup(tx, req.userCtx!.uid, prev[0].group_id);
+            }
+          }
+        }
+        const { rows } = await tx.query(
+          `INSERT INTO team_lineups (id, call_up_id, group_id, formation, starters_json, substitutes_json, notes, created_by_uid)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)
+           ON CONFLICT (id) DO UPDATE SET formation = EXCLUDED.formation, starters_json = EXCLUDED.starters_json,
+             substitutes_json = EXCLUDED.substitutes_json, notes = EXCLUDED.notes, updated_at = NOW()
+           RETURNING *`,
+          [id, d.callUpId || null, d.groupId, d.formation || '4-3-3', JSON.stringify(d.starters || []), JSON.stringify(d.substitutes || []), d.notes || '', req.userCtx!.uid]
+        );
+        return rows[0];
+      });
+      res.status(201).json({ item });
     } catch (err) {
       next(err);
     }
@@ -1443,7 +1615,18 @@ export function createExtendedRoutes(
 
   router.delete('/sports/lineups/:id', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER'), async (req, res, next) => {
     try {
-      await db.query('DELETE FROM team_lineups WHERE id = $1', [String(req.params.id)]);
+      const id = String(req.params.id);
+      await db.transaction(async (tx) => {
+        const { rows: existing } = await tx.query<{ group_id: string }>(
+          'SELECT group_id FROM team_lineups WHERE id = $1 FOR UPDATE',
+          [id]
+        );
+        if (!existing[0]) throw Errors.notFound('Alineación no encontrada.');
+        if (req.userCtx!.role === 'TEACHER') {
+          await assertTeacherOwnsGroup(tx, req.userCtx!.uid, existing[0].group_id);
+        }
+        await tx.query('DELETE FROM team_lineups WHERE id = $1', [id]);
+      });
       res.json({ deleted: true });
     } catch (err) {
       next(err);
@@ -1476,10 +1659,30 @@ export function createExtendedRoutes(
 
   router.get('/sports/challenges/participations', requireActiveUser, async (req, res, next) => {
     try {
-      const { rows } = isAdminRole(req.userCtx!.role) || req.userCtx!.role === 'TEACHER'
-        ? await db.query('SELECT * FROM challenge_participations ORDER BY updated_at DESC LIMIT 200')
-        : await db.query('SELECT * FROM challenge_participations WHERE student_uid = $1 ORDER BY updated_at DESC', [req.userCtx!.uid]);
-      res.json({ items: rows });
+      const ctx = req.userCtx!;
+      if (isAdminRole(ctx.role)) {
+        const { rows } = await db.query('SELECT * FROM challenge_participations ORDER BY updated_at DESC LIMIT 200');
+        return res.json({ items: rows });
+      }
+      if (ctx.role === 'TEACHER') {
+        const { rows } = await db.query(
+          `SELECT cp.* FROM challenge_participations cp
+           INNER JOIN student_profiles sp ON sp.uid = cp.student_uid
+           INNER JOIN training_groups tg ON tg.id = sp.group_id
+           WHERE tg.teacher_uid = $1
+           ORDER BY cp.updated_at DESC LIMIT 200`,
+          [ctx.uid]
+        );
+        return res.json({ items: rows });
+      }
+      if (ctx.role === 'STUDENT') {
+        const { rows } = await db.query(
+          'SELECT * FROM challenge_participations WHERE student_uid = $1 ORDER BY updated_at DESC LIMIT 100',
+          [ctx.uid]
+        );
+        return res.json({ items: rows });
+      }
+      throw Errors.forbidden();
     } catch (err) {
       next(err);
     }
@@ -1488,16 +1691,83 @@ export function createExtendedRoutes(
   router.patch('/sports/challenges/:id/progress', requireActiveUser, async (req, res, next) => {
     try {
       const challengeId = String(req.params.id);
-      const status = z.enum(['JOINED', 'SUBMITTED', 'VERIFIED', 'REJECTED']).parse(req.body?.status || 'SUBMITTED');
-      const note = String(req.body?.note || '').slice(0, 300);
-      const { rows } = await db.query(
-        `INSERT INTO challenge_participations (id, challenge_id, student_uid, status, evidence_note)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (challenge_id, student_uid) DO UPDATE SET status = EXCLUDED.status, evidence_note = EXCLUDED.evidence_note, updated_at = NOW()
-         RETURNING *`,
-        [newId('chp'), challengeId, req.userCtx!.uid, status, note]
-      );
-      res.json({ item: rows[0] });
+      const schema = z.object({
+        status: z.enum(['JOINED', 'SUBMITTED', 'VERIFIED', 'REJECTED']).optional(),
+        note: z.string().trim().max(300).optional(),
+        studentUid: z.string().trim().min(2).max(128).optional(),
+      });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'Progreso de reto inválido.', parsed.error.flatten());
+      }
+      const ctx = req.userCtx!;
+      const status = parsed.data.status ?? 'SUBMITTED';
+      const note = parsed.data.note ?? '';
+      const isVerifierRole = isAdminRole(ctx.role) || ctx.role === 'TEACHER';
+
+      if (ctx.role === 'STUDENT') {
+        if (parsed.data.studentUid && parsed.data.studentUid !== ctx.uid) {
+          throw Errors.forbidden('CROSS_STUDENT_DENIED', 'No puedes modificar el progreso de otro estudiante.');
+        }
+        if (status === 'VERIFIED' || status === 'REJECTED') {
+          throw Errors.forbidden('CHALLENGE_SELF_VERIFY_FORBIDDEN', 'Los estudiantes no pueden autoverificar ni rechazar retos.');
+        }
+        const { rows } = await db.query(
+          `INSERT INTO challenge_participations (id, challenge_id, student_uid, status, evidence_note)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (challenge_id, student_uid) DO UPDATE
+             SET status = CASE WHEN challenge_participations.status = 'VERIFIED' THEN 'VERIFIED' ELSE EXCLUDED.status END,
+                 evidence_note = EXCLUDED.evidence_note,
+                 updated_at = NOW()
+           RETURNING *`,
+          [newId('chp'), challengeId, ctx.uid, status, note]
+        );
+        return res.json({ item: rows[0] });
+      }
+
+      if (!isVerifierRole) {
+        throw Errors.forbidden('ROLE_FORBIDDEN', 'Rol no autorizado para actualizar progreso de retos.');
+      }
+
+      const targetStudentUid = parsed.data.studentUid || '';
+      if (!targetStudentUid) {
+        throw Errors.badRequest('VALIDATION_ERROR', 'Debes indicar studentUid para revisar un reto.');
+      }
+      const item = await db.transaction(async (tx) => {
+        if (ctx.role === 'TEACHER') {
+          await assertTeacherCanAccessStudent(tx, ctx.uid, targetStudentUid);
+        }
+        const { rows: existing } = await tx.query<{ id: string; status: string }>(
+          'SELECT id, status FROM challenge_participations WHERE challenge_id = $1 AND student_uid = $2 FOR UPDATE',
+          [challengeId, targetStudentUid]
+        );
+        if (!existing[0]) {
+          throw Errors.notFound('Participación en el reto no encontrada.');
+        }
+        const { rows } = await tx.query(
+          `UPDATE challenge_participations
+           SET status = $1,
+               evidence_note = CASE WHEN $2 <> '' THEN $2 ELSE evidence_note END,
+               verified_by_uid = $3,
+               updated_at = NOW()
+           WHERE challenge_id = $4 AND student_uid = $5
+           RETURNING *`,
+          [status, note, ctx.uid, challengeId, targetStudentUid]
+        );
+        await recordAuditLog(tx, {
+          actorUid: ctx.uid,
+          actorEmail: ctx.email,
+          actorRole: ctx.role,
+          action: 'CHALLENGE_PARTICIPATION_REVIEWED',
+          entityType: 'CHALLENGE_PARTICIPATION',
+          entityId: existing[0].id,
+          previousSummary: `status=${existing[0].status}`,
+          newSummary: `student=${targetStudentUid} status=${status}`,
+          correlationId: req.correlationId,
+        });
+        return rows[0];
+      });
+      res.json({ item });
     } catch (err) {
       next(err);
     }
@@ -1532,7 +1802,37 @@ export function createExtendedRoutes(
   // ---------------- NOTIFICATIONS EXTRA & INSTITUTIONAL MODERATION ----------------
   router.get('/notifications/announcements/:id/versions', requireActiveUser, async (req, res, next) => {
     try {
-      const { rows } = await db.query('SELECT * FROM announcement_versions WHERE announcement_id = $1 ORDER BY version DESC', [String(req.params.id)]);
+      const announcementId = String(req.params.id);
+      const ctx = req.userCtx!;
+      const { rows: annRows } = await db.query<{ audience_role: string; group_id: string }>(
+        'SELECT audience_role, group_id FROM announcements WHERE id = $1',
+        [announcementId]
+      );
+      const ann = annRows[0];
+      if (!ann) throw Errors.notFound('Comunicado no encontrado.');
+      if (!isAdminRole(ctx.role)) {
+        const audienceAllowed = ann.audience_role === 'ALL' || ann.audience_role === ctx.role;
+        if (!audienceAllowed) {
+          throw Errors.forbidden('ANNOUNCEMENT_AUDIENCE_DENIED', 'No tienes acceso a las versiones de este comunicado.');
+        }
+        if (ann.group_id) {
+          if (ctx.role === 'TEACHER') {
+            await assertTeacherOwnsGroup(db, ctx.uid, ann.group_id);
+          } else if (ctx.role === 'STUDENT') {
+            const { rows: stuGrp } = await db.query<{ group_id: string | null }>(
+              'SELECT group_id FROM student_profiles WHERE uid = $1',
+              [ctx.uid]
+            );
+            if (stuGrp[0]?.group_id !== ann.group_id) {
+              throw Errors.forbidden('ANNOUNCEMENT_AUDIENCE_DENIED', 'No perteneces al grupo destinatario de este comunicado.');
+            }
+          }
+        }
+      }
+      const { rows } = await db.query(
+        'SELECT * FROM announcement_versions WHERE announcement_id = $1 ORDER BY version DESC LIMIT 50',
+        [announcementId]
+      );
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -1574,6 +1874,11 @@ export function createExtendedRoutes(
       const d = schema.parse(req.body);
       let queued = 0;
       await db.transaction(async (tx) => {
+        if (req.userCtx!.role === 'TEACHER') {
+          for (const uid of d.targetUids) {
+            await assertTeacherCanAccessStudent(tx, req.userCtx!.uid, uid);
+          }
+        }
         for (const uid of d.targetUids) {
           await tx.query(
             `INSERT INTO user_notifications (id, user_uid, category, title, body, reference_type, reference_id)

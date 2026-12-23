@@ -25,7 +25,11 @@ async function main() {
     driver: config.pgTestDriver,
   });
 
-  await runMigrations(db);
+  if (process.env.AUTO_MIGRATE === 'true') {
+    await runMigrations(db);
+  } else {
+    console.log('[sports-athletic-api] AUTO_MIGRATE is not true; skipping automatic migrations on startup.');
+  }
 
   const rateLimitStore: RateLimitStore =
     config.rateLimitStore === 'redis'
@@ -52,22 +56,45 @@ async function main() {
     rateLimitStore,
   });
 
-  const server = app.listen(config.port, () => {
+  const server = app.listen(config.port, config.host, () => {
     console.log(
-      `[sports-athletic-api] listening on :${config.port} env=${config.nodeEnv} db=${db.driverName} rl=${config.rateLimitStore} appCheck=${config.appCheckMode} izipayLive=${config.izipayLiveEnabled}`
+      `[sports-athletic-api] listening on http://${config.host}:${config.port} env=${config.nodeEnv} db=${db.driverName} rl=${config.rateLimitStore} appCheck=${config.appCheckMode} izipayLive=${config.izipayLiveEnabled}`
     );
   });
 
-  const shutdown = async () => {
-    server.close();
-    if (typeof rateLimitStore.close === 'function') {
-      await rateLimitStore.close().catch(() => undefined);
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[sports-athletic-api] received ${signal}, shutting down gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[sports-athletic-api] forced shutdown after grace period');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    try {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      if (typeof rateLimitStore.close === 'function') {
+        await rateLimitStore.close().catch(() => undefined);
+      }
+      await db.close();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (err) {
+      clearTimeout(forceTimer);
+      console.error('[sports-athletic-api] shutdown error:', err instanceof Error ? err.message : err);
+      process.exit(1);
     }
-    await db.close();
-    process.exit(0);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
 }
 
 main().catch((err) => {

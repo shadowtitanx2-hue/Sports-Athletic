@@ -14,6 +14,16 @@ const enrollmentSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+function maskPublicStudentName(raw: unknown): string {
+  const clean = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : '';
+  if (!clean) return 'Atleta';
+  const parts = clean.split(' ');
+  const first = parts[0] || 'Atleta';
+  if (parts.length === 1) return first;
+  const lastInitial = (parts[parts.length - 1] || '').charAt(0).toUpperCase();
+  return lastInitial ? `${first} ${lastInitial}.` : first;
+}
+
 export function createPublicRoutes(db: DbClient): Router {
   const router = Router();
 
@@ -60,7 +70,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, section, title, subtitle, body, cta_label, cta_url, image_url, sort_order, updated_at
-         FROM website_content WHERE published = TRUE ORDER BY sort_order ASC, id ASC`
+         FROM website_content WHERE published = TRUE ORDER BY sort_order ASC, id ASC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -72,7 +82,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, name, slug, description, icon_name, active, monthly_fee_pen
-         FROM disciplines WHERE active = TRUE ORDER BY name ASC`
+         FROM disciplines WHERE active = TRUE ORDER BY name ASC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -84,7 +94,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, discipline_id, name, min_age, max_age, gender, active
-         FROM categories WHERE active = TRUE ORDER BY min_age ASC, name ASC`
+         FROM categories WHERE active = TRUE ORDER BY min_age ASC, name ASC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -96,7 +106,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, name, address, city, field_type, capacity, active
-         FROM facilities WHERE active = TRUE ORDER BY name ASC`
+         FROM facilities WHERE active = TRUE ORDER BY name ASC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -108,7 +118,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, title, description, event_date, end_date, location, discipline_id, image_url
-         FROM events WHERE public_visible = TRUE ORDER BY event_date ASC`
+         FROM events WHERE public_visible = TRUE ORDER BY event_date ASC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -120,7 +130,7 @@ export function createPublicRoutes(db: DbClient): Router {
     try {
       const { rows } = await db.query(
         `SELECT id, name, discipline_id, category_id, start_date, end_date, location, status
-         FROM tournaments WHERE public_visible = TRUE ORDER BY start_date DESC`
+         FROM tournaments WHERE public_visible = TRUE ORDER BY start_date DESC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {
@@ -154,11 +164,24 @@ export function createPublicRoutes(db: DbClient): Router {
 
   router.get('/public/sports-tops', async (_req, res, next) => {
     try {
-      const { rows } = await db.query(
+      const { rows } = await db.query<{
+        id: string;
+        period_key: string;
+        discipline_id: string | null;
+        student_name: string;
+        metric_label: string;
+        metric_value: string | number;
+        rank_position: number;
+      }>(
         `SELECT id, period_key, discipline_id, student_name, metric_label, metric_value, rank_position
          FROM sports_tops_entries WHERE published = TRUE ORDER BY rank_position ASC LIMIT 50`
       );
-      res.json({ items: rows });
+      res.json({
+        items: rows.map((r) => ({
+          ...r,
+          student_name: maskPublicStudentName(r.student_name),
+        })),
+      });
     } catch (err) {
       next(err);
     }
@@ -169,7 +192,7 @@ export function createPublicRoutes(db: DbClient): Router {
       const { rows } = await db.query(
         `SELECT id, title, category, content, document_url, version, audience, updated_at
          FROM institutional_documents WHERE published = TRUE AND audience IN ('ALL', 'PUBLIC')
-         ORDER BY updated_at DESC`
+         ORDER BY updated_at DESC LIMIT 100`
       );
       res.json({ items: rows });
     } catch (err) {

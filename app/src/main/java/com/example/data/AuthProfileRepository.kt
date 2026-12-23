@@ -96,7 +96,15 @@ sealed interface AdminAccessCodeVerifyResult {
     data object Invalid : AdminAccessCodeVerifyResult
     data object NetworkError : AdminAccessCodeVerifyResult
     data object PermissionDenied : AdminAccessCodeVerifyResult
+    data object SuperAdminRecoveryRequired : AdminAccessCodeVerifyResult
     data object UnknownError : AdminAccessCodeVerifyResult
+}
+
+sealed interface SuperAdminRecoveryVerifyResult {
+    data class Verified(val challengeId: String, val uid: String, val email: String) : SuperAdminRecoveryVerifyResult
+    data class Denied(val errorCode: String, val message: String) : SuperAdminRecoveryVerifyResult
+    data object NetworkError : SuperAdminRecoveryVerifyResult
+    data object UnknownError : SuperAdminRecoveryVerifyResult
 }
 
 class AuthProfileRepository(
@@ -128,7 +136,8 @@ class AuthProfileRepository(
         } catch (e: BackendApiException) {
             if (currentUidProvider() == uid && e.httpStatus !in setOf(404)) throw e
             null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (currentUidProvider() == uid) throw e
             null
         }
     }
@@ -326,6 +335,8 @@ class AuthProfileRepository(
             throw e
         } catch (e: BackendApiException) {
             when {
+                e.httpStatus == 403 && e.errorCode == "SUPER_ADMIN_RECOVERY_DEDICATED_REQUIRED" ->
+                    AdminAccessCodeVerifyResult.SuperAdminRecoveryRequired
                 e.httpStatus == 403 && e.errorCode == "INVALID_ACCESS_CODE" -> AdminAccessCodeVerifyResult.Invalid
                 e.httpStatus == 401 || e.httpStatus == 403 -> AdminAccessCodeVerifyResult.PermissionDenied
                 e.httpStatus in setOf(408, 429, 502, 503, 504) -> AdminAccessCodeVerifyResult.NetworkError
@@ -338,6 +349,52 @@ class AuthProfileRepository(
         }
     }
 
+    suspend fun verifySuperAdminRecoveryCode(rawCode: String): SuperAdminRecoveryVerifyResult {
+        val cleanCode = rawCode.trim()
+        if (cleanCode.length < 8) {
+            return SuperAdminRecoveryVerifyResult.Denied(
+                errorCode = "VALIDATION_ERROR",
+                message = "El código de recuperación debe tener al menos 8 caracteres."
+            )
+        }
+        return try {
+            val body = FirestoreRepoHelpers.callApi("profile", "users", "admin_codes", "audit") {
+                apiProvider().verifySuperAdminRecoveryCode(mapOf("code" to cleanCode))
+            }
+            val verified = body["verified"] as? Boolean ?: false
+            val role = BackendMappers.str(body, "role")
+            if (verified && role == UserRole.SUPER_ADMIN.name) {
+                SuperAdminRecoveryVerifyResult.Verified(
+                    challengeId = BackendMappers.str(body, "challengeId"),
+                    uid = BackendMappers.str(body, "uid"),
+                    email = BackendMappers.str(body, "email")
+                )
+            } else {
+                SuperAdminRecoveryVerifyResult.Denied(
+                    errorCode = "INVALID_SUPER_ADMIN_RECOVERY_CODE",
+                    message = "El servidor no confirmó la recuperación de SUPER_ADMIN."
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: BackendApiException) {
+            when {
+                e.httpStatus in setOf(408, 502, 503, 504) -> SuperAdminRecoveryVerifyResult.NetworkError
+                e.httpStatus in setOf(400, 401, 403, 404, 409, 429) -> SuperAdminRecoveryVerifyResult.Denied(
+                    errorCode = e.errorCode,
+                    message = e.serverMessage.ifBlank {
+                        "No se pudo validar el código de recuperación de SUPER_ADMIN."
+                    }
+                )
+                else -> SuperAdminRecoveryVerifyResult.UnknownError
+            }
+        } catch (_: java.io.IOException) {
+            SuperAdminRecoveryVerifyResult.NetworkError
+        } catch (_: Exception) {
+            SuperAdminRecoveryVerifyResult.UnknownError
+        }
+    }
+
     suspend fun fetchAdminAccessCodeForCurrentUser(email: String): AdminAccessCodeLookupResult {
         val normalized = email.trim().lowercase()
         if (normalized.isBlank()) return AdminAccessCodeLookupResult.NotConfigured
@@ -345,11 +402,12 @@ class AuthProfileRepository(
             val rawItems = FirestoreRepoHelpers.callApi { apiProvider().getAdminAccessCodes() }.items
             val nowMs = System.currentTimeMillis()
             val found = rawItems.firstOrNull { raw ->
-                val target = BackendMappers.str(raw, "target_email", "email").lowercase()
-                val status = BackendMappers.str(raw, "status", default = "ACTIVE").uppercase()
+                val target = BackendMappers.str(raw, "target_email", "email").trim().lowercase()
+                val role = BackendMappers.str(raw, "role", default = "ADMIN").trim().uppercase()
+                val status = BackendMappers.str(raw, "status", default = "ACTIVE").trim().uppercase()
                 val expiresTs = BackendMappers.ts(raw, "expires_at", "expiresAt")
                 val notExpired = expiresTs == null || expiresTs.toDate().time > nowMs
-                target == normalized && status == "ACTIVE" && notExpired
+                target == normalized && role == UserRole.ADMIN.name && status == "ACTIVE" && notExpired
             }?.let(BackendMappers::toAdminAccessCode)
             if (found != null) AdminAccessCodeLookupResult.Found(found) else AdminAccessCodeLookupResult.NotConfigured
         } catch (e: CancellationException) {
@@ -601,7 +659,11 @@ class AuthProfileRepository(
         return try {
             val existingProfile = fetchExistingUserProfile(uid)
             if (existingProfile != null && existingProfile.parsedRole != UserRole.GUEST) {
-                if (existingProfile.parsedRole.isAdminAccess || existingProfile.isSuperAdminAccount) {
+                if (existingProfile.isSuperAdminAccount) {
+                    return Result.failure(
+                        SecurityException("La recuperación de SUPER_ADMIN requiere el flujo dedicado de recuperación.")
+                    )
+                } else if (existingProfile.parsedRole.isAdminAccess) {
                     when (verifyAdminAccessCode(trimmed, preliminary = false)) {
                         is AdminAccessCodeVerifyResult.Verified -> {
                             com.example.network.RealtimeSyncBus.notifyChanged("profile")
@@ -614,6 +676,9 @@ class AuthProfileRepository(
                         }
                         AdminAccessCodeVerifyResult.PermissionDenied -> {
                             return Result.failure(SecurityException("No cuentas con permisos administrativos vigentes para validar este código."))
+                        }
+                        AdminAccessCodeVerifyResult.SuperAdminRecoveryRequired -> {
+                            return Result.failure(SecurityException("La recuperación de SUPER_ADMIN requiere el flujo dedicado de recuperación."))
                         }
                         AdminAccessCodeVerifyResult.NetworkError -> {
                             return Result.failure(IllegalStateException("Error de red al validar el código administrativo. Intenta nuevamente."))

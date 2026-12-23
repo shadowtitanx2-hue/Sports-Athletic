@@ -11,6 +11,7 @@
     "dev": "tsx watch src/server.ts",
     "migrate": "tsx src/db/migrateCli.ts",
     "migrate:firestore": "tsx src/migrators/runMigrationCli.ts",
+    "recover:super-admin": "tsx src/auth/superAdminRecoveryCli.ts",
     "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {

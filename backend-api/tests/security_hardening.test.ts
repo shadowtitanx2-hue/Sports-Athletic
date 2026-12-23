@@ -1462,4 +1462,163 @@ test('Recuperación segura de acceso por SUPER_ADMIN: revocación, max_uses=1, e
   }
 });
 
+test('Rechaza APP_CHECK_MODE / RATE_LIMIT_STORE inválidos, falla cerrado ante error de Redis y exige target_email en recuperación', async () => {
+  assert.throws(
+    () => loadConfig({ NODE_ENV: 'test', APP_CHECK_MODE: 'enforced' }),
+    /Invalid APP_CHECK_MODE configuration/
+  );
+  assert.throws(
+    () => loadConfig({ NODE_ENV: 'test', APP_CHECK_MODE: 'bogus' }),
+    /Invalid APP_CHECK_MODE configuration/
+  );
+  assert.throws(
+    () => loadConfig({ NODE_ENV: 'test', RATE_LIMIT_STORE: 'memcached' }),
+    /Invalid RATE_LIMIT_STORE configuration/
+  );
+  assert.equal(loadConfig({ NODE_ENV: 'test' }).appCheckMode, 'off');
+  assert.equal(loadConfig({ NODE_ENV: 'test' }).rateLimitStore, 'memory');
+
+  // Failing RateLimitStore MUST fail closed (503 RATE_LIMIT_UNAVAILABLE), never bypass rate limiting
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockIdentityProvider();
+  const appFailClosed = createApp({
+    db,
+    config: loadConfig({
+      NODE_ENV: 'test',
+      QR_SIGNING_SECRET: 'test-qr-secret-key-at-least-32-chars-long',
+    }),
+    tokenVerifier: verifier,
+    rateLimitStore: {
+      increment() {
+        throw new Error('REDIS_DOWN_SIMULATED');
+      },
+    },
+  });
+  const failSrv = http.createServer(appFailClosed);
+  await new Promise<void>((resolve) => failSrv.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (failSrv.address() as { port: number }).port;
+    const res = await fetch(`http://127.0.0.1:${port}/api/v1/public/app-status`);
+    assert.equal(res.status, 503);
+    const body = (await res.json()) as { error?: { code?: string } };
+    assert.equal(body.error?.code, 'RATE_LIMIT_UNAVAILABLE');
+  } finally {
+    await new Promise<void>((resolve) => failSrv.close(() => resolve()));
+  }
+
+  // Revoked token code maps to 401 TOKEN_REVOKED, and unbound recovery code (target_email='') is denied
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified, must_reset_access_code)
+     VALUES ('stu_bind', 'stu.bind@example.invalid', 'Stu Bind', 'STUDENT', 'ACTIVE', TRUE, TRUE)`
+  );
+  const unboundCode = generateSecureAccessCode();
+  await db.query(
+    `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+     VALUES ('ac_unbound', $1, $2, 'STUDENT', '', 'ACTIVE', 1, 0, NOW() + INTERVAL '7 days', 'stu_bind')`,
+    [sha256Hex(unboundCode), unboundCode.slice(0, 8)]
+  );
+  verifier.registerToken('tok_stu_bind', {
+    uid: 'stu_bind',
+    email: 'stu.bind@example.invalid',
+    emailVerified: true,
+    displayName: 'Stu Bind',
+    tokenIssuedAtSec: 1,
+    expiresAtSec: 9999999999,
+  });
+  const revokingVerifier: TokenVerifier = {
+    async verifyIdToken(idToken: string): Promise<VerifiedIdentity> {
+      if (idToken === 'tok_revoked_code') {
+        const err = new Error('Token failure') as Error & { code: string };
+        err.code = 'auth/id-token-revoked';
+        throw err;
+      }
+      return verifier.verifyIdToken(idToken);
+    },
+  };
+  const srv = createApp({
+    db,
+    config: loadConfig({
+      NODE_ENV: 'test',
+      QR_SIGNING_SECRET: 'test-qr-secret-key-at-least-32-chars-long',
+    }),
+    tokenVerifier: revokingVerifier,
+  });
+  const httpSrv = http.createServer(srv);
+  await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (httpSrv.address() as { port: number }).port;
+    const revRes = await fetch(`http://127.0.0.1:${port}/api/v1/auth/profile`, {
+      headers: { Authorization: 'Bearer tok_revoked_code' },
+    });
+    const revBody = (await revRes.json()) as { error: { code: string } };
+    assert.equal(revRes.status, 401);
+    assert.equal(revBody.error.code, 'TOKEN_REVOKED');
+
+    const recRes = await fetch(`http://127.0.0.1:${port}/api/v1/auth/recovery-code/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok_stu_bind',
+      },
+      body: JSON.stringify({ code: unboundCode }),
+    });
+    const recBody = (await recRes.json()) as { error: { code: string } };
+    assert.equal(recRes.status, 403);
+    assert.equal(recBody.error.code, 'ACCESS_CODE_EMAIL_MISMATCH');
+
+    // Empty user.email in DB must NOT bypass target_email comparison
+    await db.query(
+      `INSERT INTO users (uid, email, display_name, role, status, email_verified, must_reset_access_code)
+       VALUES ('stu_empty_db_email', '', 'Empty Email', 'STUDENT', 'ACTIVE', TRUE, TRUE)`
+    );
+    const boundForEmptyUserCode = generateSecureAccessCode();
+    await db.query(
+      `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+       VALUES ('ac_empty_db_email', $1, $2, 'STUDENT', 'empty.db@example.invalid', 'ACTIVE', 1, 0, NOW() + INTERVAL '7 days', 'stu_bind')`,
+      [sha256Hex(boundForEmptyUserCode), boundForEmptyUserCode.slice(0, 8)]
+    );
+    verifier.registerToken('tok_empty_db_email', {
+      uid: 'stu_empty_db_email',
+      email: 'empty.db@example.invalid',
+      emailVerified: true,
+      displayName: 'Empty Email',
+      tokenIssuedAtSec: 1,
+      expiresAtSec: 9999999999,
+    });
+    const emptyDbRes = await fetch(`http://127.0.0.1:${port}/api/v1/auth/recovery-code/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok_empty_db_email',
+      },
+      body: JSON.stringify({ code: boundForEmptyUserCode }),
+    });
+    const emptyDbBody = (await emptyDbRes.json()) as { error: { code: string } };
+    assert.equal(emptyDbRes.status, 403);
+    assert.equal(emptyDbBody.error.code, 'ACCESS_CODE_EMAIL_MISMATCH');
+
+    // Whitespace + case-insensitive normalization succeeds when all three emails match
+    const normCode = generateSecureAccessCode();
+    await db.query(
+      `INSERT INTO admin_access_codes (id, code_hash, code_prefix, role, target_email, status, max_uses, uses_count, expires_at, created_by_uid)
+       VALUES ('ac_norm_email', $1, $2, 'STUDENT', '  Stu.Bind@Example.Invalid  ', 'ACTIVE', 1, 0, NOW() + INTERVAL '7 days', 'stu_bind')`,
+      [sha256Hex(normCode), normCode.slice(0, 8)]
+    );
+    const normRes = await fetch(`http://127.0.0.1:${port}/api/v1/auth/recovery-code/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok_stu_bind',
+      },
+      body: JSON.stringify({ code: normCode }),
+    });
+    assert.equal(normRes.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    await db.close();
+  }
+});
+
+
 

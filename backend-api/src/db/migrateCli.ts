@@ -5,9 +5,15 @@ import { runMigrations } from './migrate.js';
 
 async function main() {
   const cfg = loadConfig();
+  if (cfg.nodeEnv === 'production' && !cfg.databaseUrl) {
+    throw new Error('DATABASE_URL is mandatory in production');
+  }
   const db = createDbClient({
     databaseUrl: cfg.databaseUrl,
     ssl: cfg.pgSsl,
+    sslRejectUnauthorized: cfg.pgSslRejectUnauthorized,
+    sslCa: cfg.pgSslCa,
+    nodeEnv: cfg.nodeEnv,
     driver: cfg.pgTestDriver,
   });
   try {

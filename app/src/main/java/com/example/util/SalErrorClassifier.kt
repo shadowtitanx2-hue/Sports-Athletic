@@ -67,6 +67,74 @@ object SalErrorClassifier {
                 canRetry = false
             )
         }
+        if (throwable is com.example.network.BackendApiException) {
+            val cleanServerMsg = throwable.serverMessage.trim()
+            return when (throwable.httpStatus) {
+                401 -> classify(
+                    rawMessage = buildCauseText(throwable),
+                    isOnline = isOnline,
+                    subject = subject,
+                    appCheckState = appCheckState
+                )
+                403 -> classify(
+                    rawMessage = buildCauseText(throwable),
+                    isOnline = isOnline,
+                    subject = subject,
+                    appCheckState = appCheckState
+                )
+                404 -> FriendlyErrorInfo(
+                    kind = SalErrorKind.NOT_FOUND,
+                    title = "Elemento no encontrado",
+                    message = cleanServerMsg.ifBlank { "No encontramos $subject o el endpoint no está disponible (HTTP 404)." },
+                    actionHint = "Verifica la ruta de la API o actualiza la pantalla.",
+                    canRetry = false
+                )
+                429 -> FriendlyErrorInfo(
+                    kind = SalErrorKind.SLOW_CONNECTION,
+                    title = "Límite temporal alcanzado (HTTP 429)",
+                    message = cleanServerMsg.ifBlank { "Se realizaron demasiadas solicitudes seguidas sobre $subject." },
+                    actionHint = "Espera unos segundos antes de volver a intentarlo.",
+                    canRetry = true
+                )
+                502, 503, 504 -> {
+                    val message = if (throwable.errorCode == "AUTH_SERVICE_UNAVAILABLE") {
+                        cleanServerMsg.ifBlank {
+                            "El servicio de verificación de sesión no está disponible temporalmente al consultar $subject."
+                        }
+                    } else {
+                        cleanServerMsg.ifBlank {
+                            "El servidor puede estar iniciándose tras un periodo de inactividad o temporalmente no disponible al consultar $subject."
+                        }
+                    }
+                    val actionHint = if (throwable.errorCode == "AUTH_SERVICE_UNAVAILABLE") {
+                        "Espera unos segundos y reintenta. Si persiste, revisa la configuración de credenciales del servidor."
+                    } else {
+                        "Espera entre 30 y 60 segundos mientras el servidor despierta e intenta nuevamente."
+                    }
+                    FriendlyErrorInfo(
+                        kind = SalErrorKind.GENERIC,
+                        title = "Servidor temporalmente no disponible (HTTP ${throwable.httpStatus})",
+                        message = message,
+                        actionHint = actionHint,
+                        canRetry = true
+                    )
+                }
+                in 500..599 -> FriendlyErrorInfo(
+                    kind = SalErrorKind.GENERIC,
+                    title = "Error del servidor (HTTP ${throwable.httpStatus})",
+                    message = cleanServerMsg.ifBlank { "El backend respondió con un error interno al consultar $subject." },
+                    actionHint = "Revisa los registros del servidor o intenta nuevamente en unos segundos.",
+                    canRetry = true
+                )
+                else -> FriendlyErrorInfo(
+                    kind = SalErrorKind.GENERIC,
+                    title = "Error de solicitud (HTTP ${throwable.httpStatus})",
+                    message = cleanServerMsg.ifBlank { "No se pudo completar la operación sobre $subject." },
+                    actionHint = "Verifica los datos enviados e intenta nuevamente.",
+                    canRetry = false
+                )
+            }
+        }
         val raw = buildCauseText(throwable)
         return classify(
             rawMessage = raw,
@@ -85,6 +153,40 @@ object SalErrorClassifier {
         val normalized = rawMessage.orEmpty().trim().lowercase(Locale.ROOT)
         val safeSubject = subject.trim().ifEmpty { "la información" }
 
+        if (matchesAny(
+                normalized,
+                "connection refused",
+                "econnrefused",
+                "failed to connect",
+                "connectexception"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Conexión rechazada por el servidor",
+                message = "No se pudo establecer conexión con el backend al consultar $safeSubject.",
+                actionHint = "Confirma que el servidor esté encendido, que la IP/puerto de depuración sean correctos y que el firewall permita la red privada.",
+                canRetry = true
+            )
+        }
+
+        if (matchesAny(
+                normalized,
+                "sslexception",
+                "sslhandshakeexception",
+                "certificate",
+                "cleartext"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.GENERIC,
+                title = "Conexión bloqueada por seguridad de red",
+                message = "La app rechazó la conexión no segura o no verificada al consultar $safeSubject.",
+                actionHint = "En producción se exige HTTPS válido. En depuración verifica la IP LAN configurada.",
+                canRetry = false
+            )
+        }
+
         if (!isOnline || matchesAny(
                 normalized,
                 "sin conexión",
@@ -96,7 +198,6 @@ object SalErrorClassifier {
                 "a network error",
                 "failed to get document because the client is offline",
                 "no address associated",
-                "connectexception",
                 "unavailable"
             )
         ) {

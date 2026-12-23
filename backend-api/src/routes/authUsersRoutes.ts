@@ -14,6 +14,7 @@ import {
   sha256Hex,
   USER_QUOTA_LIMITS,
 } from '../auth/ownership.js';
+import { verifySuperAdminRecoveryChallenge } from '../auth/superAdminRecovery.js';
 import { requireRoles } from '../middleware/authMiddleware.js';
 
 const updateSelfProfileSchema = z.object({
@@ -64,11 +65,16 @@ const updateUserRoleSchema = z.object({
   reason: z.string().trim().min(3).max(200).optional(),
 }).strict();
 
+export interface AuthUsersRoutesOptions {
+  superAdminRecoveryEnabled?: boolean;
+}
+
 export function createAuthUsersRoutes(
   db: DbClient,
   verifyTokenOnly: RequestHandler,
   requireActiveUser: RequestHandler,
-  userLookup?: UserLookupService
+  userLookup?: UserLookupService,
+  options: AuthUsersRoutesOptions = {}
 ): Router {
   const router = Router();
 
@@ -157,7 +163,7 @@ export function createAuthUsersRoutes(
 
   async function redeemRecoveryCodeForExistingUser(
     tx: DbClient,
-    identity: { uid: string; email: string },
+    identity: { uid: string; email: string; emailVerified: boolean },
     user: { uid: string; email: string; role: UserRole; status: string },
     rawCode: string,
     correlationId?: string
@@ -176,22 +182,25 @@ export function createAuthUsersRoutes(
       });
       return { outcome: 'SUSPENDED', status: user.status };
     }
-    if (user.role === 'GUEST') {
+    if (user.role === 'GUEST' || user.role === 'SUPER_ADMIN') {
       await recordAuditLog(tx, {
         actorUid: identity.uid,
         actorEmail: identity.email,
         actorRole: user.role,
         action: 'FAILED_RECOVERY_CODE',
         entityType: 'ACCESS_CODE',
-        entityId: 'guest_role',
+        entityId: user.role === 'SUPER_ADMIN' ? 'super_admin_dedicated_required' : 'guest_role',
         outcome: 'DENIED',
-        newSummary: 'Cuenta GUEST no tiene flujo de recuperación institucional',
+        newSummary:
+          user.role === 'SUPER_ADMIN'
+            ? 'SUPER_ADMIN debe recuperarse exclusivamente mediante procedimiento dedicado offline'
+            : 'Cuenta GUEST no tiene flujo de recuperación institucional',
         correlationId,
       });
       return { outcome: 'ROLE_FORBIDDEN', role: user.role };
     }
 
-    const expectedCodeRole = user.role === 'SUPER_ADMIN' ? 'ADMIN' : user.role;
+    const expectedCodeRole = user.role;
     const codeHash = sha256Hex(rawCode);
     const { rows: codes } = await tx.query<{
       id: string;
@@ -238,7 +247,17 @@ export function createAuthUsersRoutes(
       });
       return { outcome: 'EXHAUSTED', codeId: code.id };
     }
-    if (code.target_email && code.target_email.toLowerCase() !== identity.email.toLowerCase()) {
+    const codeTargetEmail = (code.target_email || '').trim().toLowerCase();
+    const callerEmail = (identity.email || '').trim().toLowerCase();
+    const accountEmail = (user.email || '').trim().toLowerCase();
+    if (
+      !identity.emailVerified ||
+      !codeTargetEmail ||
+      !callerEmail ||
+      !accountEmail ||
+      codeTargetEmail !== callerEmail ||
+      codeTargetEmail !== accountEmail
+    ) {
       await recordAuditLog(tx, {
         actorUid: identity.uid,
         actorEmail: identity.email,
@@ -247,7 +266,7 @@ export function createAuthUsersRoutes(
         entityType: 'ACCESS_CODE',
         entityId: code.id,
         outcome: 'DENIED',
-        newSummary: `Código de recuperación pertenece a otro correo id=${code.id}`,
+        newSummary: `Código de recuperación sin correo verificado y vinculado coincidente id=${code.id}`,
         correlationId,
       });
       return { outcome: 'EMAIL_MISMATCH', codeId: code.id };
@@ -365,6 +384,20 @@ export function createAuthUsersRoutes(
           must_reset_access_code: boolean;
         }>('SELECT uid, email, role, status, must_reset_access_code FROM users WHERE uid = $1 FOR UPDATE', [identity.uid]);
         if (existing[0]) {
+          if (existing[0].role === 'SUPER_ADMIN') {
+            await recordAuditLog(tx, {
+              actorUid: identity.uid,
+              actorEmail: identity.email,
+              actorRole: 'SUPER_ADMIN',
+              action: 'FAILED_RECOVERY_CODE',
+              entityType: 'USER',
+              entityId: existing[0].uid,
+              outcome: 'DENIED',
+              newSummary: 'Intento bloqueado de usar /auth/first-access-setup en cuenta SUPER_ADMIN',
+              correlationId: req.correlationId,
+            });
+            return { kind: 'RECOVERY' as const, recovery: { outcome: 'ROLE_FORBIDDEN' as const, role: 'SUPER_ADMIN' as UserRole } };
+          }
           if (existing[0].status !== 'ACTIVE') {
             return { kind: 'RECOVERY' as const, recovery: { outcome: 'SUSPENDED' as const, status: existing[0].status } };
           }
@@ -538,6 +571,31 @@ export function createAuthUsersRoutes(
     }
   });
 
+  // Dedicated independent recovery verification for the single original SUPER_ADMIN account.
+  // Disabled by default (SUPER_ADMIN_RECOVERY_ENABLED=false) and never alters uid, email, role, or status.
+  router.post('/auth/super-admin-recovery/verify', verifyTokenOnly, async (req, res, next) => {
+    try {
+      const identity = req.authIdentity!;
+      const parsed = verifyAccessCodeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw Errors.badRequest(
+          'VALIDATION_ERROR',
+          'El código de recuperación SUPER_ADMIN debe tener al menos 8 caracteres.',
+          parsed.error.flatten()
+        );
+      }
+      const verified = await verifySuperAdminRecoveryChallenge(db, {
+        enabled: Boolean(options.superAdminRecoveryEnabled),
+        identity,
+        rawCode: parsed.data.code,
+        correlationId: req.correlationId,
+      });
+      res.json(verified);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get('/auth/profile', requireActiveUser, async (req, res, next) => {
     try {
       const { rows } = await db.query(
@@ -652,8 +710,13 @@ export function createAuthUsersRoutes(
 
       const candidateHash = sha256Hex(parsed.data.code);
       const result = await db.transaction(async (tx) => {
-        const { rows: userRows } = await tx.query<{ uid: string; role: UserRole; status: string }>(
-          'SELECT uid, role, status FROM users WHERE uid = $1 FOR UPDATE',
+        const { rows: userRows } = await tx.query<{
+          uid: string;
+          role: UserRole;
+          status: string;
+          must_reset_access_code: boolean;
+        }>(
+          'SELECT uid, role, status, must_reset_access_code FROM users WHERE uid = $1 FOR UPDATE',
           [identity.uid]
         );
         const existingUser = userRows[0];
@@ -684,6 +747,20 @@ export function createAuthUsersRoutes(
             correlationId: req.correlationId,
           });
           return { outcome: 'ROLE_FORBIDDEN' as const, role: existingUser.role };
+        }
+        if (existingUser?.role === 'SUPER_ADMIN' && existingUser.must_reset_access_code) {
+          await recordAuditLog(tx, {
+            actorUid: identity.uid,
+            actorEmail: normalizedEmail,
+            actorRole: 'SUPER_ADMIN',
+            action: 'FAILED_ADMIN_ACCESS_CODE',
+            entityType: 'ACCESS_CODE',
+            entityId: 'super_admin_recovery_required',
+            outcome: 'DENIED',
+            newSummary: 'SUPER_ADMIN en recuperación debe completar /auth/super-admin-recovery/verify',
+            correlationId: req.correlationId,
+          });
+          return { outcome: 'SUPER_ADMIN_RECOVERY_REQUIRED' as const };
         }
 
         const { rows: codes } = await tx.query<{
@@ -786,6 +863,12 @@ export function createAuthUsersRoutes(
       }
       if (result.outcome === 'ROLE_FORBIDDEN') {
         throw Errors.forbidden('ROLE_FORBIDDEN', `Rol ${result.role} no autorizado para códigos administrativos.`);
+      }
+      if (result.outcome === 'SUPER_ADMIN_RECOVERY_REQUIRED') {
+        throw Errors.forbidden(
+          'SUPER_ADMIN_RECOVERY_DEDICATED_REQUIRED',
+          'Tu cuenta SUPER_ADMIN tiene una recuperación pendiente; valida el código único mediante el flujo de recuperación SUPER_ADMIN.'
+        );
       }
       if (result.outcome === 'EXHAUSTED') {
         throw Errors.forbidden('ACCESS_CODE_EXHAUSTED', 'El código de acceso administrativo ya alcanzó su límite de usos.');

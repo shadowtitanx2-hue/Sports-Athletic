@@ -94,7 +94,10 @@ test('Migrador Firestore -> PostgreSQL es idempotente y mantiene paridad exacta'
     bundle.collections.enrollmentRequests = [
       { id: 'enr_no_phone', applicantName: 'Postulante Sin Telefono', contactEmail: 'post@example.invalid', status: 'PENDING' },
     ];
-    const first = await migrateFirestoreExportToPostgres(db, bundle);
+    const first = await migrateFirestoreExportToPostgres(db, bundle, {
+      allowSuperAdminUid: 'sa_mig_1',
+      allowSuperAdminEmail: 'sa.mig@example.invalid',
+    });
     assert.equal(first.migratedCounts.users, 3);
     assert.equal(first.migratedCounts.studentFees, 1);
     assert.equal(first.warnings.length, 0);
@@ -105,7 +108,10 @@ test('Migrador Firestore -> PostgreSQL es idempotente y mantiene paridad exacta'
     assert.equal(enrRow.rows[0]?.applicant_phone, '');
 
     // Segunda ejecución idempotente (sin duplicados ni fallo por FK/PK)
-    const second = await migrateFirestoreExportToPostgres(db, bundle);
+    const second = await migrateFirestoreExportToPostgres(db, bundle, {
+      allowSuperAdminUid: 'sa_mig_1',
+      allowSuperAdminEmail: 'sa.mig@example.invalid',
+    });
     assert.equal(second.migratedCounts.users, 3);
 
     const parity = await verifyMigrationParity(db, bundle);
@@ -122,7 +128,10 @@ test('Endpoints extendidos REST v1: upserts idempotentes, settings Izipay, invit
   await runMigrations(db);
   const verifier = new MockTokenVerifier();
   const bundle = buildSampleExport();
-  await migrateFirestoreExportToPostgres(db, bundle);
+  await migrateFirestoreExportToPostgres(db, bundle, {
+    allowSuperAdminUid: 'sa_mig_1',
+    allowSuperAdminEmail: 'sa.mig@example.invalid',
+  });
 
   verifier.register('tok_sa', { uid: 'sa_mig_1', email: 'sa.mig@example.invalid', emailVerified: true, displayName: 'Carlos Admin', tokenIssuedAtSec: 1, expiresAtSec: 9999999999 });
   verifier.register('tok_tea', { uid: 'tea_mig_1', email: 'tea.mig@example.invalid', emailVerified: true, displayName: 'Luis Coach', tokenIssuedAtSec: 1, expiresAtSec: 9999999999 });

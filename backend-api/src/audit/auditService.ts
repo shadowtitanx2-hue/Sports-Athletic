@@ -24,6 +24,7 @@ export function sanitizeAuditText(raw: string, maxLen = 480): string {
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, '[REDACTED_JWT]')
     .replace(/\bSAL-[A-Z0-9]{3,}-[A-Z0-9]{3,}\b/gi, '[REDACTED_CODE]')
+    .replace(/\bSALSA-[A-Z0-9-]{8,}\b/gi, '[REDACTED_CODE]')
     .replace(SENSITIVE_KV_REGEX, '$1$2[REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()

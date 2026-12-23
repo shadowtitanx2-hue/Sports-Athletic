@@ -800,6 +800,76 @@ class RestApiMigrationIntegrationTest {
     }
 
     @Test
+    fun superAdminRecoveryVerify_callsDedicatedEndpoint_handlesErrors_andBlocksFirstAccessSetup() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "verified": true,
+                      "challengeId": "sarec_101",
+                      "uid": "sa_orig_uid",
+                      "email": "eltails9000@gmail.com",
+                      "role": "SUPER_ADMIN",
+                      "status": "ACTIVE",
+                      "mustResetAccessCode": false
+                    }
+                    """.trimIndent()
+                )
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"code":"SUPER_ADMIN_RECOVERY_LOCKED","message":"Código bloqueado tras demasiados intentos"}}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "user": {
+                        "uid": "sa_orig_uid",
+                        "email": "eltails9000@gmail.com",
+                        "display_name": "Administrador Principal",
+                        "role": "SUPER_ADMIN",
+                        "status": "ACTIVE",
+                        "must_reset_access_code": true
+                      }
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = buildTestRepo(uid = "sa_orig_uid") { "jwt_super_admin" }
+
+        val ok = repo.verifySuperAdminRecoveryCode("SALSA-111122223333-444455556666-777788889999")
+        assertTrue(ok is com.example.data.SuperAdminRecoveryVerifyResult.Verified)
+        val okData = ok as com.example.data.SuperAdminRecoveryVerifyResult.Verified
+        assertEquals("sarec_101", okData.challengeId)
+        assertEquals("sa_orig_uid", okData.uid)
+        assertEquals("eltails9000@gmail.com", okData.email)
+
+        val verifyReq = server.takeRequest()
+        assertEquals("POST", verifyReq.method)
+        assertEquals("/api/v1/auth/super-admin-recovery/verify", verifyReq.path)
+        assertEquals("Bearer jwt_super_admin", verifyReq.getHeader("Authorization"))
+
+        val locked = repo.verifySuperAdminRecoveryCode("SALSA-BADCODE00000-000000000000-000000000000")
+        assertTrue(locked is com.example.data.SuperAdminRecoveryVerifyResult.Denied)
+        assertEquals("SUPER_ADMIN_RECOVERY_LOCKED", (locked as com.example.data.SuperAdminRecoveryVerifyResult.Denied).errorCode)
+        server.takeRequest()
+
+        val firstSetupAttempt = repo.completeFirstAccessSetup("SALSA-111122223333-444455556666-777788889999")
+        assertTrue(firstSetupAttempt.isFailure)
+        assertTrue(firstSetupAttempt.exceptionOrNull() is SecurityException)
+    }
+
+    @Test
     fun featureFlags_remainStrictlyDisabled() {
         assertFalse(FeatureFlags.PARENT_PORTAL_ENABLED)
         assertFalse(FeatureFlags.IZIPAY_LIVE_ENABLED)

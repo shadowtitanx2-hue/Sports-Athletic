@@ -6,6 +6,7 @@ import com.example.data.AdminAccessCodeLookupResult
 import com.example.data.AdminAccessCodeVerifyResult
 import com.example.data.AuthProfileRepository
 import com.example.data.LocalPreferencesStore
+import com.example.data.SuperAdminRecoveryVerifyResult
 import com.example.model.AccountStatus
 import com.example.model.UiState
 import com.example.model.UserAccount
@@ -44,7 +45,9 @@ data class AdminCodeChallenge(
     val email: String,
     val codeId: String,
     val errorMessage: String? = null,
-    val isVerifying: Boolean = false
+    val isVerifying: Boolean = false,
+    val isSuperAdminAccount: Boolean = false,
+    val isSuperAdminRecovery: Boolean = false
 )
 
 class AuthGateViewModel(
@@ -486,6 +489,19 @@ class AuthGateViewModel(
 
                 var verifiedCodeId: String? = null
                 if (isAdminCandidate) {
+                    val isSuperAdminProfile = existingAccount?.isSuperAdminAccount == true
+                    if (isSuperAdminProfile && existingAccount.mustResetAccessCode) {
+                        pendingChallengeUser = firebaseUser
+                        pendingSignInAccessCode = null
+                        _pendingAdminCodeChallenge.value = AdminCodeChallenge(
+                            email = email,
+                            codeId = "super_admin_recovery",
+                            isSuperAdminAccount = true,
+                            isSuperAdminRecovery = true
+                        )
+                        _profileState.value = UiState.Success(existingAccount)
+                        return@launch
+                    }
                     val configuredCode = when (val lookup = authRepo.fetchAdminAccessCodeForCurrentUser(email)) {
                         is AdminAccessCodeLookupResult.Found -> lookup.code
                         AdminAccessCodeLookupResult.NotConfigured -> null
@@ -537,6 +553,27 @@ class AuthGateViewModel(
                                     )
                                     return@launch
                                 }
+                                AdminAccessCodeVerifyResult.SuperAdminRecoveryRequired -> {
+                                    pendingChallengeUser = firebaseUser
+                                    pendingSignInAccessCode = null
+                                    _pendingAdminCodeChallenge.value = AdminCodeChallenge(
+                                        email = email,
+                                        codeId = "super_admin_recovery",
+                                        errorMessage = "Esta cuenta requiere completar primero el código de recuperación dedicado de SUPER_ADMIN.",
+                                        isSuperAdminAccount = true,
+                                        isSuperAdminRecovery = true
+                                    )
+                                    _profileState.value = UiState.Success(
+                                        existingAccount ?: UserAccount(
+                                            userId = firebaseUser.uid,
+                                            email = email,
+                                            role = UserRole.SUPER_ADMIN.name,
+                                            status = AccountStatus.ACTIVE.name,
+                                            mustResetAccessCode = true
+                                        )
+                                    )
+                                    return@launch
+                                }
                                 AdminAccessCodeVerifyResult.UnknownError -> {
                                     _profileState.value = UiState.Error(
                                         "No se pudo confirmar la verificación de acceso administrativo en este momento. Intenta nuevamente más tarde."
@@ -551,7 +588,9 @@ class AuthGateViewModel(
                             _pendingAdminCodeChallenge.value = AdminCodeChallenge(
                                 email = email,
                                 codeId = configuredCode.id,
-                                errorMessage = verifyError
+                                errorMessage = verifyError,
+                                isSuperAdminAccount = isSuperAdminProfile,
+                                isSuperAdminRecovery = false
                             )
                             _profileState.value = UiState.Success(
                                 existingAccount ?: UserAccount(
@@ -568,7 +607,12 @@ class AuthGateViewModel(
 
                 val result = authRepo.ensureAuthenticatedProfile(firebaseUser, enteredCode)
                 var account = result.getOrElse { err ->
-                    _profileState.value = UiState.Error(err.localizedMessage ?: "Error cargando perfil.")
+                    _profileState.value = UiState.Error(
+                        com.example.util.SalErrorClassifier.toFriendlyMessage(
+                            throwable = err,
+                            subject = "tu perfil institucional"
+                        )
+                    )
                     return@launch
                 }
 
@@ -593,9 +637,24 @@ class AuthGateViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _profileState.value = UiState.Error(e.localizedMessage ?: "Error inesperado.")
+                _profileState.value = UiState.Error(
+                    com.example.util.SalErrorClassifier.toFriendlyMessage(
+                        throwable = e,
+                        subject = "tu perfil institucional"
+                    )
+                )
             }
         }
+    }
+
+    fun toggleSuperAdminRecoveryMode(enabled: Boolean) {
+        val challenge = _pendingAdminCodeChallenge.value ?: return
+        if (!challenge.isSuperAdminAccount || challenge.isVerifying) return
+        if (!enabled && challenge.codeId == "super_admin_recovery") return
+        _pendingAdminCodeChallenge.value = challenge.copy(
+            isSuperAdminRecovery = enabled,
+            errorMessage = null
+        )
     }
 
     fun submitAdminCodeChallenge(rawCode: String) {
@@ -610,6 +669,53 @@ class AuthGateViewModel(
         }
         _pendingAdminCodeChallenge.value = challenge.copy(errorMessage = null, isVerifying = true)
         viewModelScope.launch {
+            if (challenge.isSuperAdminRecovery) {
+                if (!challenge.isSuperAdminAccount) {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        isVerifying = false,
+                        isSuperAdminRecovery = false,
+                        errorMessage = "Solo la cuenta SUPER_ADMIN original puede usar este modo de recuperación."
+                    )
+                    return@launch
+                }
+                when (val res = authRepo.verifySuperAdminRecoveryCode(trimmed)) {
+                    is SuperAdminRecoveryVerifyResult.Verified -> {
+                        val targetUser = pendingChallengeUser
+                        _pendingAdminCodeChallenge.value = null
+                        pendingChallengeUser = null
+                        pendingSignInAccessCode = null
+                        if (targetUser != null) {
+                            _profileState.value = UiState.Loading
+                            val result = authRepo.ensureAuthenticatedProfile(targetUser, null)
+                            val account = result.getOrElse { err ->
+                                _profileState.value = UiState.Error(err.localizedMessage ?: "Error cargando perfil.")
+                                return@launch
+                            }
+                            _profileState.value = UiState.Success(account)
+                            persistActiveSavedAccount(targetUser, account)
+                        }
+                    }
+                    is SuperAdminRecoveryVerifyResult.Denied -> {
+                        _pendingAdminCodeChallenge.value = challenge.copy(
+                            isVerifying = false,
+                            errorMessage = res.message
+                        )
+                    }
+                    SuperAdminRecoveryVerifyResult.NetworkError -> {
+                        _pendingAdminCodeChallenge.value = challenge.copy(
+                            isVerifying = false,
+                            errorMessage = "No pudimos validar el código de recuperación por un problema de conexión. Intenta nuevamente."
+                        )
+                    }
+                    SuperAdminRecoveryVerifyResult.UnknownError -> {
+                        _pendingAdminCodeChallenge.value = challenge.copy(
+                            isVerifying = false,
+                            errorMessage = "No se pudo validar el código de recuperación en este momento."
+                        )
+                    }
+                }
+                return@launch
+            }
             when (authRepo.verifyAdminAccessCode(trimmed)) {
                 is AdminAccessCodeVerifyResult.Verified -> {
                     val targetUser = pendingChallengeUser
@@ -643,6 +749,15 @@ class AuthGateViewModel(
                     _pendingAdminCodeChallenge.value = challenge.copy(
                         isVerifying = false,
                         errorMessage = "No fue posible validar el acceso administrativo con los permisos actuales."
+                    )
+                }
+                AdminAccessCodeVerifyResult.SuperAdminRecoveryRequired -> {
+                    _pendingAdminCodeChallenge.value = challenge.copy(
+                        codeId = "super_admin_recovery",
+                        isVerifying = false,
+                        isSuperAdminAccount = true,
+                        isSuperAdminRecovery = true,
+                        errorMessage = "Esta cuenta requiere completar primero el código de recuperación dedicado de SUPER_ADMIN."
                     )
                 }
                 AdminAccessCodeVerifyResult.UnknownError -> {

@@ -1,4 +1,11 @@
-import { initializeApp, getApps, applicationDefault, App } from 'firebase-admin/app';
+import {
+  initializeApp,
+  getApps,
+  applicationDefault,
+  cert,
+  type App,
+  type ServiceAccount,
+} from 'firebase-admin/app';
 import { getAuth, Auth } from 'firebase-admin/auth';
 import { getAppCheck, AppCheck } from 'firebase-admin/app-check';
 import { getMessaging, Messaging } from 'firebase-admin/messaging';
@@ -46,12 +53,70 @@ export interface PushDispatcher {
   }): Promise<{ successCount: number; failureCount: number }>;
 }
 
+export function parseFirebaseServiceAccountFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): ServiceAccount | null {
+  const rawJson = env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() || '';
+  const rawBase64 = env.FIREBASE_SERVICE_ACCOUNT_BASE64?.trim() || '';
+  if (!rawJson && !rawBase64) return null;
+
+  const decoded = rawJson || Buffer.from(rawBase64, 'base64').toString('utf8').trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decoded);
+  } catch {
+    throw new Error(
+      'FIREBASE_SERVICE_ACCOUNT_INVALID_JSON: El JSON de la cuenta de servicio Firebase no es válido.'
+    );
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_INVALID_JSON: Se esperaba un objeto JSON.');
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const projectId =
+    typeof record.project_id === 'string'
+      ? record.project_id.trim()
+      : typeof record.projectId === 'string'
+        ? record.projectId.trim()
+        : '';
+  const clientEmail =
+    typeof record.client_email === 'string'
+      ? record.client_email.trim()
+      : typeof record.clientEmail === 'string'
+        ? record.clientEmail.trim()
+        : '';
+  const privateKeyRaw =
+    typeof record.private_key === 'string'
+      ? record.private_key
+      : typeof record.privateKey === 'string'
+        ? record.privateKey
+        : '';
+  const privateKey = privateKeyRaw.replace(/\\n/g, '\n').trim();
+
+  if (!projectId || !clientEmail || !privateKey) {
+    throw new Error(
+      'FIREBASE_SERVICE_ACCOUNT_MISSING_FIELDS: Faltan project_id, client_email o private_key.'
+    );
+  }
+
+  return { projectId, clientEmail, privateKey };
+}
+
 function resolveFirebaseApp(app?: App): App {
   if (app) return app;
   if (getApps().length > 0) return getApps()[0]!;
+  const serviceAccount = parseFirebaseServiceAccountFromEnv(process.env);
+  if (serviceAccount) {
+    return initializeApp({
+      credential: cert(serviceAccount),
+      projectId: process.env.FIREBASE_PROJECT_ID?.trim() || serviceAccount.projectId,
+    });
+  }
   return initializeApp({
     credential: applicationDefault(),
-    projectId: process.env.FIREBASE_PROJECT_ID || 'gen-lang-client-0793346512',
+    projectId: process.env.FIREBASE_PROJECT_ID?.trim() || 'gen-lang-client-0793346512',
   });
 }
 

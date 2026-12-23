@@ -82,6 +82,23 @@ export async function isParentPortalEnabled(db: DbClient): Promise<boolean> {
   return Boolean(rows[0]?.parent_portal_enabled);
 }
 
+/**
+ * Matches assertParentCanAccessStudent: requires the latest guardian_consents
+ * record for (parent_uid, student_uid) to have accepted = TRUE and revoked_at IS NULL.
+ */
+export function activeGuardianConsentExistsSql(parentExpr: string, studentExpr: string): string {
+  return `EXISTS (
+    SELECT 1 FROM (
+      SELECT accepted, revoked_at
+      FROM guardian_consents
+      WHERE parent_uid = ${parentExpr} AND student_uid = ${studentExpr}
+      ORDER BY accepted_at DESC
+      LIMIT 1
+    ) latest_gc
+    WHERE latest_gc.accepted = TRUE AND latest_gc.revoked_at IS NULL
+  )`;
+}
+
 export async function assertTeacherOwnsGroup(
   db: DbClient,
   teacherUid: string,

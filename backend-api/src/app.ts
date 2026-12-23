@@ -93,6 +93,7 @@ export function createApp(deps: AppDependencies): Express {
     if (p === '/auth/session/ensure' && req.method === 'POST') return true;
     if (p === '/auth/first-access-setup' && req.method === 'POST') return true;
     if (p === '/auth/recovery-code/verify' && req.method === 'POST') return true;
+    if (p === '/auth/super-admin-recovery/verify' && req.method === 'POST') return true;
     if (p === '/auth/invites' && req.method === 'POST') return true;
     if (/^\/auth\/invites\/(validate|claim)$/.test(p) && req.method === 'POST') return true;
     if (/^\/auth\/invites\/[^/]+\/(regenerate|revoke)$/.test(p) && req.method === 'POST') return true;
@@ -161,7 +162,11 @@ export function createApp(deps: AppDependencies): Express {
     }
     return strictAuthIpLimiter(req, res, next);
   });
-  v1.use(createAuthUsersRoutes(deps.db, verifyTokenOnly, requireActiveUser, userLookup));
+  v1.use(
+    createAuthUsersRoutes(deps.db, verifyTokenOnly, requireActiveUser, userLookup, {
+      superAdminRecoveryEnabled: deps.config.superAdminRecoveryEnabled,
+    })
+  );
   v1.use(createAcademyRoutes(deps.db, requireActiveUser));
   v1.use(createSchedulesAttendanceRoutes(deps.db, deps.config, requireActiveUser));
   v1.use(createFinanceRoutes(deps.db, deps.config, requireActiveUser));

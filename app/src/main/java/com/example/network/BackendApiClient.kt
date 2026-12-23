@@ -82,9 +82,10 @@ object BackendApiClient {
         val okHttp = OkHttpClient.Builder()
             .addInterceptor(FirebaseAuthInterceptor(tokenProvider, appCheckTokenProvider, allowLoopback))
             .addInterceptor(logging)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS)
+            .writeTimeout(35, TimeUnit.SECONDS)
+            .callTimeout(75, TimeUnit.SECONDS)
             .build()
 
         return Retrofit.Builder()

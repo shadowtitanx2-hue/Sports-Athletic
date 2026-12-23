@@ -6,6 +6,7 @@ import type { EnvConfig } from '../config.js';
 import { Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
 import {
+  activeGuardianConsentExistsSql,
   assertStudentScopeAccess,
   assertTeacherOwnsGroup,
   isAdminRole,
@@ -100,7 +101,9 @@ export function createSchedulesAttendanceRoutes(
           `SELECT DISTINCT cs.* FROM class_sessions cs
            INNER JOIN student_profiles sp ON sp.group_id = cs.group_id
            INNER JOIN guardian_links gl ON gl.student_uid = sp.uid
-           WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE'
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
            ORDER BY cs.session_date DESC, cs.start_time ASC LIMIT 200`,
           [ctx.uid]
         );
@@ -261,7 +264,10 @@ export function createSchedulesAttendanceRoutes(
         const { rows } = await db.query(
           `SELECT ar.* FROM attendance_records ar
            INNER JOIN guardian_links gl ON gl.student_uid = ar.student_uid
-           WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE' AND gl.can_view_attendance = TRUE
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND gl.can_view_attendance = TRUE
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
            ORDER BY ar.recorded_at DESC LIMIT 200`,
           [ctx.uid]
         );

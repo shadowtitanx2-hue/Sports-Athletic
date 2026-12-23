@@ -148,6 +148,9 @@ interface BackendApiService {
     @POST("api/v1/auth/recovery-code/verify")
     suspend fun verifyRecoveryCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
 
+    @POST("api/v1/auth/super-admin-recovery/verify")
+    suspend fun verifySuperAdminRecoveryCode(@Body body: Map<String, @JvmSuppressWildcards Any?>): Response<Map<String, Any?>>
+
     @GET("api/v1/auth/profile")
     suspend fun getOwnProfile(): Response<ApiUserWrapper>
 

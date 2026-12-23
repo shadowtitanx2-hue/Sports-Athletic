@@ -3,7 +3,13 @@ import { z } from 'zod';
 import type { DbClient } from '../db/pool.js';
 import { Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
-import { assertStudentScopeAccess, isAdminRole, isParentPortalEnabled, newId } from '../auth/ownership.js';
+import {
+  activeGuardianConsentExistsSql,
+  assertStudentScopeAccess,
+  isAdminRole,
+  isParentPortalEnabled,
+  newId,
+} from '../auth/ownership.js';
 import { requireRoles } from '../middleware/authMiddleware.js';
 
 const disciplineSchema = z.object({
@@ -93,10 +99,34 @@ const guardianConsentSchema = z.object({
 export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHandler): Router {
   const router = Router();
 
-  // Admin full settings (never returns Izipay secret keys)
-  router.get('/academy/settings', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res, next) => {
+  const APP_SETTINGS_ADMIN_PROJECTION = `
+    id, academy_name, timezone, primary_phone, push_configured, email_configured,
+    maintenance_enabled, maintenance_message, maintenance_estimated_return,
+    whatsapp_number, whatsapp_initial_message, official_contact_info,
+    default_monthly_fee_pen, default_fee_due_day,
+    sports_tops_visible_to_students, sports_tops_visible_to_teachers,
+    izipay_enabled, izipay_environment,
+    (izipay_merchant_id <> '' AND izipay_public_key <> '') AS izipay_configured,
+    fee_reminders_enabled, reminder_days_before_due, overdue_reminders_enabled,
+    announcement_push_default_enabled,
+    parent_portal_enabled, parent_consent_version, parent_consent_summary,
+    maintenance_updated_by_uid, maintenance_updated_by_name, maintenance_updated_at,
+    updated_by_uid, updated_at
+  `;
+
+  const APP_SETTINGS_SUPER_ADMIN_PROJECTION = `
+    ${APP_SETTINGS_ADMIN_PROJECTION},
+    izipay_merchant_id, izipay_public_key, izipay_endpoint
+  `;
+
+  // Admin safe settings projection (never returns secrets; Izipay merchant/key/endpoint limited to SUPER_ADMIN)
+  router.get('/academy/settings', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (req, res, next) => {
     try {
-      const { rows } = await db.query("SELECT * FROM app_settings WHERE id = 'main'");
+      const projection =
+        req.userCtx!.role === 'SUPER_ADMIN'
+          ? APP_SETTINGS_SUPER_ADMIN_PROJECTION
+          : APP_SETTINGS_ADMIN_PROJECTION;
+      const { rows } = await db.query(`SELECT ${projection} FROM app_settings WHERE id = 'main'`);
       res.json({ settings: rows[0] });
     } catch (err) {
       next(err);
@@ -141,7 +171,11 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
             updated_by_uid = $26,
             updated_at = NOW()
           WHERE id = 'main'
-          RETURNING *`,
+          RETURNING ${
+            req.userCtx!.role === 'SUPER_ADMIN'
+              ? APP_SETTINGS_SUPER_ADMIN_PROJECTION
+              : APP_SETTINGS_ADMIN_PROJECTION
+          }`,
           [
             d.academyName ?? null,
             d.timezone ?? null,
@@ -192,7 +226,7 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
   // Disciplines, Categories, Facilities
   router.get('/academy/disciplines', requireActiveUser, async (_req, res, next) => {
     try {
-      const { rows } = await db.query('SELECT * FROM disciplines ORDER BY name ASC');
+      const { rows } = await db.query('SELECT * FROM disciplines ORDER BY name ASC LIMIT 100');
       res.json({ items: rows });
     } catch (err) {
       next(err);
@@ -273,11 +307,11 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
     try {
       const ctx = req.userCtx!;
       if (isAdminRole(ctx.role)) {
-        const { rows } = await db.query('SELECT * FROM training_groups ORDER BY name ASC');
+        const { rows } = await db.query('SELECT * FROM training_groups ORDER BY name ASC LIMIT 200');
         return res.json({ items: rows });
       }
       if (ctx.role === 'TEACHER') {
-        const { rows } = await db.query('SELECT * FROM training_groups WHERE teacher_uid = $1 ORDER BY name ASC', [
+        const { rows } = await db.query('SELECT * FROM training_groups WHERE teacher_uid = $1 ORDER BY name ASC LIMIT 200', [
           ctx.uid,
         ]);
         return res.json({ items: rows });
@@ -286,7 +320,7 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
         const { rows } = await db.query(
           `SELECT tg.* FROM training_groups tg
            INNER JOIN student_profiles sp ON sp.group_id = tg.id
-           WHERE sp.uid = $1`,
+           WHERE sp.uid = $1 LIMIT 50`,
           [ctx.uid]
         );
         return res.json({ items: rows });
@@ -299,7 +333,10 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
           `SELECT DISTINCT tg.* FROM training_groups tg
            INNER JOIN student_profiles sp ON sp.group_id = tg.id
            INNER JOIN guardian_links gl ON gl.student_uid = sp.uid
-           WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE'`,
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
+           LIMIT 100`,
           [ctx.uid]
         );
         return res.json({ items: rows });
@@ -366,14 +403,14 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
     try {
       const ctx = req.userCtx!;
       if (isAdminRole(ctx.role)) {
-        const { rows } = await db.query('SELECT * FROM student_profiles ORDER BY full_name ASC');
+        const { rows } = await db.query('SELECT * FROM student_profiles ORDER BY full_name ASC LIMIT 500');
         return res.json({ items: rows });
       }
       if (ctx.role === 'TEACHER') {
         const { rows } = await db.query(
           `SELECT sp.* FROM student_profiles sp
            INNER JOIN training_groups tg ON tg.id = sp.group_id
-           WHERE tg.teacher_uid = $1 ORDER BY sp.full_name ASC`,
+           WHERE tg.teacher_uid = $1 ORDER BY sp.full_name ASC LIMIT 300`,
           [ctx.uid]
         );
         return res.json({ items: rows });
@@ -389,7 +426,10 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
         const { rows } = await db.query(
           `SELECT sp.* FROM student_profiles sp
            INNER JOIN guardian_links gl ON gl.student_uid = sp.uid
-           WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE'`,
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
+           LIMIT 50`,
           [ctx.uid]
         );
         return res.json({ items: rows });
@@ -419,7 +459,7 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
     try {
       const ctx = req.userCtx!;
       if (isAdminRole(ctx.role)) {
-        const { rows } = await db.query('SELECT * FROM teacher_profiles ORDER BY full_name ASC');
+        const { rows } = await db.query('SELECT * FROM teacher_profiles ORDER BY full_name ASC LIMIT 200');
         return res.json({ items: rows });
       }
       if (ctx.role === 'TEACHER') {
@@ -451,16 +491,17 @@ export function createAcademyRoutes(db: DbClient, requireActiveUser: RequestHand
     try {
       const ctx = req.userCtx!;
       if (isAdminRole(ctx.role)) {
-        const { rows } = await db.query('SELECT * FROM guardian_links ORDER BY created_at DESC');
+        const { rows } = await db.query('SELECT * FROM guardian_links ORDER BY created_at DESC LIMIT 300');
         return res.json({ items: rows });
       }
       if (ctx.role === 'PARENT') {
         if (!(await isParentPortalEnabled(db))) {
           throw Errors.serviceDisabled('PARENT_PORTAL_DISABLED', 'El portal para padres está deshabilitado.');
         }
-        const { rows } = await db.query('SELECT * FROM guardian_links WHERE parent_uid = $1 ORDER BY created_at DESC', [
-          ctx.uid,
-        ]);
+        const { rows } = await db.query(
+          'SELECT * FROM guardian_links WHERE parent_uid = $1 ORDER BY created_at DESC LIMIT 50',
+          [ctx.uid]
+        );
         return res.json({ items: rows });
       }
       throw Errors.forbidden();

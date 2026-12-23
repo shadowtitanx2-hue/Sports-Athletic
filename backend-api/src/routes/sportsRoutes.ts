@@ -218,6 +218,7 @@ export function createSportsRoutes(db: DbClient, requireActiveUser: RequestHandl
         const d = parsed.data;
         if (req.userCtx!.role === 'TEACHER') {
           await assertTeacherOwnsGroup(db, req.userCtx!.uid, d.groupId);
+          await assertTeacherCanAccessStudent(db, req.userCtx!.uid, d.studentUid);
         }
         const id = newId('inc');
         const { rows } = await db.query(
@@ -309,12 +310,32 @@ export function createSportsRoutes(db: DbClient, requireActiveUser: RequestHandl
         const d = parsed.data;
 
         const updated = await db.transaction(async (tx) => {
-          const { rows } = await tx.query<{ id: string; result_version: number }>(
-            'SELECT id, result_version FROM tournament_matches WHERE id = $1 FOR UPDATE',
+          const { rows } = await tx.query<{
+            id: string;
+            result_version: number;
+            home_team_id: string;
+            away_team_id: string;
+          }>(
+            'SELECT id, result_version, home_team_id, away_team_id FROM tournament_matches WHERE id = $1 FOR UPDATE',
             [matchId]
           );
           const match = rows[0];
           if (!match) throw Errors.notFound('Partido no encontrado.');
+          if (req.userCtx!.role === 'TEACHER') {
+            const { rows: teamOwnerRows } = await tx.query<{ owned_count: string }>(
+              `SELECT COUNT(*)::text AS owned_count
+               FROM tournament_teams tt
+               INNER JOIN training_groups tg ON tg.id = tt.group_id
+               WHERE tt.id IN ($1, $2) AND tg.teacher_uid = $3`,
+              [match.home_team_id, match.away_team_id, req.userCtx!.uid]
+            );
+            if (Number(teamOwnerRows[0]?.owned_count ?? '0') < 1) {
+              throw Errors.forbidden(
+                'GROUP_OWNERSHIP_REQUIRED',
+                'Solo puedes registrar marcadores de partidos en los que participa un grupo asignado a tu cargo.'
+              );
+            }
+          }
           if (match.result_version !== d.expectedVersion) {
             throw Errors.conflict(
               'OPTIMISTIC_LOCK_CONFLICT',

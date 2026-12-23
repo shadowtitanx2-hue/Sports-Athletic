@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -61,10 +62,11 @@ import com.example.viewmodel.AdminCodeChallenge
 fun AdminAccessCodeVerificationModal(
     challenge: AdminCodeChallenge,
     onSubmitCode: (String) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onToggleRecoveryMode: ((Boolean) -> Unit)? = null
 ) {
     com.example.security.SecureWindowEffect(enabled = true)
-    var code by remember(challenge.codeId) { mutableStateOf("") }
+    var code by remember(challenge.codeId, challenge.isSuperAdminRecovery) { mutableStateOf("") }
     var codeVisible by remember { mutableStateOf(false) }
 
     Dialog(
@@ -90,7 +92,11 @@ fun AdminAccessCodeVerificationModal(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Default.Security, contentDescription = null, tint = SportRed, modifier = Modifier.size(18.dp))
                             Text(
-                                text = "Código de Acceso Administrativo",
+                                text = if (challenge.isSuperAdminRecovery) {
+                                    "Recuperación de SUPER_ADMIN"
+                                } else {
+                                    "Código de Acceso Administrativo"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -104,14 +110,26 @@ fun AdminAccessCodeVerificationModal(
                 }
 
                 Text(
-                    text = "Esta cuenta administrativa requiere validar su código de acceso configurado antes de ingresar al panel.",
+                    text = if (challenge.isSuperAdminRecovery) {
+                        "Ingresa el código de recuperación de un solo uso generado localmente para la cuenta SUPER_ADMIN original. Se conservarán tu UID y rol SUPER_ADMIN."
+                    } else {
+                        "Esta cuenta administrativa requiere validar su código de acceso configurado antes de ingresar al panel."
+                    },
                     style = MaterialTheme.typography.bodyMedium
                 )
 
                 OutlinedTextField(
                     value = code,
                     onValueChange = { code = it },
-                    label = { Text("Código de acceso") },
+                    label = {
+                        Text(
+                            if (challenge.isSuperAdminRecovery) {
+                                "Código único de recuperación SUPER_ADMIN"
+                            } else {
+                                "Código de acceso"
+                            }
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
                     trailingIcon = {
                         IconButton(
@@ -157,7 +175,34 @@ fun AdminAccessCodeVerificationModal(
                     colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_challenge_submit_button")
                 ) {
-                    Text(if (challenge.isVerifying) "Verificando..." else "Verificar y Entrar", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = when {
+                            challenge.isVerifying -> "Verificando..."
+                            challenge.isSuperAdminRecovery -> "Recuperar Acceso SUPER_ADMIN"
+                            else -> "Verificar y Entrar"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (challenge.isSuperAdminAccount && onToggleRecoveryMode != null) {
+                    if (!challenge.isSuperAdminRecovery) {
+                        TextButton(
+                            onClick = { onToggleRecoveryMode(true) },
+                            enabled = !challenge.isVerifying,
+                            modifier = Modifier.fillMaxWidth().testTag("toggle_super_admin_recovery_button")
+                        ) {
+                            Text("¿Perdiste tu código? Usar código de recuperación SUPER_ADMIN")
+                        }
+                    } else if (challenge.codeId != "super_admin_recovery") {
+                        TextButton(
+                            onClick = { onToggleRecoveryMode(false) },
+                            enabled = !challenge.isVerifying,
+                            modifier = Modifier.fillMaxWidth().testTag("toggle_super_admin_normal_button")
+                        ) {
+                            Text("Volver a verificación administrativa habitual")
+                        }
+                    }
                 }
 
                 OutlinedButton(

@@ -6,8 +6,21 @@ import { DbClient, runRawSqlScript } from './pool.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+async function resolveMigrationsDir(customMigrationsDir?: string): Promise<string> {
+  if (customMigrationsDir) return customMigrationsDir;
+  const localDir = path.join(__dirname, 'migrations');
+  try {
+    await fs.access(localDir);
+    return localDir;
+  } catch {
+    const srcFallback = path.resolve(__dirname, '..', '..', 'src', 'db', 'migrations');
+    await fs.access(srcFallback);
+    return srcFallback;
+  }
+}
+
 export async function runMigrations(db: DbClient, customMigrationsDir?: string): Promise<string[]> {
-  const migrationsDir = customMigrationsDir || path.join(__dirname, 'migrations');
+  const migrationsDir = await resolveMigrationsDir(customMigrationsDir);
   const entries = await fs.readdir(migrationsDir);
   const sqlFiles = entries.filter((f) => f.endsWith('.sql')).sort();
 

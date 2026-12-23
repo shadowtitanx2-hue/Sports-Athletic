@@ -859,7 +859,8 @@ fun SportsAthleticRootApp(
                                 AdminAccessCodeVerificationModal(
                                     challenge = activeChallenge,
                                     onSubmitCode = { code -> authGateVm.submitAdminCodeChallenge(code) },
-                                    onSignOut = performSignOut
+                                    onSignOut = performSignOut,
+                                    onToggleRecoveryMode = { enabled -> authGateVm.toggleSuperAdminRecoveryMode(enabled) }
                                 )
                             } else {
                                 AuthenticatedPortalShell(

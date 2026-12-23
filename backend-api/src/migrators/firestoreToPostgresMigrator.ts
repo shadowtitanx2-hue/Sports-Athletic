@@ -172,19 +172,30 @@ function buildDisplayName(doc: FirestoreDocRecord): string {
   return `${asStr(doc.nombres)} ${asStr(doc.apellidos)}`.trim() || 'Usuario';
 }
 
+export interface MigrateOptions {
+  /** Explicitly authorize migrating a SUPER_ADMIN record matching both UID and email. */
+  allowSuperAdminUid?: string;
+  allowSuperAdminEmail?: string;
+}
+
 /**
  * Idempotent Firestore JSON -> PostgreSQL migrator.
  * Safe to run multiple times (`ON CONFLICT DO UPDATE`) in staging or cutover windows.
+ * Never promotes/inserts arbitrary SUPER_ADMIN accounts without explicit opt-in,
+ * and never overwrites an existing SUPER_ADMIN row's role/email/status/email_verified.
  */
 export async function migrateFirestoreExportToPostgres(
   db: DbClient,
-  bundle: FirestoreExportBundle
+  bundle: FirestoreExportBundle,
+  options: MigrateOptions = {}
 ): Promise<MigrationReport> {
   const startedAtIso = new Date().toISOString();
   const migratedCounts: Record<string, number> = {};
   let skippedCount = 0;
   const warnings: string[] = [];
   const c = bundle.collections || {};
+  const allowedSaUid = (options.allowSuperAdminUid || '').trim();
+  const allowedSaEmail = (options.allowSuperAdminEmail || '').trim().toLowerCase();
 
   const bump = (key: string) => {
     migratedCounts[key] = (migratedCounts[key] || 0) + 1;
@@ -281,26 +292,53 @@ export async function migrateFirestoreExportToPostgres(
     // 2. Users (must come before profiles & FK children)
     for (const doc of c.users || []) {
       const uid = docId(doc);
-      const email = asStr(doc.email).toLowerCase();
+      const email = asStr(doc.email).trim().toLowerCase();
       if (!uid || !email) {
         skippedCount++;
         warnings.push(`users: omitted record missing uid/email (${uid || 'no-uid'})`);
+        continue;
+      }
+      const role = normUserRole(doc.role);
+      if (role === 'SUPER_ADMIN') {
+        const explicitlyAllowed =
+          allowedSaUid.length > 0 &&
+          allowedSaEmail.length > 0 &&
+          uid === allowedSaUid &&
+          email === allowedSaEmail;
+        if (!explicitlyAllowed) {
+          skippedCount++;
+          warnings.push(`users: skipped unapproved SUPER_ADMIN record (${uid})`);
+          continue;
+        }
+      }
+      const { rows: existingSa } = await tx.query<{ role: string }>(
+        'SELECT role FROM users WHERE uid = $1 FOR UPDATE',
+        [uid]
+      );
+      if (existingSa[0]?.role === 'SUPER_ADMIN' && role !== 'SUPER_ADMIN') {
+        skippedCount++;
+        warnings.push(`users: preserved existing SUPER_ADMIN record (${uid}); refused role change to ${role}`);
         continue;
       }
       await tx.query(
         `INSERT INTO users (uid, email, display_name, phone, role, status, email_verified, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)
          ON CONFLICT (uid) DO UPDATE SET
-           email = EXCLUDED.email, display_name = EXCLUDED.display_name, phone = EXCLUDED.phone,
-           role = EXCLUDED.role, status = EXCLUDED.status, email_verified = EXCLUDED.email_verified, updated_at = NOW()`,
+           email = CASE WHEN users.role = 'SUPER_ADMIN' THEN users.email ELSE EXCLUDED.email END,
+           display_name = EXCLUDED.display_name,
+           phone = EXCLUDED.phone,
+           role = CASE WHEN users.role = 'SUPER_ADMIN' THEN 'SUPER_ADMIN' ELSE EXCLUDED.role END,
+           status = CASE WHEN users.role = 'SUPER_ADMIN' THEN users.status ELSE EXCLUDED.status END,
+           email_verified = CASE WHEN users.role = 'SUPER_ADMIN' THEN users.email_verified ELSE EXCLUDED.email_verified END,
+           updated_at = NOW()`,
         [
           uid,
           email,
           buildDisplayName(doc),
           asStr(doc.phone),
-          normUserRole(doc.role),
+          role,
           normUserStatus(doc.status),
-          asBool(doc.emailVerified ?? doc.email_verified, true),
+          asBool(doc.emailVerified ?? doc.email_verified, false),
           toIsoTimestamp(doc.createdAt ?? doc.created_at),
           toIsoTimestamp(doc.updatedAt ?? doc.updated_at),
         ]

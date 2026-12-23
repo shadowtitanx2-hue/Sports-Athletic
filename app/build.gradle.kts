@@ -1,4 +1,11 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.net.URI
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
 
 plugins {
   alias(libs.plugins.android.application)
@@ -7,6 +14,99 @@ plugins {
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
 }
+
+abstract class GenerateDebugNetworkSecurityConfigTask : DefaultTask() {
+  @get:Input
+  abstract val debugBackendHost: Property<String>
+
+  @get:OutputDirectory
+  abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun generate() {
+    val host = debugBackendHost.get()
+    val xmlDir = outputDir.get().asFile.resolve("xml")
+    xmlDir.mkdirs()
+    val xmlFile = xmlDir.resolve("network_security_config.xml")
+    xmlFile.writeText(
+      """
+      <?xml version="1.0" encoding="utf-8"?>
+      <network-security-config>
+          <base-config cleartextTrafficPermitted="false">
+              <trust-anchors>
+                  <certificates src="system" />
+              </trust-anchors>
+          </base-config>
+          <!-- Debug-only exception generated from DEBUG_BACKEND_HOST plus local loopback. -->
+          <domain-config cleartextTrafficPermitted="true">
+              <domain includeSubdomains="false">$host</domain>
+              <domain includeSubdomains="false">127.0.0.1</domain>
+              <domain includeSubdomains="false">localhost</domain>
+          </domain-config>
+      </network-security-config>
+      """.trimIndent() + "\n"
+    )
+  }
+}
+
+val debugBackendHost: String = (
+  (project.findProperty("DEBUG_BACKEND_HOST") as String?)
+    ?: System.getenv("DEBUG_BACKEND_HOST")
+    ?: "192.168.1.3"
+  ).trim().ifEmpty { "192.168.1.3" }.also { host ->
+    require(Regex("^[A-Za-z0-9.-]+$").matches(host)) {
+      "DEBUG_BACKEND_HOST inválido: '$host'. Usa solo IP o nombre de host sin esquema ni puerto."
+    }
+  }
+
+val debugBackendPort: Int = (
+  (project.findProperty("DEBUG_BACKEND_PORT") as String?)
+    ?: System.getenv("DEBUG_BACKEND_PORT")
+    ?: "8080"
+  ).trim().ifEmpty { "8080" }.let { raw ->
+    raw.toIntOrNull()?.takeIf { it in 1..65535 }
+      ?: throw IllegalArgumentException("DEBUG_BACKEND_PORT inválido: '$raw'. Debe estar entre 1 y 65535.")
+  }
+
+val debugBackendBaseUrl: String = (
+  (project.findProperty("DEBUG_BACKEND_BASE_URL") as String?)
+    ?: System.getenv("DEBUG_BACKEND_BASE_URL")
+    ?: ""
+  ).trim().let { overrideUrl ->
+    if (overrideUrl.isNotEmpty()) {
+      require(overrideUrl.startsWith("https://") || overrideUrl.startsWith("http://")) {
+        "DEBUG_BACKEND_BASE_URL inválido: '$overrideUrl'. Debe iniciar con https:// o http://."
+      }
+      if (overrideUrl.endsWith("/")) overrideUrl else "$overrideUrl/"
+    } else {
+      "http://$debugBackendHost:$debugBackendPort/api/v1/"
+    }
+  }
+
+val releaseBackendBaseUrl: String = (
+  (project.findProperty("BACKEND_API_BASE_URL_RELEASE") as String?)
+    ?: System.getenv("BACKEND_API_BASE_URL_RELEASE")
+    ?: "https://api.sportsathleticlambayeque.pe/"
+  ).trim().ifEmpty { "https://api.sportsathleticlambayeque.pe/" }.let { raw ->
+    val normalized = if (raw.endsWith("/")) raw else "$raw/"
+    require(normalized.startsWith("https://", ignoreCase = true)) {
+      "BACKEND_API_BASE_URL_RELEASE debe usar HTTPS estrictamente: '$normalized'"
+    }
+    val hostPart = URI(normalized).host?.lowercase().orEmpty()
+    require(hostPart.isNotEmpty()) {
+      "BACKEND_API_BASE_URL_RELEASE no contiene un host válido: '$normalized'"
+    }
+    val isPrivateOrLocal = hostPart == "localhost" ||
+      hostPart == "127.0.0.1" ||
+      hostPart == "::1" ||
+      hostPart.startsWith("10.") ||
+      hostPart.startsWith("192.168.") ||
+      Regex("^172\\.(1[6-9]|2[0-9]|3[0-1])\\.").containsMatchIn(hostPart)
+    require(!isPrivateOrLocal) {
+      "BACKEND_API_BASE_URL_RELEASE no puede apuntar a localhost ni a una IP privada LAN: '$hostPart'"
+    }
+    normalized
+  }
 
 android {
   namespace = "com.example"
@@ -23,7 +123,7 @@ android {
     buildConfigField("boolean", "AI_VIDEO_ANALYSIS_ENABLED", "false")
     buildConfigField("boolean", "ANDROID_RECORDING_WIDGET_ENABLED", "true")
     buildConfigField("boolean", "ADVANCED_RANKINGS_ENABLED", "false")
-    buildConfigField("String", "BACKEND_API_BASE_URL", "\"https://api.sportsathleticlambayeque.pe/\"")
+    buildConfigField("String", "BACKEND_API_BASE_URL", "\"$releaseBackendBaseUrl\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -51,13 +151,13 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      buildConfigField("String", "BACKEND_API_BASE_URL", "\"https://api.sportsathleticlambayeque.pe/\"")
+      buildConfigField("String", "BACKEND_API_BASE_URL", "\"$releaseBackendBaseUrl\"")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      buildConfigField("String", "BACKEND_API_BASE_URL", "\"http://192.168.1.3:8080/api/v1/\"")
+      buildConfigField("String", "BACKEND_API_BASE_URL", "\"$debugBackendBaseUrl\"")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -75,6 +175,23 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+}
+
+val generateDebugNetSecTask = tasks.register<GenerateDebugNetworkSecurityConfigTask>(
+  "generateDebugNetworkSecurityConfig"
+) {
+  debugBackendHost.set(project.provider { debugBackendHostValue() })
+}
+
+fun debugBackendHostValue(): String = debugBackendHost
+
+androidComponents {
+  onVariants(selector().withBuildType("debug")) { variant ->
+    variant.sources.res?.addGeneratedSourceDirectory(
+      generateDebugNetSecTask,
+      GenerateDebugNetworkSecurityConfigTask::outputDir
+    )
   }
 }
 

@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
+import { ZodError } from 'zod';
 import type { DbClient } from '../db/pool.js';
 import type { AppCheckMode } from '../config.js';
 import type { AppCheckVerifier, TokenVerifier, VerifiedIdentity } from '../auth/firebaseAdmin.js';
@@ -60,12 +61,41 @@ export function createAuthenticateTokenOnly(
       try {
         identity = await verifier.verifyIdToken(token);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'TOKEN_INVALID';
-        if (msg.includes('expired')) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code: unknown }).code).toLowerCase()
+            : '';
+        const msg = (err instanceof Error ? err.message : 'TOKEN_INVALID').toLowerCase();
+        if (code.includes('expired') || msg.includes('expired')) {
           throw Errors.unauthorized('TOKEN_EXPIRED', 'La sesión ha expirado. Inicia sesión nuevamente.');
         }
-        if (msg.includes('revoked')) {
+        if (code.includes('revoked') || msg.includes('revoked')) {
           throw Errors.unauthorized('TOKEN_REVOKED', 'La sesión fue revocada.');
+        }
+        if (
+          code === 'app/invalid-credential' ||
+          code === 'app/no-app' ||
+          code === 'auth/internal-error' ||
+          code === 'auth/insufficient-permission' ||
+          code === 'auth/invalid-credential' ||
+          msg.includes('could not load the default credentials') ||
+          msg.includes('firebase_service_account_') ||
+          msg.includes('econnrefused') ||
+          msg.includes('etimedout') ||
+          msg.includes('enotfound') ||
+          msg.includes('fetch failed') ||
+          msg.includes('network outage')
+        ) {
+          if (process.env.NODE_ENV !== 'test') {
+            console.error(
+              `[AUTH_BACKEND_UNAVAILABLE] corr=${req.correlationId || ''} code=${code || 'CONFIG_OR_NETWORK'}`
+            );
+          }
+          throw new ApiError(
+            503,
+            'AUTH_SERVICE_UNAVAILABLE',
+            'El servicio de verificación de sesión no está disponible temporalmente. Intenta nuevamente en unos segundos.'
+          );
         }
         throw Errors.unauthorized('TOKEN_INVALID', 'Token Firebase inválido.');
       }
@@ -370,12 +400,36 @@ export function createRateLimiter(
       }
       next();
     } catch (err) {
-      next(err);
+      if (err instanceof ApiError) {
+        return next(err);
+      }
+      if (process.env.NODE_ENV !== 'test') {
+        const safeErrName = err instanceof Error ? err.name : 'UnknownError';
+        console.error(`[RATE_LIMIT_ERROR] corr=${req.correlationId || ''} type=${safeErrName}`);
+      }
+      return next(
+        new ApiError(
+          503,
+          'RATE_LIMIT_UNAVAILABLE',
+          'Servicio de control de tráfico temporalmente no disponible.'
+        )
+      );
     }
   };
 }
 
 export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction): void {
+  if (err instanceof ZodError) {
+    res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Los datos enviados no son válidos.',
+        correlationId: req.correlationId || '',
+        details: err.flatten(),
+      },
+    });
+    return;
+  }
   if (err instanceof ApiError) {
     res.status(err.statusCode).json({
       error: {

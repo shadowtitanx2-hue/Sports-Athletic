@@ -6,6 +6,7 @@ import type { EnvConfig } from '../config.js';
 import { Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
 import {
+  activeGuardianConsentExistsSql,
   assertStudentScopeAccess,
   isAdminRole,
   isParentPortalEnabled,
@@ -91,7 +92,10 @@ export function createFinanceRoutes(
         const { rows } = await db.query(
           `SELECT sf.* FROM student_fees sf
            INNER JOIN guardian_links gl ON gl.student_uid = sf.student_uid
-           WHERE gl.parent_uid = $1 AND gl.status = 'ACTIVE' AND gl.can_view_finance = TRUE
+           WHERE gl.parent_uid = $1
+             AND gl.status = 'ACTIVE'
+             AND gl.can_view_finance = TRUE
+             AND ${activeGuardianConsentExistsSql('gl.parent_uid', 'gl.student_uid')}
            ORDER BY sf.due_date DESC LIMIT 200`,
           [ctx.uid]
         );
@@ -378,18 +382,98 @@ export function createFinanceRoutes(
         }
         const parsed = verifyIzipaySchema.safeParse(req.body);
         if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Datos de verificación inválidos.');
+        const d = parsed.data;
         const hmacKey = process.env.IZIPAY_HMAC_KEY?.trim() || '';
         if (!hmacKey) {
           throw Errors.serviceDisabled('IZIPAY_NOT_CONFIGURED', 'Llave HMAC de Izipay no configurada.');
         }
-        const expected = crypto.createHmac('sha256', hmacKey).update(parsed.data.krAnswer).digest('hex');
-        if (
-          parsed.data.krHash.length !== expected.length ||
-          !crypto.timingSafeEqual(Buffer.from(parsed.data.krHash), Buffer.from(expected))
-        ) {
+
+        const expected = crypto.createHmac('sha256', hmacKey).update(d.krAnswer).digest('hex').toLowerCase();
+        const provided = d.krHash.trim().toLowerCase();
+        const validSig =
+          /^[0-9a-f]+$/.test(provided) &&
+          provided.length === expected.length &&
+          crypto.timingSafeEqual(Buffer.from(provided, 'hex'), Buffer.from(expected, 'hex'));
+        if (!validSig) {
           throw Errors.forbidden('IZIPAY_INVALID_SIGNATURE', 'Firma HMAC de pago inválida.');
         }
-        res.json({ verified: true, transactionId: parsed.data.transactionId });
+
+        let answerObj: Record<string, unknown>;
+        try {
+          answerObj = JSON.parse(d.krAnswer) as Record<string, unknown>;
+        } catch {
+          throw Errors.badRequest('VALIDATION_ERROR', 'El contenido krAnswer no es JSON válido.');
+        }
+
+        const result = await db.transaction(async (tx) => {
+          const { rows } = await tx.query<{
+            id: string;
+            fee_id: string;
+            student_uid: string;
+            amount_pen: string;
+            currency: string;
+            status: string;
+            external_order_id: string;
+          }>(
+            `SELECT id, fee_id, student_uid, amount_pen, currency, status, external_order_id
+             FROM izipay_transactions
+             WHERE id = $1
+             FOR UPDATE`,
+            [d.transactionId]
+          );
+          const izpTx = rows[0];
+          if (!izpTx) {
+            throw Errors.notFound('Transacción Izipay no encontrada.');
+          }
+          if (izpTx.fee_id !== d.feeId) {
+            throw Errors.conflict('TRANSACTION_FEE_MISMATCH', 'La transacción no corresponde a la cuota indicada.');
+          }
+          await assertStudentScopeAccess(tx, req.userCtx!, izpTx.student_uid, {
+            allowTeacher: false,
+            parentScope: 'FINANCE',
+          });
+          if (izpTx.status === 'PAID' || izpTx.status === 'CANCELLED' || izpTx.status === 'BLOCKED_DISABLED') {
+            throw Errors.conflict('TRANSACTION_FINALIZED', `La transacción ya está en estado ${izpTx.status}.`);
+          }
+
+          const orderDetails = (answerObj.orderDetails ?? {}) as Record<string, unknown>;
+          const answerOrderId = typeof orderDetails.orderId === 'string' ? orderDetails.orderId : '';
+          if (answerOrderId !== izpTx.external_order_id) {
+            throw Errors.conflict('TRANSACTION_ORDER_MISMATCH', 'La orden del comprobante no coincide con la transacción.');
+          }
+          const expectedCents = Math.round(Number(izpTx.amount_pen) * 100);
+          if (orderDetails.orderTotalAmount !== undefined && Number(orderDetails.orderTotalAmount) !== expectedCents) {
+            throw Errors.conflict('TRANSACTION_AMOUNT_MISMATCH', 'El monto informado no coincide con la cuota.');
+          }
+          if (
+            typeof orderDetails.orderCurrency === 'string' &&
+            orderDetails.orderCurrency.toUpperCase() !== izpTx.currency.toUpperCase()
+          ) {
+            throw Errors.conflict('TRANSACTION_CURRENCY_MISMATCH', 'La moneda informada no coincide con la transacción.');
+          }
+
+          const answerStatus = typeof answerObj.orderStatus === 'string' ? answerObj.orderStatus.toUpperCase() : '';
+          const nextStatus = answerStatus === 'PAID' ? 'PAID' : 'PENDING';
+          await tx.query(
+            `UPDATE izipay_transactions
+             SET status = $1, verified_hmac = TRUE, verified_at = NOW(), updated_at = NOW()
+             WHERE id = $2`,
+            [nextStatus, izpTx.id]
+          );
+          await recordAuditLog(tx, {
+            actorUid: req.userCtx!.uid,
+            actorEmail: req.userCtx!.email,
+            actorRole: req.userCtx!.role,
+            action: 'IZIPAY_PAYMENT_VERIFIED',
+            entityType: 'IZIPAY_TX',
+            entityId: izpTx.id,
+            newSummary: `fee=${izpTx.fee_id} order=${izpTx.external_order_id} status=${nextStatus}`,
+            correlationId: req.correlationId,
+          });
+          return { transactionId: izpTx.id, status: nextStatus };
+        });
+
+        res.json({ verified: true, transactionId: result.transactionId, status: result.status });
       } catch (err) {
         next(err);
       }

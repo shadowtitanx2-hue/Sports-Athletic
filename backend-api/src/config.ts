@@ -15,6 +15,7 @@ export type RateLimitStoreKind = 'memory' | 'redis';
 
 export interface EnvConfig {
   nodeEnv: string;
+  host: string;
   port: number;
   databaseUrl: string;
   pgSsl: boolean;
@@ -36,6 +37,7 @@ export interface EnvConfig {
   redisTimeoutMs: number;
   redisTlsRejectUnauthorized: boolean;
   trustProxy: boolean | number | string | string[];
+  superAdminRecoveryEnabled: boolean;
 }
 
 function parseTrustProxy(raw: string | undefined): boolean | number | string | string[] {
@@ -64,17 +66,45 @@ function parseTrustProxy(raw: string | undefined): boolean | number | string | s
 }
 
 function parseAppCheckMode(raw: string | undefined): AppCheckMode {
-  const val = (raw || '').trim().toLowerCase();
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'off';
+  const val = trimmed.toLowerCase();
   if (val === 'enforce' || val === 'monitor' || val === 'off') return val;
-  return 'off';
+  throw new Error(
+    `Invalid APP_CHECK_MODE configuration: "${trimmed}". Allowed values: off, monitor, enforce.`
+  );
 }
 
 function parseRateLimitStore(raw: string | undefined): RateLimitStoreKind {
-  return (raw || '').trim().toLowerCase() === 'redis' ? 'redis' : 'memory';
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'memory';
+  const val = trimmed.toLowerCase();
+  if (val === 'redis' || val === 'memory') return val;
+  throw new Error(
+    `Invalid RATE_LIMIT_STORE configuration: "${trimmed}". Allowed values: memory, redis.`
+  );
+}
+
+function parseBooleanFlag(raw: string | undefined, varName: string, defaultValue = false): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return defaultValue;
+  const val = trimmed.toLowerCase();
+  if (val === 'true') return true;
+  if (val === 'false') return false;
+  throw new Error(`Invalid ${varName} configuration: "${trimmed}". Allowed values: true, false.`);
+}
+
+function parseBindHost(raw: string | undefined): string {
+  const host = (raw || '').trim() || '0.0.0.0';
+  if (!/^[A-Za-z0-9.:-]+$/.test(host)) {
+    throw new Error(`Invalid HOST configuration: "${host}".`);
+  }
+  return host;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
   const nodeEnv = env.NODE_ENV?.trim() || 'development';
+  const host = parseBindHost(env.HOST);
   const port = Number(env.PORT || 8080);
   const databaseUrl = env.DATABASE_URL?.trim() || '';
   const pgSsl = env.PG_SSL === 'true';
@@ -128,6 +158,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
 
   return {
     nodeEnv,
+    host,
     port: Number.isFinite(port) && port > 0 ? port : 8080,
     databaseUrl,
     pgSsl,
@@ -150,5 +181,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     redisTimeoutMs: Number.isFinite(redisTimeoutMs) && redisTimeoutMs > 0 ? redisTimeoutMs : 2500,
     redisTlsRejectUnauthorized,
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
+    superAdminRecoveryEnabled: parseBooleanFlag(
+      env.SUPER_ADMIN_RECOVERY_ENABLED,
+      'SUPER_ADMIN_RECOVERY_ENABLED',
+      false
+    ),
   };
 }
