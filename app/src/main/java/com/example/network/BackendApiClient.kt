@@ -38,9 +38,20 @@ object BackendApiClient {
         }
     }
 
+    internal fun normalizeRetrofitBaseUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val withSlash = if (trimmed.endsWith("/")) trimmed else "$trimmed/"
+        val parsed = withSlash.toHttpUrlOrNull() ?: return withSlash
+        return if (parsed.encodedPath.equals("/api/v1/", ignoreCase = true)) {
+            parsed.newBuilder().encodedPath("/").build().toString()
+        } else {
+            withSlash
+        }
+    }
+
     fun resolveBaseUrl(): String {
         val raw = overrideBaseUrl ?: BuildConfig.BACKEND_API_BASE_URL
-        return if (raw.endsWith("/")) raw else "$raw/"
+        return normalizeRetrofitBaseUrl(raw)
     }
 
     fun createService(
@@ -49,13 +60,13 @@ object BackendApiClient {
         appCheckTokenProvider: AppCheckTokenProvider = overrideAppCheckTokenProvider ?: FirebaseAppCheckTokenProvider(),
         allowLoopback: Boolean = BuildConfig.DEBUG
     ): BackendApiService {
-        val normalized = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
+        val normalized = normalizeRetrofitBaseUrl(baseUrl)
         val parsedUrl = normalized.toHttpUrlOrNull()
             ?: throw IllegalArgumentException("BACKEND_API_BASE_URL inválida: $normalized")
         if (!isSecureTransport(parsedUrl, allowLoopback)) {
             throw IllegalArgumentException(
                 if (allowLoopback) {
-                    "BACKEND_API_BASE_URL debe usar HTTPS (solo loopback permitido en depuración)."
+                    "BACKEND_API_BASE_URL debe usar HTTPS (solo loopback o destino LAN configurado en depuración)."
                 } else {
                     "BACKEND_API_BASE_URL debe usar HTTPS estrictamente en compilaciones de producción."
                 }

@@ -533,4 +533,64 @@ class RestApiMigrationIntegrationTest {
             AuthSecurityHelpers.resolveAuthorizedDestination(secondaryNoRole, tokenRoleClaim = null, emailVerified = true)
         )
     }
+
+    @Test
+    fun debugBuildConfig_pointsToLocalLanBackend_andNormalizesRetrofitRoot() = runBlocking {
+        assertTrue(BuildConfig.DEBUG)
+        assertEquals("http://192.168.1.3:8080/api/v1/", BuildConfig.BACKEND_API_BASE_URL)
+        assertEquals("http://192.168.1.3:8080/", BackendApiClient.resolveBaseUrl())
+        assertEquals(
+            "http://192.168.1.3:8080/",
+            BackendApiClient.normalizeRetrofitBaseUrl("http://192.168.1.3:8080/api/v1/")
+        )
+        assertEquals(
+            "https://api.sportsathleticlambayeque.pe/",
+            BackendApiClient.normalizeRetrofitBaseUrl("https://api.sportsathleticlambayeque.pe/")
+        )
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"academyName":"Sports Athletic Lambayeque","timezone":"America/Lima"}""")
+        )
+        val api = BackendApiClient.createService(
+            baseUrl = server.url("/api/v1/").toString(),
+            tokenProvider = { null },
+            appCheckTokenProvider = { null }
+        )
+        val status = BackendApiErrorParser.requireBody(api.getPublicAppStatus())
+        val recorded = server.takeRequest()
+        assertEquals("/api/v1/public/app-status", recorded.path)
+        assertEquals("Sports Athletic Lambayeque", status.academyName)
+    }
+
+    @Test
+    fun debugLanCleartext_allowedOnlyForConfiguredHostPortInDebug_andBlockedInRelease() {
+        assertTrue(isSecureTransport("http://192.168.1.3:8080/api/v1/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://192.168.1.3:3000/api/v1/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://192.168.1.4:8080/api/v1/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://api.sportsathleticlambayeque.pe/".toHttpUrl()))
+
+        assertFalse(isSecureTransport("http://192.168.1.3:8080/api/v1/".toHttpUrl(), allowLoopback = false))
+        assertTrue(isSecureTransport("https://api.sportsathleticlambayeque.pe/".toHttpUrl(), allowLoopback = false))
+
+        assertNotNull(
+            BackendApiClient.createService(
+                baseUrl = "http://192.168.1.3:8080/api/v1/",
+                tokenProvider = { "jwt_debug" }
+            )
+        )
+
+        try {
+            BackendApiClient.createService(
+                baseUrl = "http://192.168.1.3:8080/api/v1/",
+                tokenProvider = { "jwt_release_must_block" },
+                allowLoopback = false
+            )
+            fail("Expected IllegalArgumentException for LAN cleartext when allowLoopback=false (RELEASE)")
+        } catch (ex: IllegalArgumentException) {
+            assertTrue(ex.message.orEmpty().contains("HTTPS"))
+        }
+    }
 }

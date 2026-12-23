@@ -6,6 +6,7 @@ import com.google.android.gms.tasks.Tasks
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.auth.FirebaseAuth
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
 import java.io.IOException
@@ -42,15 +43,30 @@ class FirebaseAppCheckTokenProvider(
     }
 }
 
+private fun isConfiguredDebugHttpTarget(url: HttpUrl): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    val configured = BuildConfig.BACKEND_API_BASE_URL.trim().toHttpUrlOrNull() ?: return false
+    if (configured.scheme != "http" || url.scheme != "http") return false
+    return url.host.equals(configured.host, ignoreCase = true) && url.port == configured.port
+}
+
 /**
- * Allows HTTPS unconditionally, or HTTP strictly on loopback hosts ONLY when [allowLoopback] is true
- * (debug/local test builds). Release builds strictly require HTTPS.
+ * Allows HTTPS unconditionally, or HTTP strictly on loopback hosts / configured debug LAN target
+ * ONLY when [allowLoopback] and [allowDebugLanTarget] are enabled (debug/local test builds).
+ * Release builds strictly require HTTPS.
  */
-fun isSecureTransport(url: HttpUrl, allowLoopback: Boolean = BuildConfig.DEBUG): Boolean {
+fun isSecureTransport(
+    url: HttpUrl,
+    allowLoopback: Boolean = BuildConfig.DEBUG,
+    allowDebugLanTarget: Boolean = allowLoopback && BuildConfig.DEBUG
+): Boolean {
     if (url.isHttps) return true
-    if (!allowLoopback) return false
+    if (url.scheme != "http") return false
     val host = url.host.lowercase()
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    if (allowLoopback && (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]")) {
+        return true
+    }
+    return allowDebugLanTarget && isConfiguredDebugHttpTarget(url)
 }
 
 internal fun isPublicApiPath(encodedPath: String): Boolean {
