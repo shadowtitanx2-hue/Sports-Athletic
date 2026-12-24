@@ -41,6 +41,9 @@ class NoticeRepository(
                 list.filter { ann ->
                     ann.active && (
                         ann.targetAudience == TargetAudience.ALL.name ||
+                            ann.targetAudience == TargetAudience.GROUP.name ||
+                            ann.targetAudience == TargetAudience.CATEGORY.name ||
+                            ann.targetAudience == TargetAudience.DISCIPLINE.name ||
                             ann.targetAudience == normalizedRole ||
                             uid in ann.targetUids ||
                             (role == UserRole.TEACHER && ann.targetAudience == TargetAudience.TEACHERS.name) ||
@@ -113,7 +116,8 @@ class NoticeRepository(
         scheduledAtIso: String = "",
         expiresAtIso: String = "",
         idempotencyKey: String = "",
-        emitUserNotifications: Boolean = true
+        emitUserNotifications: Boolean = true,
+        actorRole: UserRole? = null
     ): Result<String> {
         if (title.trim().length < 2 || body.trim().length < 2) {
             return Result.failure(IllegalArgumentException("Título y mensaje son obligatorios."))
@@ -140,7 +144,8 @@ class NoticeRepository(
 
         return try {
             val actorUid = FirestoreRepoHelpers.requireUid(auth)
-            val isAdminActor = recipients.firstOrNull { it.userId == actorUid }?.parsedRole?.isAdminAccess == true
+            val isAdminActor = actorRole?.isAdminAccess
+                ?: (recipients.firstOrNull { it.userId == actorUid }?.parsedRole?.isAdminAccess == true)
             val targetUsers = recipients.filter { user ->
                 isEligibleAnnouncementRecipient(
                     user = user,
@@ -173,18 +178,19 @@ class NoticeRepository(
                     AnnouncementPriority.IMPORTANT -> "HIGH"
                     AnnouncementPriority.INFO -> "NORMAL"
                 }
+                val bodyMap = mutableMapOf<String, Any?>(
+                    "title" to title.trim().take(160),
+                    "body" to fullBody,
+                    "audienceRole" to backendAudience,
+                    "groupId" to effectiveGroupId.take(80),
+                    "priority" to backendPriority,
+                    "requireAcknowledgement" to effectiveRequiresAck,
+                    "minReadSeconds" to if (effectiveRequiresAck) 5 else 0
+                )
+                if (effectiveDisciplineId.isNotBlank()) bodyMap["disciplineId"] = effectiveDisciplineId.take(80)
+                if (effectiveCategoryId.isNotBlank()) bodyMap["categoryId"] = effectiveCategoryId.take(80)
                 val res = FirestoreRepoHelpers.callApi("announcements", "notifications") {
-                    apiProvider().createAnnouncement(
-                        mapOf(
-                            "title" to title.trim().take(160),
-                            "body" to fullBody,
-                            "audienceRole" to backendAudience,
-                            "groupId" to effectiveGroupId.take(80),
-                            "priority" to backendPriority,
-                            "requireAcknowledgement" to effectiveRequiresAck,
-                            "minReadSeconds" to if (effectiveRequiresAck) 5 else 0
-                        )
-                    )
+                    apiProvider().createAnnouncement(bodyMap)
                 }
                 val annId = BackendMappers.str(res.item, "id").ifBlank { fallbackAnnId }
                 Result.success(annId)

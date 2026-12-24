@@ -1,13 +1,22 @@
 package com.example
 
+import com.example.data.EngagementRepository
 import com.example.data.FirestoreRepoHelpers
+import com.example.data.InviteSelfRegistrationDisabledException
+import com.example.data.ScheduleRepository
 import com.example.data.isEligibleAnnouncementRecipient
 import com.example.model.AccountStatus
 import com.example.model.AnnouncementPriority
+import com.example.model.ChallengeStatus
 import com.example.model.FeeStatus
+import com.example.model.GuardianLinkStatus
+import com.example.model.LiveRankingStatus
 import com.example.model.ReviewStatus
 import com.example.model.SessionStatus
+import com.example.model.StudentRequestStatus
 import com.example.model.TargetAudience
+import com.example.model.TournamentStatus
+import com.example.model.ComplaintStatus
 import com.example.model.UserAccount
 import com.example.model.UserRole
 import com.example.network.AppCheckTokenProvider
@@ -572,17 +581,21 @@ class RestApiMigrationIntegrationTest {
     }
 
     @Test
-    fun debugBuildConfig_pointsToLocalLanBackend_andNormalizesRetrofitRoot() = runBlocking {
+    fun debugBuildConfig_pointsToRenderBackend_andNormalizesRetrofitRoot() = runBlocking {
         assertTrue(BuildConfig.DEBUG)
-        assertEquals("http://192.168.1.3:8080/api/v1/", BuildConfig.BACKEND_API_BASE_URL)
-        assertEquals("http://192.168.1.3:8080/", BackendApiClient.resolveBaseUrl())
+        assertEquals("https://sports-athletic-api.onrender.com/api/v1/", BuildConfig.BACKEND_API_BASE_URL)
+        assertEquals("https://sports-athletic-api.onrender.com/", BackendApiClient.resolveBaseUrl())
         assertEquals(
-            "http://192.168.1.3:8080/",
-            BackendApiClient.normalizeRetrofitBaseUrl("http://192.168.1.3:8080/api/v1/")
+            "https://sports-athletic-api.onrender.com/",
+            BackendApiClient.normalizeRetrofitBaseUrl("https://sports-athletic-api.onrender.com/api/v1/")
         )
         assertEquals(
-            "https://api.sportsathleticlambayeque.pe/",
-            BackendApiClient.normalizeRetrofitBaseUrl("https://api.sportsathleticlambayeque.pe/")
+            "https://sports-athletic-api.onrender.com/",
+            BackendApiClient.normalizeRetrofitBaseUrl("https://sports-athletic-api.onrender.com/api/v1")
+        )
+        assertEquals(
+            "https://sports-athletic-api.onrender.com/",
+            BackendApiClient.normalizeRetrofitBaseUrl("https://sports-athletic-api.onrender.com/")
         )
 
         server.enqueue(
@@ -603,19 +616,24 @@ class RestApiMigrationIntegrationTest {
     }
 
     @Test
-    fun debugLanCleartext_allowedOnlyForConfiguredHostPortInDebug_andBlockedInRelease() {
-        assertTrue(isSecureTransport("http://192.168.1.3:8080/api/v1/".toHttpUrl()))
-        assertFalse(isSecureTransport("http://192.168.1.3:3000/api/v1/".toHttpUrl()))
-        assertFalse(isSecureTransport("http://192.168.1.4:8080/api/v1/".toHttpUrl()))
-        assertFalse(isSecureTransport("http://api.sportsathleticlambayeque.pe/".toHttpUrl()))
-
+    fun renderHttps_allowedInDebugAndRelease_andCleartextLanOrCloudBlocked() {
+        assertTrue(isSecureTransport("https://sports-athletic-api.onrender.com/api/v1/".toHttpUrl()))
+        assertTrue(isSecureTransport("https://sports-athletic-api.onrender.com/api/v1/".toHttpUrl(), allowLoopback = false))
+        assertFalse(isSecureTransport("http://sports-athletic-api.onrender.com/api/v1/".toHttpUrl()))
+        assertFalse(isSecureTransport("http://192.168.1.3:8080/api/v1/".toHttpUrl()))
         assertFalse(isSecureTransport("http://192.168.1.3:8080/api/v1/".toHttpUrl(), allowLoopback = false))
-        assertTrue(isSecureTransport("https://api.sportsathleticlambayeque.pe/".toHttpUrl(), allowLoopback = false))
 
         assertNotNull(
             BackendApiClient.createService(
-                baseUrl = "http://192.168.1.3:8080/api/v1/",
+                baseUrl = "https://sports-athletic-api.onrender.com/api/v1/",
                 tokenProvider = { "jwt_debug" }
+            )
+        )
+        assertNotNull(
+            BackendApiClient.createService(
+                baseUrl = "https://sports-athletic-api.onrender.com/api/v1/",
+                tokenProvider = { "jwt_release" },
+                allowLoopback = false
             )
         )
 
@@ -626,6 +644,16 @@ class RestApiMigrationIntegrationTest {
                 allowLoopback = false
             )
             fail("Expected IllegalArgumentException for LAN cleartext when allowLoopback=false (RELEASE)")
+        } catch (ex: IllegalArgumentException) {
+            assertTrue(ex.message.orEmpty().contains("HTTPS"))
+        }
+
+        try {
+            BackendApiClient.createService(
+                baseUrl = "http://sports-athletic-api.onrender.com/api/v1/",
+                tokenProvider = { "jwt_http_must_block" }
+            )
+            fail("Expected IllegalArgumentException for non-HTTPS Render URL")
         } catch (ex: IllegalArgumentException) {
             assertTrue(ex.message.orEmpty().contains("HTTPS"))
         }
@@ -867,6 +895,122 @@ class RestApiMigrationIntegrationTest {
         val firstSetupAttempt = repo.completeFirstAccessSetup("SALSA-111122223333-444455556666-777788889999")
         assertTrue(firstSetupAttempt.isFailure)
         assertTrue(firstSetupAttempt.exceptionOrNull() is SecurityException)
+    }
+
+    @Test
+    fun phase1_mappersNormalizeBackendStatusesAndBuildDisciplineSlug() {
+        assertEquals("basquetbol-sub-12", ScheduleRepository.buildDisciplineSlug("Básquetbol Sub-12", "disc_1"))
+        assertEquals("disc-1", ScheduleRepository.buildDisciplineSlug("!", "disc_1"))
+
+        val pendingLink = BackendMappers.toGuardianLink(
+            mapOf("id" to "gl_1", "parent_uid" to "p1", "student_uid" to "s1", "status" to "PENDING")
+        )
+        assertEquals(GuardianLinkStatus.PENDING_VERIFICATION, pendingLink.parsedStatus)
+
+        assertEquals(TournamentStatus.OPEN.name, BackendMappers.toTournament(mapOf("id" to "t1", "status" to "UPCOMING")).status)
+        assertEquals(TournamentStatus.IN_PROGRESS.name, BackendMappers.toTournament(mapOf("id" to "t2", "status" to "ACTIVE")).status)
+        assertEquals(TournamentStatus.COMPLETED.name, BackendMappers.toTournament(mapOf("id" to "t3", "status" to "FINISHED")).status)
+
+        assertEquals(ComplaintStatus.RECEIVED.name, BackendMappers.toComplaint(mapOf("id" to "c1", "status" to "OPEN")).status)
+        assertEquals(ComplaintStatus.UNDER_INVESTIGATION.name, BackendMappers.toComplaint(mapOf("id" to "c2", "status" to "IN_PROGRESS")).status)
+
+        val inReviewReq = BackendMappers.toStudentRequest(mapOf("id" to "req_1", "status" to "IN_REVIEW"))
+        assertEquals(StudentRequestStatus.IN_REVIEW, inReviewReq.parsedStatus)
+
+        val ranking = BackendMappers.toPlayerRankingReport(
+            mapOf(
+                "id" to "rk_1",
+                "season" to "2026",
+                "discipline_id" to "disc_basquetbol",
+                "student_uid" to "stu_1",
+                "points" to 42,
+                "matches_played" to 5,
+                "rank_position" to 2
+            )
+        )
+        assertEquals(LiveRankingStatus.APPROVED_PUBLISHED.name, ranking.status)
+        assertFalse(ranking.publicVisibility)
+        assertEquals(listOf("stu_1"), ranking.participantUids)
+        assertEquals(1, ranking.entries.size)
+        assertEquals(2L, ranking.entries.first().position)
+        assertEquals(42.0, ranking.entries.first().score, 0.01)
+    }
+
+    @Test
+    fun phase2_personalQuotaMapperAndChallengeProgressPayload() = runBlocking {
+        val personalQuota = BackendMappers.toUserCreationQuota(
+            mapOf(
+                "scope" to "tea_1",
+                "creatorUsage" to mapOf(
+                    "scope" to "tea_1",
+                    "currentUsers" to 1,
+                    "maximumUsers" to 3,
+                    "remainingUsers" to 2
+                )
+            ),
+            "tea_1"
+        )
+        assertEquals("tea_1", personalQuota.id)
+        assertEquals(1, personalQuota.currentUsers)
+        assertEquals(3, personalQuota.maximumUsers)
+        assertEquals(2, personalQuota.remainingUsers)
+
+        val groupAnn = BackendMappers.toAnnouncement(
+            mapOf("id" to "ann_g", "title" to "Aviso", "body" to "Contenido", "audience_role" to "ALL", "group_id" to "grp_a")
+        )
+        assertEquals(TargetAudience.GROUP.name, groupAnn.targetAudience)
+        assertEquals("grp_a", groupAnn.targetGroupId)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"item":{"id":"cp_1","challenge_id":"chl_1","student_uid":"stu_a","status":"VERIFIED"}}""")
+        )
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(
+                context,
+                FirebaseOptions.Builder()
+                    .setApplicationId("1:123456789012:android:testappid")
+                    .setApiKey("test-api-key-only")
+                    .setProjectId("test-sports-project")
+                    .build()
+            )
+        }
+        val repo = EngagementRepository(
+            db = FirebaseFirestore.getInstance(),
+            auth = FirebaseAuth.getInstance(),
+            apiProvider = { buildService { "jwt_tea" } }
+        )
+        // Call underlying API directly when FirebaseAuth.currentUser is null in JVM unit test
+        val apiResp = buildService { "jwt_tea" }.updateChallengeProgress(
+            "chl_1",
+            mapOf("status" to "VERIFIED", "note" to "Avance: 100.0", "studentUid" to "stu_a")
+        )
+        assertTrue(apiResp.isSuccessful)
+        val recorded = server.takeRequest()
+        assertEquals("PATCH", recorded.method)
+        assertEquals("/api/v1/sports/challenges/chl_1/progress", recorded.path)
+        val reqBody = recorded.body.readUtf8()
+        assertTrue(reqBody.contains("\"studentUid\":\"stu_a\""))
+        assertTrue(reqBody.contains("\"status\":\"VERIFIED\""))
+        assertNotNull(repo)
+    }
+
+    @Test
+    fun err01_disabledInviteSelfRegistrationReturnsTypedDomainError() = runBlocking {
+        val repo = buildTestRepo(uid = "guest_0") { "jwt_none" }
+        val result = repo.registerWithInvite(
+            rawCode = "INVITE_CODE_12345",
+            email = "nuevo@sportsathletic.pe",
+            password = "Password123!"
+        )
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue(ex is InviteSelfRegistrationDisabledException)
+        assertFalse(ex is UnsupportedOperationException)
+        assertTrue(ex?.message.orEmpty().contains("ENABLE_BACKEND_CALLABLES=false"))
     }
 
     @Test

@@ -6,6 +6,7 @@ import com.example.model.AcademyChallenge
 import com.example.model.AchievementApprovalStatus
 import com.example.model.AchievementCategory
 import com.example.model.BadgeTier
+import com.example.model.ChallengeParticipation
 import com.example.model.ChallengeStatus
 import com.example.model.SportsTvItem
 import com.example.model.StudentAchievement
@@ -49,6 +50,9 @@ class EngagementCoordinator(
 
     val challengesState: StateFlow<UiState<List<AcademyChallenge>>> =
         repo.observeChallenges(role).toSafe("retos")
+
+    val participationsState: StateFlow<UiState<List<ChallengeParticipation>>> =
+        repo.observeParticipations(role, currentUser.userId).toSafe("participaciones")
 
     val sportsTvState: StateFlow<UiState<List<SportsTvItem>>> =
         repo.observeSportsTv(role).toSafe("SPORTS TV")
@@ -133,11 +137,21 @@ class EngagementCoordinator(
         }
     }
 
-    fun updateChallengeProgress(challengeId: String, newValue: Double, status: ChallengeStatus) {
+    fun updateChallengeProgress(
+        challengeId: String,
+        studentUid: String,
+        newValue: Double,
+        status: ChallengeStatus
+    ) {
         if (!isAdmin && role != UserRole.TEACHER) return
+        val cleanStudentUid = studentUid.trim()
+        if (cleanStudentUid.isBlank()) {
+            onFeedback("Selecciona un alumno participante antes de registrar la revisión.")
+            return
+        }
         scope.launch {
             _busy.value = true
-            repo.updateChallengeProgress(challengeId, newValue, status)
+            repo.updateChallengeProgress(challengeId, newValue, status, cleanStudentUid)
                 .onSuccess { onFeedback("Avance del reto actualizado.") }
                 .onFailure { onFeedback(it.localizedMessage ?: "No se pudo actualizar el avance.") }
             _busy.value = false

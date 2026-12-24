@@ -512,3 +512,116 @@ test('C-14: rate limiter fail-closed responde 503 RATE_LIMIT_UNAVAILABLE', async
     await db.close();
   }
 });
+
+test('GET /api/v1/auth/quotas soporta cuotas personales para TEACHER/STUDENT/PARENT, mantiene global para ADMIN y rechaza GUEST', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockTokenVerifier();
+  await seedFixture(db, verifier);
+
+  const srv = await startTestServer(db, verifier);
+  try {
+    assert.equal((await srv.req('GET', '/api/v1/auth/quotas', 'tok_guest_1')).status, 403);
+
+    const teaQuotaBefore = await srv.req('GET', '/api/v1/auth/quotas', 'tok_tea_a');
+    assert.equal(teaQuotaBefore.status, 200);
+    assert.equal(teaQuotaBefore.body.currentUsers, 0);
+    assert.equal(teaQuotaBefore.body.maximumUsers, 3);
+    assert.equal(teaQuotaBefore.body.remainingUsers, 3);
+    assert.equal(teaQuotaBefore.body.limits, undefined);
+
+    const createInv = await srv.req('POST', '/api/v1/auth/invites', 'tok_tea_a', {
+      email: 'nuevo.alumno@example.invalid',
+      invitedName: 'Nuevo Alumno',
+      role: 'STUDENT',
+    });
+    assert.equal(createInv.status, 201);
+
+    const teaQuotaAfter = await srv.req('GET', '/api/v1/auth/quotas', 'tok_tea_a');
+    assert.equal(teaQuotaAfter.status, 200);
+    assert.equal(teaQuotaAfter.body.currentUsers, 1);
+    assert.equal(teaQuotaAfter.body.remainingUsers, 2);
+
+    const stuQuota = await srv.req('GET', '/api/v1/auth/quotas', 'tok_stu_a');
+    assert.equal(stuQuota.status, 200);
+    assert.equal(stuQuota.body.maximumUsers, 3);
+
+    const parQuota = await srv.req('GET', '/api/v1/auth/quotas', 'tok_par_ok');
+    assert.equal(parQuota.status, 200);
+    assert.equal(parQuota.body.maximumUsers, 3);
+
+    const admQuota = await srv.req('GET', '/api/v1/auth/quotas', 'tok_adm_1');
+    assert.equal(admQuota.status, 200);
+    assert.ok(admQuota.body.usage);
+    assert.ok(admQuota.body.limits);
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});
+
+test('GET/POST /api/v1/notifications/announcements filtra por grupo, rol y portal parental', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  const verifier = new MockTokenVerifier();
+  await seedFixture(db, verifier);
+
+  await db.query(
+    `INSERT INTO announcements (id, title, body, audience_role, group_id, published_by_uid)
+     VALUES ('ann_stu_a', 'Aviso Alumnos A', 'Solo estudiantes de grupo A', 'STUDENT', 'grp_a', 'sa_1')`
+  );
+
+  const srv = await startTestServer(db, verifier);
+  try {
+    // Unknown group fails closed with 404
+    const missingGrp = await srv.req('POST', '/api/v1/notifications/announcements', 'tok_adm_1', {
+      title: 'Grupo inexistente',
+      body: 'No debe crearse',
+      audienceRole: 'ALL',
+      groupId: 'grp_missing',
+    });
+    assert.equal(missingGrp.status, 404);
+
+    // Publish group-scoped announcement for grp_a
+    const grpPost = await srv.req('POST', '/api/v1/notifications/announcements', 'tok_adm_1', {
+      title: 'Entrenamiento especial Grupo A',
+      body: 'Confirmar asistencia para Grupo A',
+      audienceRole: 'ALL',
+      groupId: 'grp_a',
+    });
+    assert.equal(grpPost.status, 201);
+    const createdAnnId = (grpPost.body.item as { id: string }).id;
+
+    // Fanout only reached stu_a, tea_a, adm_1, sa_1 (not stu_b, tea_b, guest_1, par_ok with portal off)
+    const { rows: deliveries } = await db.query<{ recipient_uid: string }>(
+      'SELECT recipient_uid FROM notification_deliveries WHERE announcement_id = $1',
+      [createdAnnId]
+    );
+    const recipients = new Set(deliveries.map((r) => r.recipient_uid));
+    assert.ok(recipients.has('stu_a'));
+    assert.ok(recipients.has('tea_a'));
+    assert.ok(recipients.has('adm_1'));
+    assert.ok(!recipients.has('stu_b'));
+    assert.ok(!recipients.has('tea_b'));
+    assert.ok(!recipients.has('guest_1'));
+    assert.ok(!recipients.has('par_ok'));
+
+    const stuAList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_stu_a')).body.items as Array<{ id: string }>;
+    const stuBList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_stu_b')).body.items as Array<{ id: string }>;
+    const teaAList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_tea_a')).body.items as Array<{ id: string }>;
+    const teaBList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_tea_b')).body.items as Array<{ id: string }>;
+    const parList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_par_ok')).body.items as Array<{ id: string }>;
+    const guestList = (await srv.req('GET', '/api/v1/notifications/announcements', 'tok_guest_1')).body.items as Array<{ id: string }>;
+
+    assert.ok(stuAList.some((a) => a.id === 'ann_stu_a' && a.id !== createdAnnId) && stuAList.some((a) => a.id === createdAnnId));
+    assert.equal(stuBList.some((a) => a.id === 'ann_stu_a' || a.id === createdAnnId), false);
+    assert.equal(teaAList.some((a) => a.id === createdAnnId), true);
+    assert.equal(teaAList.some((a) => a.id === 'ann_stu_a'), false);
+    assert.equal(teaBList.some((a) => a.id === createdAnnId || a.id === 'ann_stu_a'), false);
+    assert.equal(parList.length, 0);
+    assert.equal(guestList.length, 0);
+  } finally {
+    await srv.close();
+    await db.close();
+  }
+});

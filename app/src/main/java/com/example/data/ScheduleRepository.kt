@@ -214,11 +214,13 @@ class ScheduleRepository(
                 .distinct()
                 .joinToString(" · ")
                 .take(1000)
+            val cleanName = name.trim().take(120)
             FirestoreRepoHelpers.callApi("academy", "disciplines") {
                 apiProvider().upsertDiscipline(
                     mapOf(
                         "id" to id,
-                        "name" to name.trim().take(120),
+                        "name" to cleanName,
+                        "slug" to buildDisciplineSlug(cleanName, id),
                         "description" to mergedDesc
                     )
                 )
@@ -793,6 +795,7 @@ class ScheduleRepository(
                         mapOf(
                             "id" to "disc_basquetbol",
                             "name" to "Básquetbol",
+                            "slug" to "basquetbol",
                             "description" to "Formación integral en básquetbol: técnica, condición física, táctica y valores."
                         )
                     )
@@ -830,6 +833,22 @@ class ScheduleRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    companion object {
+        private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
+        internal fun buildDisciplineSlug(name: String, fallbackId: String = ""): String {
+            fun normalizeCandidate(raw: String): String {
+                val decomposed = java.text.Normalizer.normalize(raw.trim(), java.text.Normalizer.Form.NFD)
+                val ascii = DIACRITICS_REGEX.replace(decomposed, "").lowercase()
+                return NON_ALNUM_REGEX.replace(ascii, "-").trim('-')
+            }
+            val fromName = normalizeCandidate(name)
+            val candidate = if (fromName.length >= 2) fromName else normalizeCandidate(fallbackId)
+            return candidate.ifBlank { "disciplina" }.padEnd(2, 'x').take(80)
         }
     }
 }

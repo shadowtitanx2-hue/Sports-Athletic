@@ -7,6 +7,7 @@ import { recordAuditLog } from '../audit/auditService.js';
 import {
   assertStudentScopeAccess,
   isAdminRole,
+  isParentPortalEnabled,
   newId,
   sha256Hex,
 } from '../auth/ownership.js';
@@ -17,6 +18,8 @@ const createAnnouncementSchema = z.object({
   body: z.string().trim().min(2).max(4000),
   audienceRole: z.enum(['ALL', 'STUDENT', 'TEACHER', 'PARENT', 'ADMIN']).optional(),
   groupId: z.string().trim().max(80).optional(),
+  disciplineId: z.string().trim().max(80).optional(),
+  categoryId: z.string().trim().max(80).optional(),
   priority: z.enum(['LOW', 'NORMAL', 'HIGH', 'URGENT']).optional(),
   requireAcknowledgement: z.boolean().optional(),
   minReadSeconds: z.number().int().min(0).max(60).optional(),
@@ -71,14 +74,83 @@ export function createCommunicationInventoryLegalRoutes(
   // ---------------- COMMUNICATION & NOTIFICATIONS ----------------
   router.get('/notifications/announcements', requireActiveUser, async (req, res, next) => {
     try {
-      const role = req.userCtx!.role;
-      const { rows } = await db.query(
-        `SELECT * FROM announcements
-         WHERE audience_role = 'ALL' OR audience_role = $1 OR $2
-         ORDER BY published_at DESC LIMIT 100`,
-        [role, isAdminRole(role)]
-      );
-      res.json({ items: rows });
+      const { uid, role } = req.userCtx!;
+      if (isAdminRole(role)) {
+        const { rows } = await db.query(
+          'SELECT * FROM announcements ORDER BY published_at DESC LIMIT 100'
+        );
+        res.json({ items: rows });
+        return;
+      }
+      if (role === 'GUEST') {
+        res.json({ items: [] });
+        return;
+      }
+      if (role === 'TEACHER') {
+        const { rows } = await db.query(
+          `SELECT a.* FROM announcements a
+           WHERE (a.audience_role = 'ALL' OR a.audience_role = 'TEACHER')
+             AND (
+               a.group_id = ''
+               OR EXISTS (
+                 SELECT 1 FROM training_groups tg
+                 WHERE tg.id = a.group_id AND tg.teacher_uid = $1
+               )
+             )
+           ORDER BY a.published_at DESC LIMIT 100`,
+          [uid]
+        );
+        res.json({ items: rows });
+        return;
+      }
+      if (role === 'STUDENT') {
+        const { rows } = await db.query(
+          `SELECT a.* FROM announcements a
+           WHERE (a.audience_role = 'ALL' OR a.audience_role = 'STUDENT')
+             AND (
+               a.group_id = ''
+               OR EXISTS (
+                 SELECT 1 FROM student_profiles sp
+                 WHERE sp.uid = $1 AND sp.group_id = a.group_id
+               )
+             )
+           ORDER BY a.published_at DESC LIMIT 100`,
+          [uid]
+        );
+        res.json({ items: rows });
+        return;
+      }
+      if (role === 'PARENT') {
+        if (!(await isParentPortalEnabled(db))) {
+          res.json({ items: [] });
+          return;
+        }
+        const { rows } = await db.query(
+          `SELECT a.* FROM announcements a
+           WHERE (a.audience_role = 'ALL' OR a.audience_role = 'PARENT')
+             AND (
+               a.group_id = ''
+               OR EXISTS (
+                 SELECT 1
+                 FROM guardian_links gl
+                 INNER JOIN guardian_consents gc
+                   ON gc.parent_uid = gl.parent_uid
+                  AND gc.student_uid = gl.student_uid
+                  AND gc.accepted = TRUE
+                  AND gc.revoked_at IS NULL
+                 INNER JOIN student_profiles sp ON sp.uid = gl.student_uid
+                 WHERE gl.parent_uid = $1
+                   AND gl.status = 'ACTIVE'
+                   AND sp.group_id = a.group_id
+               )
+             )
+           ORDER BY a.published_at DESC LIMIT 100`,
+          [uid]
+        );
+        res.json({ items: rows });
+        return;
+      }
+      res.json({ items: [] });
     } catch (err) {
       next(err);
     }
@@ -94,8 +166,19 @@ export function createCommunicationInventoryLegalRoutes(
         if (!parsed.success) throw Errors.badRequest('VALIDATION_ERROR', 'Comunicado inválido.');
         const d = parsed.data;
         const id = newId('ann');
+        const groupId = d.groupId?.trim() || '';
+        const disciplineId = d.disciplineId?.trim() || '';
+        const categoryId = d.categoryId?.trim() || '';
 
         const item = await db.transaction(async (tx) => {
+          if (groupId) {
+            const { rows: grpRows } = await tx.query<{ id: string }>(
+              'SELECT id FROM training_groups WHERE id = $1',
+              [groupId]
+            );
+            if (!grpRows[0]) throw Errors.notFound('Grupo no encontrado para el comunicado.');
+          }
+
           const { rows } = await tx.query(
             `INSERT INTO announcements (
                id, title, body, audience_role, group_id, priority, require_acknowledgement, min_read_seconds, published_by_uid
@@ -105,7 +188,7 @@ export function createCommunicationInventoryLegalRoutes(
               d.title,
               d.body,
               d.audienceRole || 'ALL',
-              d.groupId || '',
+              groupId,
               d.priority || 'NORMAL',
               d.requireAcknowledgement ?? false,
               d.minReadSeconds ?? 5,
@@ -117,13 +200,102 @@ export function createCommunicationInventoryLegalRoutes(
              VALUES ($1, $2, 1, $3, $4, $5)`,
             [newId('av'), id, d.title, d.body, req.userCtx!.uid]
           );
+
           const audienceFilter = d.audienceRole && d.audienceRole !== 'ALL' ? d.audienceRole : null;
-          const { rows: recipients } = await tx.query<{ uid: string }>(
-            audienceFilter
-              ? "SELECT uid FROM users WHERE status = 'ACTIVE' AND role = $1"
-              : "SELECT uid FROM users WHERE status = 'ACTIVE'",
-            audienceFilter ? [audienceFilter] : []
-          );
+          const portalEnabled = await isParentPortalEnabled(tx);
+          let recipients: Array<{ uid: string }> = [];
+
+          if (groupId) {
+            const { rows: scopedRows } = await tx.query<{ uid: string }>(
+              `SELECT DISTINCT u.uid
+               FROM users u
+               WHERE u.status = 'ACTIVE'
+                 AND u.role <> 'GUEST'
+                 AND ($2::boolean = TRUE OR u.role <> 'PARENT')
+                 AND (
+                   u.role IN ('SUPER_ADMIN', 'ADMIN')
+                   OR (
+                     ($3::text IS NULL OR u.role = $3)
+                     AND (
+                       (u.role = 'STUDENT' AND EXISTS (
+                         SELECT 1 FROM student_profiles sp WHERE sp.uid = u.uid AND sp.group_id = $1
+                       ))
+                       OR (u.role = 'TEACHER' AND EXISTS (
+                         SELECT 1 FROM training_groups tg WHERE tg.id = $1 AND tg.teacher_uid = u.uid
+                       ))
+                       OR (u.role = 'PARENT' AND $2::boolean = TRUE AND EXISTS (
+                         SELECT 1
+                         FROM guardian_links gl
+                         INNER JOIN guardian_consents gc
+                           ON gc.parent_uid = gl.parent_uid
+                          AND gc.student_uid = gl.student_uid
+                          AND gc.accepted = TRUE
+                          AND gc.revoked_at IS NULL
+                         INNER JOIN student_profiles sp ON sp.uid = gl.student_uid
+                         WHERE gl.parent_uid = u.uid AND gl.status = 'ACTIVE' AND sp.group_id = $1
+                       ))
+                     )
+                   )
+                 )`,
+              [groupId, portalEnabled, audienceFilter]
+            );
+            recipients = scopedRows;
+          } else if (categoryId || disciplineId) {
+            const { rows: scopedRows } = await tx.query<{ uid: string }>(
+              `SELECT DISTINCT u.uid
+               FROM users u
+               WHERE u.status = 'ACTIVE'
+                 AND u.role <> 'GUEST'
+                 AND ($3::boolean = TRUE OR u.role <> 'PARENT')
+                 AND (
+                   u.role IN ('SUPER_ADMIN', 'ADMIN')
+                   OR (
+                     ($4::text IS NULL OR u.role = $4)
+                     AND (
+                       (u.role = 'STUDENT' AND EXISTS (
+                         SELECT 1 FROM student_profiles sp
+                         WHERE sp.uid = u.uid
+                           AND ($1 = '' OR sp.category_id = $1)
+                           AND ($2 = '' OR sp.discipline_id = $2)
+                       ))
+                       OR (u.role = 'TEACHER' AND EXISTS (
+                         SELECT 1 FROM training_groups tg
+                         WHERE tg.teacher_uid = u.uid
+                           AND ($1 = '' OR tg.category_id = $1)
+                           AND ($2 = '' OR tg.discipline_id = $2)
+                       ))
+                       OR (u.role = 'PARENT' AND $3::boolean = TRUE AND EXISTS (
+                         SELECT 1
+                         FROM guardian_links gl
+                         INNER JOIN guardian_consents gc
+                           ON gc.parent_uid = gl.parent_uid
+                          AND gc.student_uid = gl.student_uid
+                          AND gc.accepted = TRUE
+                          AND gc.revoked_at IS NULL
+                         INNER JOIN student_profiles sp ON sp.uid = gl.student_uid
+                         WHERE gl.parent_uid = u.uid
+                           AND gl.status = 'ACTIVE'
+                           AND ($1 = '' OR sp.category_id = $1)
+                           AND ($2 = '' OR sp.discipline_id = $2)
+                       ))
+                     )
+                   )
+                 )`,
+              [categoryId, disciplineId, portalEnabled, audienceFilter]
+            );
+            recipients = scopedRows;
+          } else {
+            const { rows: globalRows } = await tx.query<{ uid: string }>(
+              `SELECT uid FROM users
+               WHERE status = 'ACTIVE'
+                 AND role <> 'GUEST'
+                 AND ($1::boolean = TRUE OR role <> 'PARENT')
+                 AND ($2::text IS NULL OR role = $2 OR role IN ('SUPER_ADMIN', 'ADMIN'))`,
+              [portalEnabled, audienceFilter]
+            );
+            recipients = globalRows;
+          }
+
           for (const rec of recipients) {
             await tx.query(
               `INSERT INTO notification_deliveries (id, announcement_id, recipient_uid, status)
@@ -143,7 +315,7 @@ export function createCommunicationInventoryLegalRoutes(
             action: 'ANNOUNCEMENT_PUBLISHED',
             entityType: 'ANNOUNCEMENT',
             entityId: id,
-            newSummary: `audience=${d.audienceRole || 'ALL'} recipients=${recipients.length}`,
+            newSummary: `audience=${d.audienceRole || 'ALL'} group=${groupId || 'NONE'} recipients=${recipients.length}`,
             correlationId: req.correlationId,
           });
           return rows[0];

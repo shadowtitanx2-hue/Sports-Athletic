@@ -626,7 +626,7 @@ fun StudentMorePortalTab(
                                     val (bg, fg) = when (req.parsedStatus) {
                                         StudentRequestStatus.APPROVED -> StatusInProgressBg to StatusInProgressFg
                                         StudentRequestStatus.REJECTED -> StatusCancelledBg to StatusCancelledFg
-                                        StudentRequestStatus.PENDING -> StatusModifiedBg to StatusModifiedFg
+                                        StudentRequestStatus.PENDING, StudentRequestStatus.IN_REVIEW -> StatusModifiedBg to StatusModifiedFg
                                     }
                                     StatusBadge(req.parsedStatus.spanishLabel, bg, fg)
                                 }

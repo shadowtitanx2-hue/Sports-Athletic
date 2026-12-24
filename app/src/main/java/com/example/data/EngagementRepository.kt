@@ -151,7 +151,8 @@ class EngagementRepository(
     suspend fun updateChallengeProgress(
         challengeId: String,
         newValue: Double,
-        status: ChallengeStatus
+        status: ChallengeStatus,
+        studentUid: String = ""
     ): Result<Unit> = try {
         FirestoreRepoHelpers.requireUid(auth)
         val mappedStatus = when (status) {
@@ -160,14 +161,14 @@ class EngagementRepository(
             ChallengeStatus.ACTIVE -> "SUBMITTED"
             else -> "JOINED"
         }
+        val body = mutableMapOf<String, Any?>(
+            "status" to mappedStatus,
+            "note" to "Avance: $newValue".take(300)
+        )
+        val cleanStudentUid = studentUid.trim()
+        if (cleanStudentUid.isNotBlank()) body["studentUid"] = cleanStudentUid
         FirestoreRepoHelpers.callApi("sports", "challenges") {
-            apiProvider().updateChallengeProgress(
-                challengeId,
-                mapOf(
-                    "status" to mappedStatus,
-                    "note" to "Avance: $newValue".take(300)
-                )
-            )
+            apiProvider().updateChallengeProgress(challengeId, body)
         }
         Result.success(Unit)
     } catch (e: CancellationException) {

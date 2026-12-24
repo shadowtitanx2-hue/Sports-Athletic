@@ -53,21 +53,21 @@ abstract class GenerateDebugNetworkSecurityConfigTask : DefaultTask() {
   }
 }
 
-val debugBackendHost: String = (
+val defaultCloudBackendBaseUrl = "https://sports-athletic-api.onrender.com/api/v1/"
+
+val explicitDebugBackendHost: String? = (
   (project.findProperty("DEBUG_BACKEND_HOST") as String?)
     ?: System.getenv("DEBUG_BACKEND_HOST")
-    ?: "192.168.1.3"
-  ).trim().ifEmpty { "192.168.1.3" }.also { host ->
+  )?.trim()?.takeIf { it.isNotEmpty() }?.also { host ->
     require(Regex("^[A-Za-z0-9.-]+$").matches(host)) {
       "DEBUG_BACKEND_HOST inválido: '$host'. Usa solo IP o nombre de host sin esquema ni puerto."
     }
   }
 
-val debugBackendPort: Int = (
+val explicitDebugBackendPort: Int? = (
   (project.findProperty("DEBUG_BACKEND_PORT") as String?)
     ?: System.getenv("DEBUG_BACKEND_PORT")
-    ?: "8080"
-  ).trim().ifEmpty { "8080" }.let { raw ->
+  )?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
     raw.toIntOrNull()?.takeIf { it in 1..65535 }
       ?: throw IllegalArgumentException("DEBUG_BACKEND_PORT inválido: '$raw'. Debe estar entre 1 y 65535.")
   }
@@ -87,13 +87,19 @@ val debugBackendBaseUrl: String = (
         "DEBUG_BACKEND_BASE_URL no contiene un host válido: '$normalized'"
       }
       normalized
+    } else if (explicitDebugBackendHost != null || explicitDebugBackendPort != null) {
+      val host = explicitDebugBackendHost ?: "10.0.2.2"
+      val port = explicitDebugBackendPort ?: 8080
+      "http://$host:$port/api/v1/"
     } else {
-      "http://$debugBackendHost:$debugBackendPort/api/v1/"
+      defaultCloudBackendBaseUrl
     }
   }
 
 val debugCleartextHosts: List<String> = linkedSetOf<String>().apply {
-  add(debugBackendHost)
+  if (!explicitDebugBackendHost.isNullOrBlank()) {
+    add(explicitDebugBackendHost)
+  }
   val overrideHttpHost = runCatching {
     val parsed = URI(debugBackendBaseUrl)
     if (parsed.scheme.equals("http", ignoreCase = true)) parsed.host?.trim() else null
@@ -109,8 +115,8 @@ val debugCleartextHosts: List<String> = linkedSetOf<String>().apply {
 val releaseBackendBaseUrl: String = (
   (project.findProperty("BACKEND_API_BASE_URL_RELEASE") as String?)
     ?: System.getenv("BACKEND_API_BASE_URL_RELEASE")
-    ?: "https://api.sportsathleticlambayeque.pe/"
-  ).trim().ifEmpty { "https://api.sportsathleticlambayeque.pe/" }.let { raw ->
+    ?: defaultCloudBackendBaseUrl
+  ).trim().ifEmpty { defaultCloudBackendBaseUrl }.let { raw ->
     val normalized = if (raw.endsWith("/")) raw else "$raw/"
     require(normalized.startsWith("https://", ignoreCase = true)) {
       "BACKEND_API_BASE_URL_RELEASE debe usar HTTPS estrictamente: '$normalized'"

@@ -665,6 +665,10 @@ fun SportsAthleticRootApp(
                             }
                         },
                         onRegisterCredentials = { email, password, accessCode ->
+                            if (!com.example.security.CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES) {
+                                authError = "El registro directo con código de invitación no está disponible actualmente. Si ya tienes una cuenta verificada, inicia sesión y escribe tu código en el campo opcional."
+                                return@AuthSignInScreen
+                            }
                             if (Firebase.auth.currentUser != null) {
                                 authError = "Ya tienes una sesión activa. Cierra sesión primero o comparte el código con la persona invitada para crear su cuenta."
                                 return@AuthSignInScreen

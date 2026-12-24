@@ -352,11 +352,13 @@ fun ExpansionModuleOverlayHost(
         ExpansionModuleKey.CHALLENGES -> {
             val groups = (vm.groupsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
             val disciplines = (vm.disciplinesState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
+            val students = (vm.studentsState.collectAsStateWithLifecycle().value as? UiState.Success)?.data ?: emptyList()
             AcademyChallengeScreen(
                 role = role,
                 coordinator = vm.engagement,
                 groups = groups,
                 disciplines = disciplines,
+                students = students,
                 onBack = onBack
             )
         }

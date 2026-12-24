@@ -126,6 +126,7 @@ fun AuthSignInScreen(
     isAddingAccount: Boolean = false,
     isUsingOtherAccount: Boolean = false,
     savedAccountsAtLimit: Boolean = false,
+    inviteSelfRegistrationEnabled: Boolean = com.example.security.CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES,
     backContentDescription: String = "Volver al sitio público",
     onModeChanged: (Boolean) -> Unit,
     onRememberChanged: (String, Boolean) -> Unit,
@@ -190,16 +191,20 @@ fun AuthSignInScreen(
         val c = accessCode.trim()
         when (authMode) {
             AuthScreenMode.REGISTER_INVITE -> {
-                val passErr = when {
-                    c.length < 8 -> "Ingresa el código de invitación provisto (mínimo 8 caracteres)."
-                    p.length < 6 -> "La contraseña debe tener al menos 6 caracteres."
-                    p != confirmPasswordInput.trim() -> "Las contraseñas no coinciden."
-                    else -> null
-                }
-                localPasswordError = passErr
-                if (emailErr == null && passErr == null) {
-                    onRememberChanged(emailHint.trim(), rememberChecked)
-                    onRegisterCredentials(emailHint.trim(), p, c)
+                if (!inviteSelfRegistrationEnabled) {
+                    localPasswordError = "El autorregistro directo está temporalmente deshabilitado. Inicia sesión con tu cuenta verificada e ingresa tu código de invitación en el campo opcional."
+                } else {
+                    val passErr = when {
+                        c.length < 8 -> "Ingresa el código de invitación provisto (mínimo 8 caracteres)."
+                        p.length < 6 -> "La contraseña debe tener al menos 6 caracteres."
+                        p != confirmPasswordInput.trim() -> "Las contraseñas no coinciden."
+                        else -> null
+                    }
+                    localPasswordError = passErr
+                    if (emailErr == null && passErr == null) {
+                        onRememberChanged(emailHint.trim(), rememberChecked)
+                        onRegisterCredentials(emailHint.trim(), p, c)
+                    }
                 }
             }
             AuthScreenMode.LOGIN -> {
@@ -311,6 +316,7 @@ fun AuthSignInScreen(
                                 isAddingAccount = isAddingAccount,
                                 isUsingOtherAccount = isUsingOtherAccount,
                                 savedAccountsAtLimit = savedAccountsAtLimit,
+                                inviteSelfRegistrationEnabled = inviteSelfRegistrationEnabled,
                                 emailHint = emailHint,
                                 passwordInput = passwordInput,
                                 confirmPasswordInput = confirmPasswordInput,
@@ -378,6 +384,7 @@ fun AuthSignInScreen(
                             isAddingAccount = isAddingAccount,
                             isUsingOtherAccount = isUsingOtherAccount,
                             savedAccountsAtLimit = savedAccountsAtLimit,
+                            inviteSelfRegistrationEnabled = inviteSelfRegistrationEnabled,
                             emailHint = emailHint,
                             passwordInput = passwordInput,
                             confirmPasswordInput = confirmPasswordInput,
@@ -562,6 +569,7 @@ private fun SignInFormCard(
     isAddingAccount: Boolean,
     isUsingOtherAccount: Boolean,
     savedAccountsAtLimit: Boolean,
+    inviteSelfRegistrationEnabled: Boolean = true,
     emailHint: String,
     passwordInput: String,
     confirmPasswordInput: String,
@@ -719,17 +727,33 @@ private fun SignInFormCard(
                 }
 
                 if (authMode == AuthScreenMode.REGISTER_INVITE) {
-                    Surface(
-                        color = NavyDeep.copy(alpha = 0.08f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "Acceso por invitación oficial: Tu rol (Profesor o Alumno) y grupo asignado serán verificados en el backend y aplicados automáticamente.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = NavyDeep,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                    if (!inviteSelfRegistrationEnabled) {
+                        Surface(
+                            color = GoldAccent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("auth_register_disabled_banner")
+                        ) {
+                            Text(
+                                text = "Registro directo temporalmente deshabilitado: si ya cuentas con un correo verificado, selecciona «Iniciar Sesión» e ingresa tu código de invitación en el campo opcional para activar tu rol automáticamente, o solicita apoyo a administración.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    } else {
+                        Surface(
+                            color = NavyDeep.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Acceso por invitación oficial: Tu rol (Profesor o Alumno) y grupo asignado serán verificados en el backend y aplicados automáticamente.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = NavyDeep,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
 
                     // 1. Código de acceso (obligatorio)
@@ -956,7 +980,7 @@ private fun SignInFormCard(
 
                 Button(
                     onClick = onSubmit,
-                    enabled = !authBusy,
+                    enabled = !authBusy && (authMode == AuthScreenMode.LOGIN || inviteSelfRegistrationEnabled),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = NavyDeep, contentColor = Color.White),
                     modifier = Modifier
@@ -984,7 +1008,11 @@ private fun SignInFormCard(
                         Text(
                             text = when (authMode) {
                                 AuthScreenMode.LOGIN -> "INICIAR SESIÓN"
-                                AuthScreenMode.REGISTER_INVITE -> "REGISTRARSE CON INVITACIÓN"
+                                AuthScreenMode.REGISTER_INVITE -> if (inviteSelfRegistrationEnabled) {
+                                    "REGISTRARSE CON INVITACIÓN"
+                                } else {
+                                    "REGISTRO DIRECTO NO DISPONIBLE"
+                                }
                             },
                             fontWeight = FontWeight.Bold,
                             color = Color.White

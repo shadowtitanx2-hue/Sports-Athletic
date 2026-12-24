@@ -51,6 +51,7 @@ enum class StudentRequestType(val spanishLabel: String) {
 
 enum class StudentRequestStatus(val spanishLabel: String) {
     PENDING("Pendiente"),
+    IN_REVIEW("En revisión"),
     APPROVED("Aprobada"),
     REJECTED("Rechazada")
 }

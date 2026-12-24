@@ -882,17 +882,52 @@ export function createAuthUsersRoutes(
     }
   });
 
-  router.get('/auth/quotas', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res, next) => {
-    try {
-      const { rows } = await db.query("SELECT * FROM user_creation_quotas WHERE scope = 'GLOBAL'");
-      res.json({
-        usage: rows[0] || { admins_created: 0, teachers_created: 0, students_created: 0, parents_created: 0 },
-        limits: USER_QUOTA_LIMITS,
-      });
-    } catch (err) {
-      next(err);
+  router.get(
+    '/auth/quotas',
+    requireActiveUser,
+    requireRoles('SUPER_ADMIN', 'ADMIN', 'TEACHER', 'STUDENT', 'PARENT'),
+    async (req, res, next) => {
+      try {
+        const { uid, role } = req.userCtx!;
+        if (isAdminRole(role)) {
+          const { rows } = await db.query("SELECT * FROM user_creation_quotas WHERE scope = 'GLOBAL'");
+          res.json({
+            usage: rows[0] || { admins_created: 0, teachers_created: 0, students_created: 0, parents_created: 0 },
+            limits: USER_QUOTA_LIMITS,
+          });
+          return;
+        }
+        const { rows: countRows } = await db.query<{ used_count: string }>(
+          `SELECT (
+             (SELECT COUNT(*)::int FROM invites WHERE created_by_uid = $1 AND status IN ('PENDING', 'ACCEPTED')) +
+             (SELECT COUNT(*)::int FROM users WHERE created_by_uid = $1 AND uid NOT IN (
+               SELECT accepted_by_uid FROM invites WHERE created_by_uid = $1 AND status = 'ACCEPTED' AND accepted_by_uid <> ''
+             ))
+           ) AS used_count`,
+          [uid]
+        );
+        const currentUsers = Number(countRows[0]?.used_count || 0);
+        const maximumUsers = 3;
+        const remainingUsers = Math.max(0, maximumUsers - currentUsers);
+        res.json({
+          scope: uid,
+          role,
+          currentUsers,
+          maximumUsers,
+          remainingUsers,
+          creatorUsage: {
+            scope: uid,
+            role,
+            currentUsers,
+            maximumUsers,
+            remainingUsers,
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
     }
-  });
+  );
 
   router.get('/users', requireActiveUser, requireRoles('SUPER_ADMIN', 'ADMIN'), async (_req, res, next) => {
     try {

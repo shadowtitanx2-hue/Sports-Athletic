@@ -19,3 +19,29 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve Kotlin metadata, generic signatures, and runtime annotations for Retrofit/Moshi
+-keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault
+-keepclassmembers class * {
+    @com.squareup.moshi.FromJson <methods>;
+    @com.squareup.moshi.ToJson <methods>;
+}
+
+# Preserve @Keep and Moshi-annotated models
+-keep @androidx.annotation.Keep class * { *; }
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keep class com.example.network.** { *; }
+-keep class com.example.model.** { *; }
+
+# Retrofit & OkHttp
+-keepattributes Exceptions
+-keepclassmembers,allowshrinking,allowobfuscation interface * {
+    @retrofit2.http.* <methods>;
+}
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn javax.annotation.**
+-dontwarn kotlin.Unit
+-dontwarn retrofit2.Platform$Java8
+-dontwarn okio.**
+-dontwarn okhttp3.**
+

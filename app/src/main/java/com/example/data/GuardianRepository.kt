@@ -54,21 +54,20 @@ class GuardianRepository(
                 .sortedByDescending { it.updatedAt?.seconds ?: 0L }
         }
 
+    private val sessionRecordedConsents = java.util.concurrent.ConcurrentHashMap<String, GuardianConsent>()
+
+    private fun toBackendLinkStatus(status: GuardianLinkStatus): String = when (status) {
+        GuardianLinkStatus.PENDING_VERIFICATION -> "PENDING"
+        GuardianLinkStatus.ACTIVE -> "ACTIVE"
+        GuardianLinkStatus.REVOKED -> "REVOKED"
+    }
+
     fun observeConsentsForGuardian(guardianUid: String): Flow<List<GuardianConsent>> {
         if (guardianUid.isBlank()) return flowOf(emptyList())
         return FirestoreRepoHelpers.observeRest("guardians") {
-            val links = FirestoreRepoHelpers.callApi { apiProvider().getGuardianLinks() }.items
-                .map(BackendMappers::toGuardianLink)
-                .filter { it.guardianUid == guardianUid && it.parsedStatus == GuardianLinkStatus.ACTIVE }
-            links.map {
-                GuardianConsent(
-                    id = "consent_${it.guardianUid}_${it.studentUid}",
-                    guardianUid = it.guardianUid,
-                    studentUid = it.studentUid,
-                    consentVersion = "v1",
-                    accepted = true
-                )
-            }
+            sessionRecordedConsents.values
+                .filter { it.guardianUid == guardianUid }
+                .sortedBy { it.studentUid }
         }
     }
 
@@ -163,7 +162,9 @@ class GuardianRepository(
         val docId = GuardianPolicy.buildLinkDocId(guardianUid, studentUid)
         return try {
             FirestoreRepoHelpers.requireUid(auth)
-            val status = if (verifyImmediately) GuardianLinkStatus.ACTIVE.name else GuardianLinkStatus.PENDING_VERIFICATION.name
+            val status = toBackendLinkStatus(
+                if (verifyImmediately) GuardianLinkStatus.ACTIVE else GuardianLinkStatus.PENDING_VERIFICATION
+            )
             val res = FirestoreRepoHelpers.callApi("guardians") {
                 apiProvider().upsertGuardianLink(
                     mapOf(
@@ -200,7 +201,7 @@ class GuardianRepository(
                     "parentUid" to link.guardianUid,
                     "studentUid" to link.studentUid,
                     "relationship" to link.relationship.ifBlank { "PADRE_MADRE" },
-                    "status" to status.name,
+                    "status" to toBackendLinkStatus(status),
                     "canViewFinance" to true,
                     "canViewMedia" to true
                 )
@@ -220,17 +221,29 @@ class GuardianRepository(
     ): Result<String> {
         if (studentUid.isBlank()) return Result.failure(IllegalArgumentException("Alumno inválido."))
         return try {
-            FirestoreRepoHelpers.requireUid(auth)
+            val guardianUid = FirestoreRepoHelpers.requireUid(auth)
+            val cleanStudentUid = studentUid.trim()
+            val cleanVersion = consentVersion.trim().ifBlank { "v1" }.take(32)
             val res = FirestoreRepoHelpers.callApi("guardians") {
                 apiProvider().recordGuardianConsent(
                     mapOf(
-                        "studentUid" to studentUid.trim(),
-                        "consentVersion" to consentVersion.trim().ifBlank { "v1" }.take(32),
+                        "studentUid" to cleanStudentUid,
+                        "consentVersion" to cleanVersion,
                         "accepted" to true
                     )
                 )
             }
-            Result.success(BackendMappers.str(res.item, "id", default = FirestoreRepoHelpers.newId("gcon")))
+            val consentId = BackendMappers.str(res.item, "id", default = FirestoreRepoHelpers.newId("gcon"))
+            sessionRecordedConsents["${guardianUid}_$cleanStudentUid"] = GuardianConsent(
+                id = consentId,
+                guardianUid = guardianUid,
+                studentUid = cleanStudentUid,
+                consentVersion = cleanVersion,
+                consentSummary = consentSummary.trim(),
+                accepted = true
+            )
+            com.example.network.RealtimeSyncBus.notifyChanged("guardians")
+            Result.success(consentId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

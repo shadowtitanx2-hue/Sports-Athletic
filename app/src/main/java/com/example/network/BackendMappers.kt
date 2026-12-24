@@ -383,19 +383,41 @@ internal object BackendMappers {
         updatedAt = ts(m, "updated_at")
     )
 
-    fun toAnnouncement(m: Map<String, Any?>): Announcement = Announcement(
-        id = str(m, "id"),
-        title = str(m, "title"),
-        body = str(m, "body"),
-        priority = str(m, "priority", default = AnnouncementPriority.INFO.name),
-        requiresAck = bool(m, "require_acknowledgement", "requiresAck"),
-        targetAudience = str(m, "audience_role", "targetAudience", default = TargetAudience.ALL.name),
-        targetGroupId = str(m, "group_id", "targetGroupId"),
-        version = lng(m, "version", default = 1L),
-        createdByUid = str(m, "published_by_uid", "createdByUid"),
-        createdAt = ts(m, "published_at", "created_at"),
-        updatedAt = ts(m, "updated_at")
-    )
+    fun toAnnouncement(m: Map<String, Any?>): Announcement {
+        val rawGroupId = str(m, "group_id", "targetGroupId")
+        val rawDisciplineId = str(m, "discipline_id", "disciplineId", "targetDisciplineId")
+        val rawCategoryId = str(m, "category_id", "categoryId", "targetCategoryId")
+        val explicitTargetAudience = str(m, "target_audience", "targetAudience")
+        val rawAudienceRole = str(m, "audience_role")
+        val mappedAudience = when {
+            explicitTargetAudience.isNotBlank() -> when (explicitTargetAudience.uppercase()) {
+                "STUDENT" -> TargetAudience.STUDENTS.name
+                "TEACHER" -> TargetAudience.TEACHERS.name
+                else -> explicitTargetAudience.uppercase()
+            }
+            rawAudienceRole.equals("STUDENT", ignoreCase = true) -> TargetAudience.STUDENTS.name
+            rawAudienceRole.equals("TEACHER", ignoreCase = true) -> TargetAudience.TEACHERS.name
+            rawGroupId.isNotBlank() -> TargetAudience.GROUP.name
+            rawCategoryId.isNotBlank() -> TargetAudience.CATEGORY.name
+            rawDisciplineId.isNotBlank() -> TargetAudience.DISCIPLINE.name
+            else -> rawAudienceRole.ifBlank { TargetAudience.ALL.name }
+        }
+        return Announcement(
+            id = str(m, "id"),
+            title = str(m, "title"),
+            body = str(m, "body"),
+            priority = str(m, "priority", default = AnnouncementPriority.INFO.name),
+            requiresAck = bool(m, "require_acknowledgement", "requiresAck"),
+            targetAudience = mappedAudience,
+            targetGroupId = rawGroupId,
+            targetDisciplineId = rawDisciplineId,
+            targetCategoryId = rawCategoryId,
+            version = lng(m, "version", default = 1L),
+            createdByUid = str(m, "published_by_uid", "createdByUid"),
+            createdAt = ts(m, "published_at", "created_at"),
+            updatedAt = ts(m, "updated_at")
+        )
+    }
 
     fun toNotificationDelivery(m: Map<String, Any?>): NotificationDelivery = NotificationDelivery(
         id = str(m, "id"),
@@ -478,16 +500,24 @@ internal object BackendMappers {
         createdAt = ts(m, "created_at")
     )
 
-    fun toGuardianLink(m: Map<String, Any?>): GuardianLink = GuardianLink(
-        id = str(m, "id"),
-        guardianUid = str(m, "parent_uid", "guardianUid"),
-        studentUid = str(m, "student_uid", "studentUid"),
-        relationship = str(m, "relationship", default = "PADRE_MADRE"),
-        status = str(m, "status", default = GuardianLinkStatus.PENDING_VERIFICATION.name),
-        verifiedByUid = str(m, "approved_by_uid", "verifiedByUid"),
-        createdAt = ts(m, "created_at"),
-        updatedAt = ts(m, "updated_at")
-    )
+    fun toGuardianLink(m: Map<String, Any?>): GuardianLink {
+        val rawStatus = str(m, "status", default = GuardianLinkStatus.PENDING_VERIFICATION.name).trim().uppercase()
+        val mappedStatus = when (rawStatus) {
+            "PENDING" -> GuardianLinkStatus.PENDING_VERIFICATION.name
+            "ACTIVE", "REVOKED", "PENDING_VERIFICATION" -> rawStatus
+            else -> GuardianLinkStatus.PENDING_VERIFICATION.name
+        }
+        return GuardianLink(
+            id = str(m, "id"),
+            guardianUid = str(m, "parent_uid", "guardianUid"),
+            studentUid = str(m, "student_uid", "studentUid"),
+            relationship = str(m, "relationship", default = "PADRE_MADRE"),
+            status = mappedStatus,
+            verifiedByUid = str(m, "approved_by_uid", "verifiedByUid"),
+            createdAt = ts(m, "created_at"),
+            updatedAt = ts(m, "updated_at")
+        )
+    }
 
     fun toGuardianConsent(m: Map<String, Any?>): GuardianConsent = GuardianConsent(
         id = str(m, "id"),
@@ -649,29 +679,89 @@ internal object BackendMappers {
         updatedAt = ts(m, "updated_at")
     )
 
-    fun toPlayerRankingReport(m: Map<String, Any?>): PlayerRankingReport = PlayerRankingReport(
-        id = str(m, "id"),
-        periodKey = str(m, "season", "periodKey"),
-        disciplineId = str(m, "discipline_id", "disciplineId"),
-        overallSummary = "Puntos: ${lng(m, "points")} · Partidos: ${lng(m, "matches_played")}",
-        status = LiveRankingStatus.APPROVED_PUBLISHED.name,
-        publicVisibility = true,
-        updatedAt = ts(m, "updated_at")
-    )
+    @Suppress("UNCHECKED_CAST")
+    fun toPlayerRankingReport(m: Map<String, Any?>): PlayerRankingReport {
+        val studentUid = str(m, "student_uid", "studentUid")
+        val points = lng(m, "points")
+        val matches = lng(m, "matches_played", "matchesPlayed")
+        val goals = lng(m, "goals_or_scores", "goalsOrScores")
+        val assists = lng(m, "assists")
+        val rankPos = lng(m, "rank_position", "rankPosition", default = 1L).coerceAtLeast(1L)
+        val rawEntries = (m["entries"] as? List<*>)?.mapNotNull { entryAny ->
+            val em = entryAny as? Map<String, Any?> ?: return@mapNotNull null
+            PlayerRankingEntry(
+                position = lng(em, "position", default = 1L).coerceAtLeast(1L),
+                studentUid = str(em, "student_uid", "studentUid"),
+                studentId = str(em, "student_id", "studentId", default = str(em, "student_uid", "studentUid")),
+                participantName = str(em, "participant_name", "participantName", "student_name"),
+                jerseyNumber = str(em, "jersey_number", "jerseyNumber"),
+                score = dbl(em, "score"),
+                participationCount = lng(em, "participation_count", "participationCount"),
+                performanceSummary = str(em, "performance_summary", "performanceSummary")
+            )
+        }.orEmpty()
+        val entries = if (rawEntries.isNotEmpty()) {
+            rawEntries
+        } else if (studentUid.isNotBlank() || points != 0L || matches != 0L || goals != 0L || assists != 0L) {
+            listOf(
+                PlayerRankingEntry(
+                    position = rankPos,
+                    studentUid = studentUid,
+                    studentId = studentUid,
+                    participantName = str(m, "student_name", "participantName", default = studentUid.ifBlank { "Deportista" }),
+                    score = points.toDouble(),
+                    indicators = buildMap {
+                        put("points", points)
+                        if (goals != 0L) put("goals_or_scores", goals)
+                        if (assists != 0L) put("assists", assists)
+                    },
+                    participationCount = matches,
+                    performanceSummary = "Puntos: $points · Partidos: $matches"
+                )
+            )
+        } else {
+            emptyList()
+        }
+        val participantUids = strList(m, "participantUids").ifEmpty {
+            listOfNotNull(studentUid.takeIf { it.isNotBlank() })
+        }
+        return PlayerRankingReport(
+            id = str(m, "id"),
+            periodKey = str(m, "season", "periodKey"),
+            disciplineId = str(m, "discipline_id", "disciplineId"),
+            groupId = str(m, "group_id", "groupId"),
+            participantUids = participantUids,
+            overallSummary = str(m, "overallSummary", default = "Puntos: $points · Partidos: $matches"),
+            entries = entries,
+            status = str(m, "status", default = LiveRankingStatus.APPROVED_PUBLISHED.name),
+            publicVisibility = bool(m, "public_visible", "publicVisibility", default = false),
+            updatedAt = ts(m, "updated_at")
+        )
+    }
 
-    fun toTournament(m: Map<String, Any?>): Tournament = Tournament(
-        id = str(m, "id"),
-        name = str(m, "name"),
-        disciplineId = str(m, "discipline_id", "disciplineId"),
-        categoryId = str(m, "category_id", "categoryId"),
-        startDate = str(m, "start_date", "startDate").take(10),
-        endDate = str(m, "end_date", "endDate").take(10),
-        venue = str(m, "location", "venue"),
-        status = str(m, "status", default = TournamentStatus.OPEN.name),
-        publicVisible = bool(m, "public_visible", "publicVisible", default = true),
-        createdByUid = str(m, "created_by_uid"),
-        createdAt = ts(m, "created_at")
-    )
+    fun toTournament(m: Map<String, Any?>): Tournament {
+        val rawStatus = str(m, "status", default = TournamentStatus.OPEN.name).trim().uppercase()
+        val mappedStatus = when (rawStatus) {
+            "UPCOMING" -> TournamentStatus.OPEN.name
+            "ACTIVE" -> TournamentStatus.IN_PROGRESS.name
+            "FINISHED" -> TournamentStatus.COMPLETED.name
+            "CANCELLED" -> TournamentStatus.CANCELLED.name
+            else -> rawStatus
+        }
+        return Tournament(
+            id = str(m, "id"),
+            name = str(m, "name"),
+            disciplineId = str(m, "discipline_id", "disciplineId"),
+            categoryId = str(m, "category_id", "categoryId"),
+            startDate = str(m, "start_date", "startDate").take(10),
+            endDate = str(m, "end_date", "endDate").take(10),
+            venue = str(m, "location", "venue"),
+            status = mappedStatus,
+            publicVisible = bool(m, "public_visible", "publicVisible", default = true),
+            createdByUid = str(m, "created_by_uid"),
+            createdAt = ts(m, "created_at")
+        )
+    }
 
     fun toTournamentTeam(m: Map<String, Any?>): TournamentTeam = TournamentTeam(
         id = str(m, "id"),
@@ -750,17 +840,27 @@ internal object BackendMappers {
         createdAt = ts(m, "created_at")
     )
 
-    fun toComplaint(m: Map<String, Any?>): Complaint = Complaint(
-        id = str(m, "id"),
-        authorUid = str(m, "reporter_uid", "authorUid"),
-        authorName = str(m, "reporter_name", "authorName"),
-        contactMedium = str(m, "reporter_email", "contactMedium"),
-        complaintType = str(m, "category", "complaintType", default = ComplaintType.CLAIM.name),
-        problemDescription = str(m, "detail", "problemDescription"),
-        status = str(m, "status", default = ComplaintStatus.RECEIVED.name),
-        officialResponse = str(m, "resolution_notes", "officialResponse"),
-        createdAt = ts(m, "created_at")
-    )
+    fun toComplaint(m: Map<String, Any?>): Complaint {
+        val rawStatus = str(m, "status", default = ComplaintStatus.RECEIVED.name).trim().uppercase()
+        val mappedStatus = when (rawStatus) {
+            "OPEN" -> ComplaintStatus.RECEIVED.name
+            "IN_PROGRESS" -> ComplaintStatus.UNDER_INVESTIGATION.name
+            "RESOLVED" -> ComplaintStatus.RESOLVED.name
+            "CLOSED" -> ComplaintStatus.CLOSED.name
+            else -> rawStatus
+        }
+        return Complaint(
+            id = str(m, "id"),
+            authorUid = str(m, "reporter_uid", "authorUid"),
+            authorName = str(m, "reporter_name", "authorName"),
+            contactMedium = str(m, "reporter_email", "contactMedium"),
+            complaintType = str(m, "category", "complaintType", default = ComplaintType.CLAIM.name),
+            problemDescription = str(m, "detail", "problemDescription"),
+            status = mappedStatus,
+            officialResponse = str(m, "resolution_notes", "officialResponse"),
+            createdAt = ts(m, "created_at")
+        )
+    }
 
     fun toPrivacyRequest(m: Map<String, Any?>): PrivacyRequest = PrivacyRequest(
         id = str(m, "id"),
@@ -826,6 +926,25 @@ internal object BackendMappers {
 
     @Suppress("UNCHECKED_CAST")
     fun toUserCreationQuota(m: Map<String, Any?>, uid: String): UserCreationQuota {
+        val personalMap = (m["creatorUsage"] as? Map<String, Any?>)
+            ?: m.takeIf { it["currentUsers"] != null }
+        if (personalMap != null) {
+            val used = lng(personalMap, "currentUsers").toInt().coerceAtLeast(0)
+            val max = lng(personalMap, "maximumUsers", default = 3L).toInt()
+            val remaining = if (max < 0) -1 else lng(
+                personalMap,
+                "remainingUsers",
+                default = (max - used).coerceAtLeast(0).toLong()
+            ).toInt().coerceAtLeast(0)
+            return UserCreationQuota(
+                id = str(personalMap, "scope", default = str(m, "scope", default = uid)),
+                creatorUid = uid,
+                maximumUsers = max,
+                currentUsers = used,
+                remainingUsers = remaining,
+                updatedAt = ts(personalMap, "updated_at") ?: ts(m, "updated_at")
+            )
+        }
         val usageMap = (m["usage"] as? Map<String, Any?>) ?: m
         val limitsMap = m["limits"] as? Map<String, Any?>
         val used = (

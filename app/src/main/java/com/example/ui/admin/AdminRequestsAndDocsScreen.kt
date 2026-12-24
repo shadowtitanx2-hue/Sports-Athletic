@@ -120,7 +120,7 @@ private fun AdminUnifiedRequestsTab(vm: AcademySessionViewModel) {
                 val (bg, fg) = when (req.parsedStatus) {
                     StudentRequestStatus.APPROVED -> StatusInProgressBg to StatusInProgressFg
                     StudentRequestStatus.REJECTED -> StatusCancelledBg to StatusCancelledFg
-                    StudentRequestStatus.PENDING -> StatusModifiedBg to StatusModifiedFg
+                    StudentRequestStatus.PENDING, StudentRequestStatus.IN_REVIEW -> StatusModifiedBg to StatusModifiedFg
                 }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -136,7 +136,7 @@ private fun AdminUnifiedRequestsTab(vm: AcademySessionViewModel) {
                         if (req.resolutionNotes.isNotBlank()) {
                             Text("Respuesta: ${req.resolutionNotes}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (req.parsedStatus == StudentRequestStatus.PENDING) {
+                        if (req.parsedStatus == StudentRequestStatus.PENDING || req.parsedStatus == StudentRequestStatus.IN_REVIEW) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = { reviewTarget = req to true },

@@ -77,7 +77,10 @@ jobs:
           echo "google-services.json inyectado correctamente desde secreto."
 
       - name: Build Sports Athletic APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        env:
+          DEBUG_BACKEND_BASE_URL: https://sports-athletic-api.onrender.com/api/v1/
+          BACKEND_API_BASE_URL_RELEASE: https://sports-athletic-api.onrender.com/api/v1/
+        run: ./gradlew :app:assembleDebug -PDEBUG_BACKEND_BASE_URL=https://sports-athletic-api.onrender.com/api/v1/ --no-daemon
 
       - name: Verify APK output
         run: |

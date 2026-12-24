@@ -54,9 +54,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.AcademyChallenge
+import com.example.model.ChallengeParticipation
 import com.example.model.ChallengeScope
 import com.example.model.ChallengeStatus
 import com.example.model.Discipline
+import com.example.model.StudentProfile
 import com.example.model.TrainingGroup
 import com.example.model.UiState
 import com.example.model.UserRole
@@ -84,11 +86,14 @@ fun AcademyChallengeScreen(
     coordinator: EngagementCoordinator,
     groups: List<TrainingGroup>,
     disciplines: List<Discipline>,
+    students: List<StudentProfile> = emptyList(),
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
     val canManage = role.isAdminAccess || role == UserRole.TEACHER
     val state by coordinator.challengesState.collectAsStateWithLifecycle()
+    val participationsState by coordinator.participationsState.collectAsStateWithLifecycle()
+    val participations = (participationsState as? UiState.Success)?.data.orEmpty()
     val busy by coordinator.busy.collectAsStateWithLifecycle()
 
     var statusFilter by remember { mutableStateOf<ChallengeStatus?>(null) }
@@ -274,12 +279,20 @@ fun AcademyChallengeScreen(
     }
 
     editingProgress?.let { target ->
+        val challengeParticipations = participations.filter { it.challengeId == target.id }
+        val groupStudents = if (target.groupId.isNotBlank()) {
+            students.filter { it.groupId == target.groupId }
+        } else {
+            students
+        }
         UpdateChallengeProgressDialog(
             challenge = target,
+            participations = challengeParticipations,
+            students = groupStudents,
             busy = busy,
             onDismiss = { editingProgress = null },
-            onSave = { newVal, newStatus ->
-                coordinator.updateChallengeProgress(target.id, newVal, newStatus)
+            onSave = { studentUid, newVal, newStatus ->
+                coordinator.updateChallengeProgress(target.id, studentUid, newVal, newStatus)
                 editingProgress = null
             }
         )
@@ -474,10 +487,25 @@ private fun CreateChallengeDialog(
 @Composable
 private fun UpdateChallengeProgressDialog(
     challenge: AcademyChallenge,
+    participations: List<ChallengeParticipation>,
+    students: List<StudentProfile>,
     busy: Boolean,
     onDismiss: () -> Unit,
-    onSave: (Double, ChallengeStatus) -> Unit
+    onSave: (studentUid: String, newVal: Double, status: ChallengeStatus) -> Unit
 ) {
+    val studentNameByUid = remember(students) {
+        students.associate { it.userId to it.fullName.ifBlank { it.userId } }
+    }
+    val participantOptions = remember(participations, studentNameByUid) {
+        participations.distinctBy { it.studentUid }.map { part ->
+            val label = studentNameByUid[part.studentUid].orEmpty().ifBlank { part.studentUid }
+            val stateLabel = if (part.completed) "Verificado" else "${part.progressValue.toInt()}%"
+            part.studentUid to "$label ($stateLabel)"
+        }
+    }
+    var selectedStudentUid by remember(challenge.id, participantOptions) {
+        mutableStateOf(participantOptions.firstOrNull()?.first.orEmpty())
+    }
     var valueText by remember { mutableStateOf(challenge.currentValue.toInt().toString()) }
     var status by remember { mutableStateOf(challenge.parsedStatus) }
 
@@ -486,8 +514,36 @@ private fun UpdateChallengeProgressDialog(
         containerColor = WelcomeSurfaceDark,
         title = { Text("Actualizar avance", color = WelcomeTextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(challenge.title, color = WelcomeTextSecondary, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = "Alumno participante a revisar *",
+                    color = WelcomeTextSecondary,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                if (participantOptions.isEmpty()) {
+                    Text(
+                        text = "Ningún alumno ha registrado participación en este reto todavía.",
+                        color = SportRed,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag("challenge_no_participants_notice")
+                    )
+                } else {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        participantOptions.forEach { (uidOpt, label) ->
+                            FilterChip(
+                                selected = selectedStudentUid == uidOpt,
+                                onClick = { selectedStudentUid = uidOpt },
+                                label = { Text(label) },
+                                colors = salDarkChipColors(),
+                                modifier = Modifier.testTag("challenge_participant_$uidOpt")
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = valueText,
                     onValueChange = { valueText = it },
@@ -511,13 +567,13 @@ private fun UpdateChallengeProgressDialog(
         },
         confirmButton = {
             Button(
-                enabled = !busy,
+                enabled = !busy && selectedStudentUid.isNotBlank(),
                 onClick = {
                     val v = valueText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: challenge.currentValue
                     val autoStatus = if (status == ChallengeStatus.ACTIVE && v >= challenge.targetValue) {
                         ChallengeStatus.COMPLETED
                     } else status
-                    onSave(v, autoStatus)
+                    onSave(selectedStudentUid, v, autoStatus)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = WelcomeElectricViolet),
                 modifier = Modifier.testTag("challenge_progress_save")

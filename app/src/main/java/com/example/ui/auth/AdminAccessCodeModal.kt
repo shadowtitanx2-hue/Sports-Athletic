@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,7 +68,7 @@ fun AdminAccessCodeVerificationModal(
 ) {
     com.example.security.SecureWindowEffect(enabled = true)
     var code by remember(challenge.codeId, challenge.isSuperAdminRecovery) { mutableStateOf("") }
-    var codeVisible by remember { mutableStateOf(false) }
+    var codeVisible by remember(challenge.codeId, challenge.isSuperAdminRecovery) { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = {},
@@ -98,7 +99,8 @@ fun AdminAccessCodeVerificationModal(
                                     "Código de Acceso Administrativo"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.testTag("admin_challenge_title")
                             )
                         }
                         Text(
@@ -157,7 +159,7 @@ fun AdminAccessCodeVerificationModal(
                     Surface(
                         color = StatusCancelledBg,
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("admin_challenge_error_banner")
                     ) {
                         Text(
                             text = challenge.errorMessage,
@@ -175,6 +177,14 @@ fun AdminAccessCodeVerificationModal(
                     colors = ButtonDefaults.buttonColors(containerColor = NavyPrimary, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_challenge_submit_button")
                 ) {
+                    if (challenge.isVerifying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
                     Text(
                         text = when {
                             challenge.isVerifying -> "Verificando..."

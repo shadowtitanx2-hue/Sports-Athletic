@@ -101,7 +101,12 @@ sealed interface AdminAccessCodeVerifyResult {
 }
 
 sealed interface SuperAdminRecoveryVerifyResult {
-    data class Verified(val challengeId: String, val uid: String, val email: String) : SuperAdminRecoveryVerifyResult
+    data class Verified(
+        val challengeId: String,
+        val uid: String,
+        val email: String,
+        val role: String = UserRole.SUPER_ADMIN.name
+    ) : SuperAdminRecoveryVerifyResult
     data class Denied(val errorCode: String, val message: String) : SuperAdminRecoveryVerifyResult
     data object NetworkError : SuperAdminRecoveryVerifyResult
     data object UnknownError : SuperAdminRecoveryVerifyResult
@@ -145,12 +150,26 @@ class AuthProfileRepository(
     suspend fun ensureAuthenticatedProfile(
         firebaseUser: FirebaseUser,
         enteredAccessCode: String? = null
+    ): Result<UserAccount> = ensureAuthenticatedProfileForVerifiedSession(
+        uid = firebaseUser.uid,
+        email = firebaseUser.email?.trim()?.lowercase().orEmpty(),
+        emailVerified = firebaseUser.isEmailVerified,
+        displayName = firebaseUser.displayName.orEmpty(),
+        enteredAccessCode = enteredAccessCode
+    )
+
+    internal suspend fun ensureAuthenticatedProfileForVerifiedSession(
+        uid: String,
+        email: String,
+        emailVerified: Boolean,
+        displayName: String = "",
+        enteredAccessCode: String? = null
     ): Result<UserAccount> {
-        if (!firebaseUser.isEmailVerified) {
+        if (!emailVerified) {
             return Result.failure(IllegalStateException("Debes verificar tu correo electrónico antes de continuar."))
         }
-        val uid = firebaseUser.uid
-        val email = firebaseUser.email?.trim()?.lowercase().orEmpty()
+        val cleanUid = uid.trim()
+        val normalizedEmail = email.trim().lowercase()
         val cleanCode = enteredAccessCode?.trim().orEmpty()
 
         return try {
@@ -162,7 +181,7 @@ class AuthProfileRepository(
                 val claimResp = apiProvider().claimInvite(
                     mapOf(
                         "code" to cleanCode,
-                        "displayName" to firebaseUser.displayName.orEmpty()
+                        "displayName" to displayName
                     )
                 )
                 if (claimResp.isSuccessful) {
@@ -175,7 +194,7 @@ class AuthProfileRepository(
                         apiProvider().activateWithAccessCode(
                             mapOf(
                                 "code" to cleanCode,
-                                "displayName" to firebaseUser.displayName.orEmpty()
+                                "displayName" to displayName
                             )
                         )
                     }
@@ -194,13 +213,13 @@ class AuthProfileRepository(
             }
 
             val (nom, ape) = BackendMappers.splitFullName(
-                session.displayName.ifBlank { firebaseUser.displayName.orEmpty().ifBlank { email.substringBefore("@") } }
+                session.displayName.ifBlank { displayName.ifBlank { normalizedEmail.substringBefore("@") } }
             )
             Result.success(
                 UserAccount(
-                    id = session.uid.ifBlank { uid },
-                    userId = session.uid.ifBlank { uid },
-                    email = session.email.ifBlank { email },
+                    id = session.uid.ifBlank { cleanUid },
+                    userId = session.uid.ifBlank { cleanUid },
+                    email = session.email.ifBlank { normalizedEmail },
                     nombres = nom.ifBlank { "Usuario" },
                     apellidos = ape,
                     phone = session.phone,
@@ -255,7 +274,7 @@ class AuthProfileRepository(
         if (currentUid != creatorUid) throw IllegalStateException("Sesión no coincide.")
         return FirestoreRepoHelpers.observeRest("invites", "users") {
             val resp = apiProvider().getQuotas()
-            if (resp.code() == 403 || resp.code() == 404) null
+            if (resp.code() == 404) null
             else {
                 val map = FirestoreRepoHelpers.callApi { resp }
                 BackendMappers.toUserCreationQuota(map, creatorUid)
@@ -362,12 +381,16 @@ class AuthProfileRepository(
                 apiProvider().verifySuperAdminRecoveryCode(mapOf("code" to cleanCode))
             }
             val verified = body["verified"] as? Boolean ?: false
-            val role = BackendMappers.str(body, "role")
-            if (verified && role == UserRole.SUPER_ADMIN.name) {
+            val role = BackendMappers.str(body, "role").trim().uppercase()
+            val uid = BackendMappers.str(body, "uid").trim()
+            val email = BackendMappers.str(body, "email").trim()
+            val challengeId = BackendMappers.str(body, "challengeId").trim()
+            if (verified && role == UserRole.SUPER_ADMIN.name && uid.isNotBlank() && email.isNotBlank()) {
                 SuperAdminRecoveryVerifyResult.Verified(
-                    challengeId = BackendMappers.str(body, "challengeId"),
-                    uid = BackendMappers.str(body, "uid"),
-                    email = BackendMappers.str(body, "email")
+                    challengeId = challengeId,
+                    uid = uid,
+                    email = email,
+                    role = role
                 )
             } else {
                 SuperAdminRecoveryVerifyResult.Denied(
@@ -526,9 +549,9 @@ class AuthProfileRepository(
             return Result.failure(IllegalArgumentException("La contraseña debe tener al menos 6 caracteres."))
         }
         if (!CloudFunctionsConfig.ENABLE_BACKEND_CALLABLES) {
-            return Result.failure(UnsupportedOperationException(INVITE_SIGNUP_BACKEND_DISABLED_MESSAGE))
+            return Result.failure(InviteSelfRegistrationDisabledException(INVITE_SIGNUP_BACKEND_DISABLED_MESSAGE))
         }
-        return Result.failure(UnsupportedOperationException(INVITE_SIGNUP_ENDPOINT_MISSING_MESSAGE))
+        return Result.failure(InviteSelfRegistrationDisabledException(INVITE_SIGNUP_ENDPOINT_MISSING_MESSAGE))
     }
 
     suspend fun claimInviteWithCode(rawCode: String): Result<UserAccount> {
@@ -812,3 +835,5 @@ class AuthProfileRepository(
             "El registro directo con código de invitación requiere una función de servidor dedicada para validar invitaciones sin sesión activa. Verifica tu cuenta primero y canjea tu código al iniciar sesión."
     }
 }
+
+class InviteSelfRegistrationDisabledException(message: String) : IllegalStateException(message)

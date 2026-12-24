@@ -281,12 +281,20 @@ class AcademySessionViewModel(
         val remoteParentEnabled = (settingsUi as? UiState.Success)?.data?.parentPortalEnabled == true
         val effectiveParentEnabled = FeatureFlags.isParentPortalEffectivelyEnabled(remoteParentEnabled)
         val currentUsers = (quotaUi as? UiState.Success)?.data?.currentUsers ?: 0
-        UserCreationQuotaPolicy.buildSummary(
+        val base = UserCreationQuotaPolicy.buildSummary(
             creatorUid = uid,
             creatorRole = effectiveRole,
             currentUsers = currentUsers,
             parentPortalEnabled = effectiveParentEnabled
         )
+        if (quotaUi is UiState.Error && UserCreationQuotaPolicy.isLimitedCreator(effectiveRole)) {
+            base.copy(
+                canCreateMore = false,
+                limitReason = quotaUi.message.ifBlank { "No se pudo verificar tu cuota de creación. Intenta recargar." }
+            )
+        } else {
+            base
+        }
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
@@ -359,7 +367,10 @@ class AcademySessionViewModel(
             TargetAudience.ALL -> true
             TargetAudience.STUDENTS -> user.parsedRole == UserRole.STUDENT
             TargetAudience.TEACHERS -> user.parsedRole == UserRole.TEACHER
-            TargetAudience.GROUP -> ann.targetGroupId.isNotBlank() && ann.targetGroupId == effectiveGroupId
+            TargetAudience.GROUP -> ann.targetGroupId.isNotBlank() && (
+                ann.targetGroupId == effectiveGroupId ||
+                    (user.parsedRole == UserRole.TEACHER && groups.any { it.id == ann.targetGroupId && it.coachUid == user.userId })
+                )
             TargetAudience.CATEGORY -> ann.targetCategoryId.isNotBlank() && ann.targetCategoryId == user.categoryId
             TargetAudience.DISCIPLINE -> ann.targetDisciplineId.isNotBlank() && ann.targetDisciplineId == user.disciplineId
         }
@@ -1329,7 +1340,8 @@ class AcademySessionViewModel(
                 sendPushNotification = sendPushNotification,
                 publishStatus = publishStatus,
                 scheduledAtIso = scheduledAtIso,
-                expiresAtIso = expiresAtIso
+                expiresAtIso = expiresAtIso,
+                actorRole = currentUser.parsedRole
             ).fold(
                 onSuccess = {
                     _feedbackBanner.value = if (publishStatus == "SCHEDULED") {
