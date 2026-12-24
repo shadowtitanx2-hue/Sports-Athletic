@@ -5,6 +5,9 @@ import {
   FirebaseAdminAppCheckVerifier,
   FirebaseAdminPushDispatcher,
   FirebaseAdminTokenVerifier,
+  getOrInitFirebaseApp,
+  isFirebaseAdminConfigError,
+  resolveFirebaseAdminConfig,
 } from './auth/firebaseAdmin.js';
 import { InMemoryRateLimitStore, type RateLimitStore } from './middleware/authMiddleware.js';
 import { RedisRateLimitStore } from './middleware/redisRateLimitStore.js';
@@ -15,6 +18,25 @@ async function main() {
   if (config.nodeEnv === 'production' && !config.databaseUrl) {
     throw new Error('DATABASE_URL is mandatory in production');
   }
+
+  let firebaseConfig;
+  let firebaseApp;
+  try {
+    firebaseConfig = resolveFirebaseAdminConfig(process.env, {
+      expectedProjectId: config.firebaseProjectId,
+    });
+    firebaseApp = getOrInitFirebaseApp(process.env, {
+      expectedProjectId: config.firebaseProjectId,
+    });
+  } catch (err) {
+    if (isFirebaseAdminConfigError(err)) {
+      console.error(`[sports-athletic-api] [FIREBASE_ADMIN_CONFIG_ERROR] code=${err.code} ${err.message}`);
+    }
+    throw err;
+  }
+  console.log(
+    `[sports-athletic-api] firebase admin ready project=${firebaseConfig.projectId} source=${firebaseConfig.source}`
+  );
 
   const db = createDbClient({
     databaseUrl: config.databaseUrl,
@@ -42,9 +64,9 @@ async function main() {
         })
       : new InMemoryRateLimitStore();
 
-  const tokenVerifier = new FirebaseAdminTokenVerifier();
+  const tokenVerifier = new FirebaseAdminTokenVerifier(firebaseApp);
   const appCheckVerifier =
-    config.appCheckMode !== 'off' ? new FirebaseAdminAppCheckVerifier() : undefined;
+    config.appCheckMode !== 'off' ? new FirebaseAdminAppCheckVerifier(firebaseApp) : undefined;
 
   const app = createApp({
     db,
@@ -52,7 +74,7 @@ async function main() {
     tokenVerifier,
     userLookup: tokenVerifier,
     appCheckVerifier,
-    pushDispatcher: new FirebaseAdminPushDispatcher(),
+    pushDispatcher: new FirebaseAdminPushDispatcher(firebaseApp),
     rateLimitStore,
   });
 

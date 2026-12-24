@@ -102,6 +102,29 @@ function parseBindHost(raw: string | undefined): string {
   return host;
 }
 
+export const EXPECTED_FIREBASE_PROJECT_ID = 'gen-lang-client-0793346512';
+
+const FIREBASE_PROJECT_ID_REGEX = /^[a-z][a-z0-9-]{4,62}[a-z0-9]$/;
+
+export function parseFirebaseProjectId(
+  raw: string | undefined,
+  nodeEnv: string,
+  expectedProjectId: string = EXPECTED_FIREBASE_PROJECT_ID
+): string {
+  const projectId = (raw || '').trim() || expectedProjectId;
+  if (!FIREBASE_PROJECT_ID_REGEX.test(projectId)) {
+    throw new Error(
+      `FIREBASE_PROJECT_ID_INVALID: El valor de FIREBASE_PROJECT_ID ("${projectId}") no tiene un formato válido de proyecto Firebase.`
+    );
+  }
+  if (nodeEnv === 'production' && projectId !== expectedProjectId) {
+    throw new Error(
+      `FIREBASE_PROJECT_ID_MISMATCH: FIREBASE_PROJECT_ID ("${projectId}") no coincide con el proyecto Firebase esperado ("${expectedProjectId}").`
+    );
+  }
+  return projectId;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
   const nodeEnv = env.NODE_ENV?.trim() || 'development';
   const host = parseBindHost(env.HOST);
@@ -115,7 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
   }
   const pgSslCa = env.PG_SSL_CA ? env.PG_SSL_CA.replace(/\\n/g, '\n').trim() : '';
   const pgTestDriver = env.PG_TEST_DRIVER === 'pglite' || !databaseUrl ? 'pglite' : 'pg';
-  const firebaseProjectId = env.FIREBASE_PROJECT_ID?.trim() || 'gen-lang-client-0793346512';
+  const firebaseProjectId = parseFirebaseProjectId(env.FIREBASE_PROJECT_ID, nodeEnv);
   const appCheckMode = parseAppCheckMode(env.APP_CHECK_MODE);
   const rawOrigins = env.ALLOWED_ORIGINS?.trim() || 'http://localhost:3000';
   const allowedOrigins = rawOrigins

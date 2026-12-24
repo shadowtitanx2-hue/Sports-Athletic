@@ -3,7 +3,12 @@ import crypto from 'node:crypto';
 import { ZodError } from 'zod';
 import type { DbClient } from '../db/pool.js';
 import type { AppCheckMode } from '../config.js';
-import type { AppCheckVerifier, TokenVerifier, VerifiedIdentity } from '../auth/firebaseAdmin.js';
+import {
+  isFirebaseAdminConfigError,
+  type AppCheckVerifier,
+  type TokenVerifier,
+  type VerifiedIdentity,
+} from '../auth/firebaseAdmin.js';
 import type { UserRole, UserStatus } from '../config.js';
 import { ApiError, Errors } from '../errors.js';
 import { recordAuditLog } from '../audit/auditService.js';
@@ -47,6 +52,70 @@ export function extractBearerToken(req: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
+export interface AuthBackendUnavailableDiagnostic {
+  category: 'config' | 'credential' | 'network';
+  code: string;
+  hint: string;
+}
+
+export function classifyAuthBackendUnavailable(err: unknown): AuthBackendUnavailableDiagnostic | null {
+  if (isFirebaseAdminConfigError(err)) {
+    return {
+      category: 'config',
+      code: err.code,
+      hint: 'verify_firebase_admin_env_vars',
+    };
+  }
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code: unknown }).code).toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : '').toLowerCase();
+
+  if (
+    msg.includes('firebase_service_account_') ||
+    msg.includes('firebase_project_id_mismatch') ||
+    msg.includes('firebase_credentials_')
+  ) {
+    return {
+      category: 'config',
+      code: code || 'firebase_config_error',
+      hint: 'verify_firebase_admin_env_vars',
+    };
+  }
+
+  if (
+    code === 'app/invalid-credential' ||
+    code === 'app/no-app' ||
+    code === 'auth/insufficient-permission' ||
+    code === 'auth/invalid-credential' ||
+    msg.includes('could not load the default credentials')
+  ) {
+    return {
+      category: 'credential',
+      code: code || 'missing_default_credentials',
+      hint: 'missing_or_invalid_firebase_service_account_credentials',
+    };
+  }
+
+  if (
+    code === 'auth/internal-error' ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout') ||
+    msg.includes('enotfound') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network outage')
+  ) {
+    return {
+      category: 'network',
+      code: code || 'network_unavailable',
+      hint: 'check_outbound_connectivity_to_google_apis',
+    };
+  }
+
+  return null;
+}
+
 export function createAuthenticateTokenOnly(
   verifier: TokenVerifier,
   afterVerifiedHandlers: Array<(req: Request, res: Response, next: NextFunction) => void | Promise<void>> = []
@@ -72,23 +141,11 @@ export function createAuthenticateTokenOnly(
         if (code.includes('revoked') || msg.includes('revoked')) {
           throw Errors.unauthorized('TOKEN_REVOKED', 'La sesión fue revocada.');
         }
-        if (
-          code === 'app/invalid-credential' ||
-          code === 'app/no-app' ||
-          code === 'auth/internal-error' ||
-          code === 'auth/insufficient-permission' ||
-          code === 'auth/invalid-credential' ||
-          msg.includes('could not load the default credentials') ||
-          msg.includes('firebase_service_account_') ||
-          msg.includes('econnrefused') ||
-          msg.includes('etimedout') ||
-          msg.includes('enotfound') ||
-          msg.includes('fetch failed') ||
-          msg.includes('network outage')
-        ) {
+        const unavailableDiag = classifyAuthBackendUnavailable(err);
+        if (unavailableDiag) {
           if (process.env.NODE_ENV !== 'test') {
             console.error(
-              `[AUTH_BACKEND_UNAVAILABLE] corr=${req.correlationId || ''} code=${code || 'CONFIG_OR_NETWORK'}`
+              `[AUTH_BACKEND_UNAVAILABLE] corr=${req.correlationId || ''} category=${unavailableDiag.category} code=${unavailableDiag.code} hint=${unavailableDiag.hint}`
             );
           }
           throw new ApiError(
