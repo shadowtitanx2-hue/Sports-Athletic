@@ -17,17 +17,23 @@ plugins {
 
 abstract class GenerateDebugNetworkSecurityConfigTask : DefaultTask() {
   @get:Input
-  abstract val debugBackendHost: Property<String>
+  abstract val cleartextHosts: org.gradle.api.provider.ListProperty<String>
 
   @get:OutputDirectory
   abstract val outputDir: DirectoryProperty
 
   @TaskAction
   fun generate() {
-    val host = debugBackendHost.get()
+    val hosts = cleartextHosts.get()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+      .distinct()
     val xmlDir = outputDir.get().asFile.resolve("xml")
     xmlDir.mkdirs()
     val xmlFile = xmlDir.resolve("network_security_config.xml")
+    val domainEntries = hosts.joinToString("\n        ") { host ->
+      """<domain includeSubdomains="false">$host</domain>"""
+    }
     xmlFile.writeText(
       """
       <?xml version="1.0" encoding="utf-8"?>
@@ -37,11 +43,9 @@ abstract class GenerateDebugNetworkSecurityConfigTask : DefaultTask() {
                   <certificates src="system" />
               </trust-anchors>
           </base-config>
-          <!-- Debug-only exception generated from DEBUG_BACKEND_HOST plus local loopback. -->
+          <!-- Debug-only exception generated from DEBUG_BACKEND_HOST / DEBUG_BACKEND_BASE_URL plus loopback/emulator host. -->
           <domain-config cleartextTrafficPermitted="true">
-              <domain includeSubdomains="false">$host</domain>
-              <domain includeSubdomains="false">127.0.0.1</domain>
-              <domain includeSubdomains="false">localhost</domain>
+              $domainEntries
           </domain-config>
       </network-security-config>
       """.trimIndent() + "\n"
@@ -77,11 +81,30 @@ val debugBackendBaseUrl: String = (
       require(overrideUrl.startsWith("https://") || overrideUrl.startsWith("http://")) {
         "DEBUG_BACKEND_BASE_URL inválido: '$overrideUrl'. Debe iniciar con https:// o http://."
       }
-      if (overrideUrl.endsWith("/")) overrideUrl else "$overrideUrl/"
+      val normalized = if (overrideUrl.endsWith("/")) overrideUrl else "$overrideUrl/"
+      val parsedHost = URI(normalized).host?.trim().orEmpty()
+      require(parsedHost.isNotEmpty()) {
+        "DEBUG_BACKEND_BASE_URL no contiene un host válido: '$normalized'"
+      }
+      normalized
     } else {
       "http://$debugBackendHost:$debugBackendPort/api/v1/"
     }
   }
+
+val debugCleartextHosts: List<String> = linkedSetOf<String>().apply {
+  add(debugBackendHost)
+  val overrideHttpHost = runCatching {
+    val parsed = URI(debugBackendBaseUrl)
+    if (parsed.scheme.equals("http", ignoreCase = true)) parsed.host?.trim() else null
+  }.getOrNull()
+  if (!overrideHttpHost.isNullOrBlank()) {
+    add(overrideHttpHost)
+  }
+  add("10.0.2.2")
+  add("127.0.0.1")
+  add("localhost")
+}.toList()
 
 val releaseBackendBaseUrl: String = (
   (project.findProperty("BACKEND_API_BASE_URL_RELEASE") as String?)
@@ -181,10 +204,10 @@ android {
 val generateDebugNetSecTask = tasks.register<GenerateDebugNetworkSecurityConfigTask>(
   "generateDebugNetworkSecurityConfig"
 ) {
-  debugBackendHost.set(project.provider { debugBackendHostValue() })
+  cleartextHosts.set(project.provider { debugCleartextHostsValue() })
 }
 
-fun debugBackendHostValue(): String = debugBackendHost
+fun debugCleartextHostsValue(): List<String> = debugCleartextHosts
 
 androidComponents {
   onVariants(selector().withBuildType("debug")) { variant ->

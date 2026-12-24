@@ -61,6 +61,16 @@ async function main() {
       `[sports-athletic-api] listening on http://${config.host}:${config.port} env=${config.nodeEnv} db=${db.driverName} rl=${config.rateLimitStore} appCheck=${config.appCheckMode} izipayLive=${config.izipayLiveEnabled}`
     );
   });
+  // Render / reverse-proxy recommendation: avoid premature 502 resets from Node's 5s default keepAliveTimeout
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(
+      `[sports-athletic-api] listen error host=${config.host} port=${config.port} code=${err.code || 'UNKNOWN'}:`,
+      err.message
+    );
+    process.exit(1);
+  });
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {

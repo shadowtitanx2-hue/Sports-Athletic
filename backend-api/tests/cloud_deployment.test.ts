@@ -269,3 +269,84 @@ test('runMigrationCli verifyOnly does not execute migrations or create tables wh
     await db.close();
   }
 });
+
+test('connectivity flow: root /health, /api/v1/health, and /api/v1/auth/profile respond on bound interface while closed port triggers ECONNREFUSED', async () => {
+  const db = createDbClient({ driver: 'pglite' });
+  await runMigrations(db);
+  await db.query(
+    `INSERT INTO users (uid, email, display_name, role, status, email_verified)
+     VALUES ('uid_conn_1', 'atleta@example.com', 'Atleta Test', 'STUDENT', 'ACTIVE', TRUE)`
+  );
+
+  const verifier: TokenVerifier = {
+    async verifyIdToken() {
+      return {
+        uid: 'uid_conn_1',
+        email: 'atleta@example.com',
+        displayName: 'Atleta Test',
+        emailVerified: true,
+        roleClaim: 'STUDENT',
+      };
+    },
+  };
+
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    HOST: '127.0.0.1',
+    ALLOWED_ORIGINS: 'https://allowed.example.invalid',
+    QR_SIGNING_SECRET: 'test-qr-secret-key-at-least-32-chars-long',
+    APP_CHECK_MODE: 'off',
+  });
+  const app = createApp({ db, config, tokenVerifier: verifier });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, config.host, resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const rootHealth = await fetch(`${baseUrl}/health`, {
+      headers: { Connection: 'close' },
+    });
+    assert.equal(rootHealth.status, 200);
+    assert.equal(((await rootHealth.json()) as { status?: string }).status, 'ok');
+
+    const v1Health = await fetch(`${baseUrl}/api/v1/health`, {
+      headers: { Connection: 'close' },
+    });
+    assert.equal(v1Health.status, 200);
+    assert.equal(((await v1Health.json()) as { apiVersion?: string }).apiVersion, 'v1');
+
+    const profileRes = await fetch(`${baseUrl}/api/v1/auth/profile`, {
+      headers: {
+        Authorization: 'Bearer valid-debug-token',
+        Connection: 'close',
+      },
+    });
+    assert.equal(profileRes.status, 200);
+    const profileBody = (await profileRes.json()) as { user?: { uid?: string; role?: string } };
+    assert.equal(profileBody.user?.uid, 'uid_conn_1');
+    assert.equal(profileBody.user?.role, 'STUDENT');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  // After server stops, attempting to reach that closed host:port must reject with ECONNREFUSED
+  await assert.rejects(
+    () => fetch(`${baseUrl}/api/v1/auth/profile`),
+    (err: unknown) => {
+      const e = err as {
+        code?: string;
+        cause?: { code?: string; errors?: Array<{ code?: string }> };
+      };
+      return (
+        e?.code === 'ECONNREFUSED' ||
+        e?.cause?.code === 'ECONNREFUSED' ||
+        Boolean(e?.cause?.errors?.some((inner) => inner.code === 'ECONNREFUSED'))
+      );
+    }
+  );
+});

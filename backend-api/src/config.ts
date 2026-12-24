@@ -159,7 +159,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
   return {
     nodeEnv,
     host,
-    port: Number.isFinite(port) && port > 0 ? port : 8080,
+    port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 8080,
     databaseUrl,
     pgSsl,
     pgSslRejectUnauthorized,

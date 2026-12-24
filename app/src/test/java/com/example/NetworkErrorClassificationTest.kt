@@ -94,5 +94,58 @@ class NetworkErrorClassificationTest {
         assertTrue(authUnavailable.title.contains("503"))
         assertTrue(authUnavailable.actionHint.contains("credenciales", ignoreCase = true))
         assertTrue(authUnavailable.canRetry)
+
+        // OkHttp connect timeout also includes "failed to connect ... after 30000ms" and must classify as timeout
+        val connectTimeout = SalErrorClassifier.classify(
+            SocketTimeoutException("failed to connect to /192.168.1.3 (port 8080) from /192.168.1.2 (port 51234) after 30000ms"),
+            subject = "tu perfil institucional"
+        )
+        assertEquals(SalErrorKind.SLOW_CONNECTION, connectTimeout.kind)
+        assertTrue(connectTimeout.title.contains("tardando", ignoreCase = true))
+
+        // DNS distinction
+        assertTrue(dns.title.contains("DNS", ignoreCase = true))
+
+        // Remote / non-LAN ECONNREFUSED
+        val remoteRefused = SalErrorClassifier.classify(
+            ConnectException("Failed to connect to api.sportsathleticlambayeque.pe/216.24.57.18:443"),
+            subject = "tu perfil institucional"
+        )
+        assertEquals(SalErrorKind.OFFLINE, remoteRefused.kind)
+        assertTrue(remoteRefused.actionHint.contains("nube", ignoreCase = true))
+
+        // Unreachable route
+        val unreachable = SalErrorClassifier.classify(
+            java.net.NoRouteToHostException("No route to host"),
+            subject = "tu perfil institucional"
+        )
+        assertEquals(SalErrorKind.OFFLINE, unreachable.kind)
+        assertTrue(unreachable.title.contains("inalcanzable", ignoreCase = true))
+
+        // Double-classification (toFriendlyMessage -> UI SalErrorClassifier.classify(rawMessage)) must preserve metadata
+        val friendly503 = SalErrorClassifier.toFriendlyMessage(
+            throwable = BackendApiException(503, "SERVICE_UNAVAILABLE", ""),
+            subject = "tu perfil institucional"
+        )
+        val reclassified503 = SalErrorClassifier.classify(rawMessage = friendly503, subject = "tu perfil institucional")
+        assertTrue(reclassified503.title.contains("503"))
+        assertTrue(reclassified503.canRetry)
+
+        val friendlyRefused = SalErrorClassifier.toFriendlyMessage(
+            throwable = ConnectException("Failed to connect to /192.168.1.3:8080"),
+            subject = "tu perfil institucional"
+        )
+        val reclassifiedRefused = SalErrorClassifier.classify(rawMessage = friendlyRefused, subject = "tu perfil institucional")
+        assertEquals(SalErrorKind.OFFLINE, reclassifiedRefused.kind)
+        assertEquals("Conexión rechazada por el servidor", reclassifiedRefused.title)
+        assertTrue(reclassifiedRefused.actionHint.contains("firewall", ignoreCase = true))
+
+        val friendlyTls = SalErrorClassifier.toFriendlyMessage(
+            throwable = SSLException("Trust anchor for certification path not found"),
+            subject = "tu perfil institucional"
+        )
+        val reclassifiedTls = SalErrorClassifier.classify(rawMessage = friendlyTls, subject = "tu perfil institucional")
+        assertEquals("Conexión bloqueada por seguridad de red", reclassifiedTls.title)
+        assertFalse(reclassifiedTls.canRetry)
     }
 }

@@ -174,6 +174,15 @@ export function createApp(deps: AppDependencies): Express {
   v1.use(createCommunicationInventoryLegalRoutes(deps.db, requireActiveUser, deps.pushDispatcher));
   v1.use(createExtendedRoutes(deps.db, verifyTokenOnly, requireActiveUser));
 
+  app.get('/health', async (_req, res, next) => {
+    try {
+      await deps.db.query('SELECT 1 AS ok');
+      res.json({ status: 'ok', database: deps.db.driverName, apiVersion: 'v1' });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.use('/api/v1', v1);
 
   app.use((_req, _res, next) => {

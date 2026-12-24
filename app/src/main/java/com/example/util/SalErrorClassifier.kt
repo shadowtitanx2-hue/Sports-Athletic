@@ -150,30 +150,138 @@ object SalErrorClassifier {
         subject: String = "la información",
         appCheckState: String = ""
     ): FriendlyErrorInfo {
-        val normalized = rawMessage.orEmpty().trim().lowercase(Locale.ROOT)
+        val trimmedRaw = rawMessage.orEmpty().trim()
+        val normalized = trimmedRaw.lowercase(Locale.ROOT)
         val safeSubject = subject.trim().ifEmpty { "la información" }
 
-        if (matchesAny(
-                normalized,
-                "connection refused",
-                "econnrefused",
-                "failed to connect",
-                "connectexception"
+        // Preserve already-classified HTTP/5xx/network summaries if re-classified in UI cards.
+        Regex("""servidor temporalmente no disponible \(http (\d{3})\)""")
+            .find(normalized)?.let { match ->
+                val code = match.groupValues[1]
+                val body = trimmedRaw.substringAfter(":", "").trim()
+                val isAuthSvc = body.contains("verificación de sesión", ignoreCase = true)
+                return FriendlyErrorInfo(
+                    kind = SalErrorKind.GENERIC,
+                    title = "Servidor temporalmente no disponible (HTTP $code)",
+                    message = body.ifBlank {
+                        "El servidor puede estar iniciándose tras un periodo de inactividad o temporalmente no disponible al consultar $safeSubject."
+                    },
+                    actionHint = if (isAuthSvc) {
+                        "Espera unos segundos y reintenta. Si persiste, revisa la configuración de credenciales del servidor."
+                    } else {
+                        "Espera entre 30 y 60 segundos mientras el servidor despierta e intenta nuevamente."
+                    },
+                    canRetry = true
+                )
+            }
+
+        Regex("""error del servidor \(http (\d{3})\)""")
+            .find(normalized)?.let { match ->
+                val code = match.groupValues[1]
+                val body = trimmedRaw.substringAfter(":", "").trim()
+                return FriendlyErrorInfo(
+                    kind = SalErrorKind.GENERIC,
+                    title = "Error del servidor (HTTP $code)",
+                    message = body.ifBlank { "El backend respondió con un error interno al consultar $safeSubject." },
+                    actionHint = "Revisa los registros del servidor o intenta nuevamente en unos segundos.",
+                    canRetry = true
+                )
+            }
+
+        Regex("""límite temporal alcanzado \(http (\d{3})\)""")
+            .find(normalized)?.let { match ->
+                val code = match.groupValues[1]
+                val body = trimmedRaw.substringAfter(":", "").trim()
+                return FriendlyErrorInfo(
+                    kind = SalErrorKind.SLOW_CONNECTION,
+                    title = "Límite temporal alcanzado (HTTP $code)",
+                    message = body.ifBlank { "Se realizaron demasiadas solicitudes seguidas sobre $safeSubject." },
+                    actionHint = "Espera unos segundos antes de volver a intentarlo.",
+                    canRetry = true
+                )
+            }
+
+        if (normalized.startsWith("conexión bloqueada por seguridad de red")) {
+            val body = trimmedRaw.substringAfter(":", "").trim()
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.GENERIC,
+                title = "Conexión bloqueada por seguridad de red",
+                message = body.ifBlank {
+                    "La app rechazó la conexión no segura o no verificada al consultar $safeSubject."
+                },
+                actionHint = "En producción se exige HTTPS válido. En depuración verifica la IP LAN configurada.",
+                canRetry = false
             )
-        ) {
+        }
+
+        if (normalized.startsWith("conexión rechazada por el servidor")) {
+            val body = trimmedRaw.substringAfter(":", "").trim()
             return FriendlyErrorInfo(
                 kind = SalErrorKind.OFFLINE,
                 title = "Conexión rechazada por el servidor",
-                message = "No se pudo establecer conexión con el backend al consultar $safeSubject.",
-                actionHint = "Confirma que el servidor esté encendido, que la IP/puerto de depuración sean correctos y que el firewall permita la red privada.",
+                message = body.ifBlank { "No se pudo establecer conexión con el backend al consultar $safeSubject." },
+                actionHint = "Confirma que el servidor esté encendido, que la URL/puerto de destino sean correctos y que el firewall permita la conexión.",
                 canRetry = true
             )
         }
 
+        if (normalized.startsWith("sin conexión dns con el servidor")) {
+            val body = trimmedRaw.substringAfter(":", "").trim()
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Sin conexión DNS con el servidor",
+                message = body.ifBlank {
+                    "No se pudo resolver el dominio del backend (DNS) al consultar $safeSubject."
+                },
+                actionHint = "Verifica tu acceso a internet y confirma que el dominio de producción (o la URL de Render) esté activo y propagado en DNS.",
+                canRetry = true
+            )
+        }
+
+        if (normalized.startsWith("servidor no disponible o inalcanzable")) {
+            val body = trimmedRaw.substringAfter(":", "").trim()
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Servidor no disponible o inalcanzable",
+                message = body.ifBlank {
+                    "No hubo ruta o se interrumpió la conexión con el backend al consultar $safeSubject."
+                },
+                actionHint = "Confirma que el teléfono y el servidor estén en la misma red o que el backend en la nube esté activo, e intenta nuevamente.",
+                canRetry = true
+            )
+        }
+
+        // 1. Timeouts first (OkHttp SocketTimeoutException on connect also contains "failed to connect ... after 30000ms")
+        if (matchesAny(
+                normalized,
+                "sockettimeoutexception",
+                "sockettimeout",
+                "timed out",
+                "timeout",
+                "deadline_exceeded",
+                "deadline exceeded",
+                "conexión lenta",
+                "conexion lenta",
+                "la conexión está tardando demasiado"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.SLOW_CONNECTION,
+                title = "La conexión está tardando demasiado",
+                message = "El servidor tardó más de lo esperado en responder al cargar $safeSubject.",
+                actionHint = "Si el backend está suspendido en la nube puede tardar 30-60 segundos en despertar; espera un momento y reintenta.",
+                canRetry = true
+            )
+        }
+
+        // 2. TLS / Certificate / Cleartext policy blocks
         if (matchesAny(
                 normalized,
                 "sslexception",
                 "sslhandshakeexception",
+                "sslpeerunverifiedexception",
+                "certpathvalidatorexception",
+                "trust anchor",
                 "certificate",
                 "cleartext"
             )
@@ -187,6 +295,80 @@ object SalErrorClassifier {
             )
         }
 
+        // 3. Active TCP connection refused (ECONNREFUSED)
+        if (matchesAny(
+                normalized,
+                "connection refused",
+                "econnrefused",
+                "failed to connect",
+                "connectexception"
+            )
+        ) {
+            val isLocalLanOrPort = matchesAny(
+                normalized,
+                "192.168.",
+                "10.",
+                "172.",
+                "127.0.0.1",
+                "localhost",
+                ":8080"
+            )
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Conexión rechazada por el servidor",
+                message = "No se pudo establecer conexión con el backend al consultar $safeSubject.",
+                actionHint = if (isLocalLanOrPort) {
+                    "Confirma que el servidor esté encendido, que la IP/puerto de depuración sean correctos y que el firewall permita la red privada."
+                } else {
+                    "Verifica que el servicio backend en la nube esté activo y que el firewall/proxy permita conexiones en el puerto configurado."
+                },
+                canRetry = true
+            )
+        }
+
+        // 4. DNS resolution failure
+        if (isOnline && matchesAny(
+                normalized,
+                "unable to resolve host",
+                "unknownhostexception",
+                "no address associated",
+                "eai_again",
+                "enotfound",
+                "nxdomain"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Sin conexión DNS con el servidor",
+                message = "No se pudo resolver el dominio del backend (DNS) al consultar $safeSubject.",
+                actionHint = "Verifica tu acceso a internet y confirma que el dominio de producción (o la URL de Render) esté activo y propagado en DNS.",
+                canRetry = true
+            )
+        }
+
+        // 5. Route / host unreachable or abrupt socket reset
+        if (matchesAny(
+                normalized,
+                "noroutetohostexception",
+                "no route to host",
+                "ehostunreach",
+                "enetunreach",
+                "network is unreachable",
+                "connection reset",
+                "eofexception",
+                "unexpected end of stream"
+            )
+        ) {
+            return FriendlyErrorInfo(
+                kind = SalErrorKind.OFFLINE,
+                title = "Servidor no disponible o inalcanzable",
+                message = "No hubo ruta o se interrumpió la conexión con el backend al consultar $safeSubject.",
+                actionHint = "Confirma que el teléfono y el servidor estén en la misma red o que el backend en la nube esté activo, e intenta nuevamente.",
+                canRetry = true
+            )
+        }
+
+        // 6. General offline device / no network
         if (!isOnline || matchesAny(
                 normalized,
                 "sin conexión",
@@ -206,26 +388,6 @@ object SalErrorClassifier {
                 title = "Sin conexión a internet",
                 message = "No se pudo consultar $safeSubject porque el dispositivo no tiene acceso estable a la red.",
                 actionHint = "Verifica tu Wi-Fi o datos móviles y vuelve a intentarlo.",
-                canRetry = true
-            )
-        }
-
-        if (matchesAny(
-                normalized,
-                "deadline_exceeded",
-                "deadline exceeded",
-                "timed out",
-                "timeout",
-                "sockettimeout",
-                "conexión lenta",
-                "conexion lenta"
-            )
-        ) {
-            return FriendlyErrorInfo(
-                kind = SalErrorKind.SLOW_CONNECTION,
-                title = "La conexión está tardando demasiado",
-                message = "El servidor tardó más de lo esperado en responder al cargar $safeSubject.",
-                actionHint = "Espera unos segundos o muévete a una zona con mejor señal y reintenta.",
                 canRetry = true
             )
         }
